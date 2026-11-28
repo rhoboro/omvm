@@ -1,0 +1,5 @@
+#!/bin/sh
+# Usage (guest): gopen; opens the current repository on GitHub.
+set -e
+repo=$(printf '%s\n' "$OMVM_GIT_REMOTE_URL" | sed -E 's#^(git@|https://)github.com[:/]##; s#\.git$##')
+exec gh browse --repo "$repo"

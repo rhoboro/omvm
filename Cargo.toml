@@ -1,0 +1,19 @@
+[package]
+name = "omvm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "MIT"
+repository = "https://github.com/rhoboro/omvm"
+description = "A small VM manager for local development"
+
+[dependencies]
+libc = "=0.2.177"
+
+# rustc's post-link strip on macOS invalidates the codesign from scripts/link-sign.sh,
+# so the wrapper strips at link time (-S, -x, -dead_strip) instead.
+[profile.release]
+strip = "none"
+lto = true
+codegen-units = 1

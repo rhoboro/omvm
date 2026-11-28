@@ -1,0 +1,140 @@
+# Filesystems and host files
+
+English | [日本語](ja/filesystem.md)
+
+## Guest filesystems
+
+| Guest path | Backing (on the host) | Type | Lifetime |
+| --- | --- | --- | --- |
+| `/` (lower layer) | `<VM>/base.img` | ext4 (label `omvm-base`, read-only) | Same as the VM |
+| `/` (upper layer) | `upper/` and `work/` in `<VM>/overlay.img` | overlayfs on ext4 (label `omvm-ovl`) | Same as the VM |
+| `/storage` | `<VM>/storage.img` | ext4 (label `omvm-data`) | Same as the VM |
+| `/var/lib/docker`, `/var/lib/containerd` | `/storage/docker`, `/storage/containerd` | bind mount (set up by `run docker`) | Same as the VM |
+| `/omvm-config` | `<VM>/guest-config/` | virtiofs (read-only), unmounted after boot setup | While running |
+| `/run`, `/tmp` | None | tmpfs | While running |
+
+Boot sequence (`guest/omvm-init`):
+
+1. libkrun boots with `<VM>/root/` (an Alpine minirootfs boot root, virtiofs, read-only) as the root and runs `/omvm-init`.
+2. It mounts `base.img` read-only on `/run/omvm/lower` and uses the `socat` inside it to start relaying stop requests and SSH. It mounts `overlay.img` on `/run/omvm/disk`, then creates an overlayfs on `/run/omvm/root` with `/run/omvm/lower` as the lower layer and `/run/omvm/disk/upper` as the upper layer.
+3. It makes the overlay the new root with `unshare -m` and `pivot_root`, mounts `/storage` and `/omvm-config`, and configures the network ([network.md](network.md)).
+4. It copies the SSH host key and `authorized_keys` from `/omvm-config` to `/run` and unmounts `/omvm-config`. In `--actions` VMs, it also places `omvm-action` and a link per host action in `/run/omvm/bin`. None of this is written to the overlay.
+5. The `socat` from step 2 relays vsock port 22 to `sshd`. On the host, libkrun exposes it as `<VM>/ssh.sock`.
+
+`image create` on a running VM uses `<VM>/freeze.sock` (vsock). The `socat` from step 2 freezes `overlay.img` with the `fsfreeze` in `base.img`, and thaws it when the host sends a newline or closes the connection. `overlay.img` is also bind-mounted on `/mnt` in `base.img`. overlayfs does not follow mounts inside a layer, so the guest's root does not show it.
+
+A stop request reaches the outer `omvm-init` through `<VM>/ctl.sock` (vsock), which runs `stop.d` and then shuts everything down. It uses only the boot root and the base, so a VM can be stopped even if the guest's sshd, socat, or shell is broken (`stop.d` does not run if the shell is broken).
+
+With `start --rescue`, the upper layer of `/` is a throwaway tmpfs, and the VM's own root is mounted on `/rescue`. Boot continues even if `overlay.img` or `storage.img` cannot be mounted, but both image files must exist on the host.
+
+The guest cannot write to `base.img`. On every start, the worker overwrites `omvm-init` in `<VM>/root/`, embedding values such as network settings (`src/vmm/mod.rs`).
+
+### Capacity and where to put files
+
+| Option | Sizes | In images and clones |
+| --- | --- | --- |
+| `--overlay` | `overlay.img`, the amount writable to `/` | Included |
+| `--disk` | `storage.img` (`/storage`) | Not included |
+
+The lower layer uses no capacity. Both disks are sparse files, so the host spends only what has been written. They are mounted with `discard`, so space freed in the guest returns to the host. When `overlay.img` is full, nothing, including apt and git, can write anywhere under `/`.
+
+Choose where to put large build outputs, such as Rust's `target/`, as follows.
+
+- `~/app/target` (default): included in images, so VMs created from them start already built. Grow `--overlay` as needed.
+- `/storage/target`: keeps images small, and a growing `target/` does not affect `/`. Every new VM does a full build, and the capacity is shared with Docker.
+
+To use `/storage`, set it in `~/.cargo/config.toml`. This also applies to processes that do not read shell rc files, such as Zed's rust-analyzer.
+
+```toml
+[build]
+target-dir = "/storage/target"
+```
+
+## Images
+
+### What is saved
+
+`omvm image create` copies these four items with `vm::copy_system`.
+
+| Item | Contents |
+| --- | --- |
+| `root/` | Boot root |
+| `base.img` | Root of Ubuntu Base plus OpenSSH and socat (the overlay's lower layer) |
+| `overlay.img` | Every change to the root: apt packages, `/etc`, and everything under `/home/ubuntu` (`~/app`, `mise` tools, shell history, tool credentials, and so on) |
+| `provisioned` | Marker that `init.sh` has run. If present, `start` skips `init.sh` |
+
+### What is not saved
+
+| Item | Reason |
+| --- | --- |
+| `storage.img` (`/storage`: Docker images, containers, and volumes) | Not copied. A new VM gets an empty disk. Docker itself is in the overlay and is saved |
+| `config` (CPU, memory, ports, and whether the SSH agent, host actions, and nested virtualization are used) | Set by `create` arguments |
+| `guest-config/` (SSH host key and the source of `authorized_keys`) | Generated per VM |
+| `known_hosts`, `ssh_config`, `ssh.sock`, `ctl.sock`, `freeze.sock`, `action.sock`, `rescue`, `console.log`, `lease` | Per-VM runtime files |
+| `/run`, `/tmp` | tmpfs |
+
+Credentials stored under `/home/ubuntu`, such as the login of a CLI installed with `mise`, are included in images.
+
+### How it works
+
+- Copy: `disk::clone_command` uses `cp -a -c` on macOS (APFS clonefile) and `cp -a --reflink=auto --sparse=always` on Linux. On filesystems that support cloning, blocks are shared, so even a 10 GiB `overlay.img` copies quickly without using more space. Otherwise it is an ordinary copy.
+- Publish: the image is built in `.images/.staging-<PID>/` and `rename`d to `.images/<name>`. It fails if an image with that name exists.
+- Locking: an `flock` on `.locks/.state` serializes saving, deletion, and disk preparation in `create`. The source VM's lifecycle lock (`.locks/<VM name>`) is taken.
+- Saving a running VM: `runtime::while_frozen` copies while the guest's `overlay.img` is frozen. Freezing flushes dirty pages, so the image is consistent, with an empty journal, and includes unsynced data. Writes to `/` wait while frozen, but cloning finishes quickly. If `omvm` fails or is killed midway, the connection closes and the filesystem thaws. A VM cannot be saved while `init.sh` is running.
+- `create --image`: `copy_system` copies into the new VM directory, and `storage.img` and `guest-config/` are created fresh. With `--overlay`, `overlay.img` is resized after the copy. Even from an old image, `omvm-init` is replaced at startup with the one in the current binary.
+
+## Host files
+
+### `OMVM_HOME` (default `~/.local/share/omvm`)
+
+All files that `omvm` creates are here. The location is based on `$HOME` on every OS; `XDG_DATA_HOME` and macOS's `~/Library` are not used.
+
+```text
+$OMVM_HOME/
+├── .base/{root/,base.img,versions,format} # Base, cloned for each VM
+├── .staging-<PID>/  .trash-<PID>/         # Left by interrupted create, init, or delete; removed by the next create or init
+├── .locks/
+│   ├── .state                            # Lock for the whole state directory
+│   └── <VM name>                         # Per-VM lock; remains after omvm delete
+├── .images/
+│   ├── .staging-<PID>/  .trash-<PID>/     # Left by interrupted save or deletion; removed by the next save
+│   └── <image name>/{root/,base.img,overlay.img,provisioned,format}
+└── <VM name>/
+    ├── config                             # CPU, memory, ports, and whether the SSH agent, host actions, and nested virtualization are used
+    ├── root/                              # Boot root
+    ├── base.img                           # Guest root (lower layer, read-only)
+    ├── overlay.img  storage.img           # Sparse files
+    ├── overlay.resize  storage.resize     # Left by an interrupted update
+    ├── provisioned                        # Marker that init.sh has run
+    ├── id_ed25519                         # Client key omvm logs in with
+    ├── guest-config/                      # key.pub, ssh_host_ed25519_key(.pub); with --actions, omvm-action and actions
+    ├── known_hosts                        # VM host key (also read by external SSH clients)
+    ├── ssh_config                         # Host settings used by omvm and external SSH clients
+    ├── ssh.sock                           # Unix socket to the guest's sshd (vsock)
+    ├── ctl.sock                           # Unix socket for stop requests (vsock)
+    ├── freeze.sock                        # Unix socket for image create to freeze overlay.img (vsock)
+    ├── action.sock                        # --actions only; Unix socket for host action requests from the guest (vsock)
+    ├── rescue                             # Present if the last start used --rescue
+    ├── lease  console.log                 # The worker holds lease and records its PID and omvm version there
+    └── passt.ready                        # Linux only; present while running
+```
+
+If you change `OMVM_HOME`, `omvm` cannot find the previous location. The E2E tests use `/tmp/omvm-e2e.XXXXXXXX` and delete it on exit. It remains if a test VM could not be deleted.
+
+### Outside `OMVM_HOME`
+
+| Location | Created by | Contents |
+| --- | --- | --- |
+| `${CARGO_HOME:-~/.cargo}/bin/omvm`, `.crates.toml`, `.crates2.json` | `cargo install` | Binary and install records. Removed by `cargo uninstall omvm` |
+| `target/` in the repository | `cargo build` | Build outputs |
+| `Include` line in `~/.ssh/config` | You | Loads each VM's `ssh_config`, for external SSH clients and Zed |
+| Shell configuration files | You | `OMVM_HOME`, `PATH`, and so on |
+| Zed connection history and settings | Zed | Connections opened with `ssh://<VM name>.omvm/...` from `omvm url`. Settings are in `~/.config/zed/`; history is in `~/Library/Application Support/Zed/` on macOS and `~/.local/share/zed/` on Linux |
+| macOS: Homebrew packages (`/opt/homebrew`) | You | libkrun, libkrunfw, e2fsprogs, libslirp. May be shared with other software |
+| Linux: distribution packages or `make install` | You | libkrun, libkrunfw, e2fsprogs, passt. libkrun built from source installs to `/usr/local` by default |
+
+`omvm` does not create: `~/.ssh/known_hosts` (it sets `UserKnownHostsFile` to a per-VM file), files in `/tmp`, launchd or systemd services, keychain items, or files in `~/.config`.
+
+### Running processes
+
+A VM runs as an `omvm __worker <VM directory> <fd> <config directory>` process, detached with `setsid`. On Linux, a `passt` child process also runs. A VM is considered running while the worker holds the `flock` on `<VM name>/lease`.

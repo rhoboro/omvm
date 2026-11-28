@@ -1,0 +1,75 @@
+#!/bin/sh
+# Installs Ubuntu, OpenSSH, and socat on the blank base disk.
+# Runs as the init of a throwaway VM (src/base.rs), with variables set below the
+# shebang by src/vmm/mod.rs; guest root keeps file ownership right.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
+# The host shows lines with this prefix while it waits (src/base.rs).
+progress() { echo "omvm-build: $*" >&2; }
+
+progress 'unpacking Ubuntu'
+mount -t ext4 "LABEL=$BASE_LABEL" /mnt
+tar -xzpf /build/ubuntu.tar.gz -C /mnt
+# Package lists and downloads stay in memory: once written, the sparse image keeps
+# their blocks on the host even after deletion.
+for dir in var/lib/apt/lists var/cache/apt; do
+    mount -t tmpfs tmpfs "/mnt/$dir"
+    mkdir -p "/mnt/$dir/partial"
+done
+
+for iface in lo eth0; do ip link set "$iface" up; done
+ip addr add "$ADDRESS" dev eth0
+ip route add default via "$GATEWAY"
+echo "nameserver $DNS" > /mnt/etc/resolv.conf
+mount -o bind /dev /mnt/dev
+mount -t proc proc /mnt/proc
+
+# Package scripts must not start daemons in the builder.
+printf '#!/bin/sh\nexit 101\n' > /mnt/usr/sbin/policy-rc.d
+chmod +x /mnt/usr/sbin/policy-rc.d
+# apt otherwise waits forever on a mirror connection that stops making progress.
+cat > /mnt/etc/apt/apt.conf.d/90omvm <<'APT'
+Acquire::Retries "2";
+Acquire::http::Timeout "30";
+Acquire::https::Timeout "30";
+// Keep package lists compressed and skip translations: they live in each VM's overlay.
+Acquire::GzipIndexes "true";
+Acquire::Languages "none";
+// Build the package cache in memory instead of writing about 100 MB per apt-get update.
+Dir::Cache::pkgcache "";
+Dir::Cache::srcpkgcache "";
+// apt-get otherwise keeps every downloaded .deb in /var/cache/apt/archives.
+APT::Keep-Downloaded-Packages "false";
+APT
+apt() { chroot /mnt env DEBIAN_FRONTEND=noninteractive apt-get "$@"; }
+progress 'updating package lists'
+apt update >&2
+progress 'upgrading packages'
+apt upgrade -y >&2
+progress 'installing OpenSSH, socat, and sudo'
+apt install -y --no-install-recommends openssh-server socat iproute2 sudo >&2
+# shellcheck disable=SC2016 # Expanded by dpkg-query.
+versions=$(chroot /mnt dpkg-query -W -f='${Package}-${Version}\n' base-files openssh-server socat)
+# The login account, as on Ubuntu's cloud images. "*" instead of a locked
+# password: sshd refuses locked accounts even for public keys. The kvm group
+# owns /dev/kvm in VMs with nested virtualization (see omvm-init).
+progress "creating the $GUEST_USER user"
+chroot /mnt groupadd --system kvm
+chroot /mnt useradd --create-home --shell /bin/bash --groups sudo,kvm --password '*' "$GUEST_USER"
+# Ubuntu Base ships an empty /etc/hosts; sudo warns unless the host name resolves.
+printf '127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n' > /mnt/etc/hosts
+echo "$GUEST_USER ALL=(ALL) NOPASSWD:ALL" > "/mnt/etc/sudoers.d/90-$GUEST_USER"
+chmod 0440 "/mnt/etc/sudoers.d/90-$GUEST_USER"
+# Each VM gets its own host key.
+rm -f /mnt/usr/sbin/policy-rc.d /mnt/etc/ssh/ssh_host_*
+rm /mnt/etc/resolv.conf
+
+umount /mnt/var/cache/apt /mnt/var/lib/apt/lists
+umount /mnt/proc
+umount /mnt/dev
+umount /mnt
+sync
+# src/base.rs reads stdout.
+# shellcheck disable=SC2086 # One line.
+echo $versions
+echo "$DONE"

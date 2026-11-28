@@ -1,0 +1,73 @@
+# 開発
+
+[English](../development.md) | 日本語
+
+## ビルドとチェック
+
+```sh
+cargo build
+cargo clippy --all-targets
+cargo test
+```
+
+対応する Rust の最小バージョンは `Cargo.toml` の `rust-version` です。`cargo +<バージョン> clippy --all-targets` で確認します。
+
+## E2E テスト
+
+Bash、Git、Python 3 が必要です。
+
+```sh
+cargo build --release
+OMVM_BIN=$PWD/target/release/omvm tests/e2e.sh [グループ...]
+```
+
+グループを省略すると `docker` 以外をすべて実行します。5 分を超えたステップは失敗とし、テスト用の VM を削除して終了します。
+
+| グループ | 確認内容 |
+| --- | --- |
+| `base` | `omvm init` でのベース構築（外部ネットワークを使用） |
+| `ssh` | SSH、エージェント転送、`cp`、`url` |
+| `net` | ポートマッピング、`forward` |
+| `docker` | Docker Compose（`OMVM_E2E_IMAGE` がなければ外部ネットワークを使用） |
+| `image` | イメージ、`default` イメージ |
+| `update` | リソースとポートの変更 |
+| `scripts` | `run`、ホストアクション（`OMVM_E2E_IMAGE` がなければ外部ネットワークを使用） |
+| `lifecycle` | `init.sh`、フック、壊れた VM の削除、レスキュー |
+
+| 環境変数 | 用途 |
+| --- | --- |
+| `OMVM_E2E_DYLD_LIBRARY_PATH` | macOS のライブラリ検索パス |
+| `OMVM_E2E_HTTP_PORT`、`OMVM_E2E_MOVED_HTTP_PORT` | Python 3 を使わずにポートを指定する |
+| `OMVM_E2E_BASE` | ベースを構築せずにこのディレクトリ（例: `~/.local/share/omvm/.base`）を複製する。`base` グループを実行するときは使わない |
+| `OMVM_E2E_IMAGE` | 共有 VM をこのイメージ（例: `~/.local/share/omvm/.images/e2e-tools`）から作る。Docker・`busybox-static`・Git が入っていれば、`docker` と `scripts` はダウンロードしない |
+
+`OMVM_E2E_IMAGE` のイメージは次のように作ります。
+
+```sh
+export OMVM_CONFIG_DIR=$(mktemp -d)
+cp -R config/scripts "$OMVM_CONFIG_DIR/"
+echo 'sudo apt-get update && sudo apt-get install -y --no-install-recommends busybox-static git' >"$OMVM_CONFIG_DIR/init.sh"
+omvm create e2e-tools --no-image --mem 1536M --disk 1 --overlay 2
+omvm run e2e-tools docker
+omvm image create e2e-tools e2e-tools
+omvm delete e2e-tools -f
+```
+
+macOS からは、`--nested` の VM の中で Linux（passt）版の E2E テストを実行できます。`tests/setup-linux.sh` が libkrun などを導入し、ソースから `omvm` をビルドします。
+
+```sh
+omvm create linux --nested
+git archive -o /tmp/omvm.tar --prefix=omvm/ HEAD
+omvm cp /tmp/omvm.tar linux:/home/ubuntu/omvm.tar
+echo 'tar xf omvm.tar' | omvm ssh linux
+echo 'sh omvm/tests/setup-linux.sh' | omvm ssh linux
+echo 'cd omvm && OMVM_BIN=$PWD/target/release/omvm tests/e2e.sh' | omvm ssh linux
+```
+
+## 方針
+
+- 1.0 になるまでは、既存 VM や旧版からの移行・互換性は考慮しません。
+- 状態ディレクトリのファイルを互換性なく変えるときは、`src/main.rs` の `FORMAT` を上げます。
+- `omvm __proxy STATE CONFIG NAME`、`ctl.sock` での停止要求、`lease` の1行目の PID は変えません。停止中の VM には起動したリリースの `ssh_config` が残り、起動中の VM はワーカーとゲストのブートストラップが起動したリリースのまま動くためです。
+- `config/` は一例です。スクリプトが暗黙に頼る独自関数や環境変数を `omvm` 側で用意しません。
+- ドキュメントは英語版が基本です。変更するときは日本語版（`README.ja.md`、`docs/ja/`）も合わせて直します。

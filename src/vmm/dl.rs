@@ -1,0 +1,55 @@
+//! Minimal dynamic loading for the C libraries the worker uses at runtime.
+use crate::{Result, err};
+use libc::c_void;
+use std::ffi::{CStr, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+/// Opens a shared library and keeps it loaded until the process exits:
+/// libkrun may still run threads after an error, so the handle is never closed.
+pub fn open(path: &CStr) -> Result<*mut c_void> {
+    // SAFETY: path is NUL-terminated.
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if !handle.is_null() {
+        return Ok(handle);
+    }
+    // SAFETY: dlerror returns a thread-local message or null right after a failure.
+    let why = unsafe { libc::dlerror() };
+    Err(err(if why.is_null() {
+        "unknown loader error".into()
+    } else {
+        unsafe { CStr::from_ptr(why) }
+            .to_string_lossy()
+            .into_owned()
+    }))
+}
+
+/// Looks up `name` (NUL-terminated) and casts it to the function pointer type `F`.
+///
+/// # Safety
+/// `F` must be the C function pointer type that matches the symbol's declaration.
+pub unsafe fn symbol<F: Copy>(handle: *mut c_void, name: &str, missing: &str) -> Result<F> {
+    debug_assert!(name.ends_with('\0'));
+    // SAFETY: handle came from dlopen and name is NUL-terminated.
+    let p = unsafe { libc::dlsym(handle, name.as_ptr().cast()) };
+    if p.is_null() {
+        return Err(err(format!(
+            "missing {}; {missing}",
+            name.trim_end_matches('\0')
+        )));
+    }
+    // SAFETY: the caller guarantees F matches the symbol's C signature.
+    Ok(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&p) })
+}
+
+/// The resolved file of the loaded library that defines `symbol`.
+pub fn file(symbol: *const c_void) -> Result<PathBuf> {
+    // SAFETY: Dl_info is plain data, and dladdr only writes to it.
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    if unsafe { libc::dladdr(symbol, &mut info) } == 0 || info.dli_fname.is_null() {
+        return Err(err("cannot find the file of a loaded library"));
+    }
+    // SAFETY: dladdr points dli_fname at a NUL-terminated path that lives with the library.
+    let path = unsafe { CStr::from_ptr(info.dli_fname) };
+    Ok(Path::new(OsStr::from_bytes(path.to_bytes())).canonicalize()?)
+}

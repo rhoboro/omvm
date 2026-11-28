@@ -1,0 +1,50 @@
+#!/bin/sh
+# Runs the host's actions/NAME in the config directory: omvm-action NAME [ARG...], or NAME [ARG...]
+# through a link named NAME. src/vmm/action.rs sets ACTION_PORT below the shebang and
+# describes the protocol. The script's stdout and stderr both arrive on stdout.
+set -eu
+name=${0##*/}
+if [ "$name" = omvm-action ]; then
+    [ $# -gt 0 ] || { echo 'usage: omvm-action NAME [ARG...]' >&2; exit 2; }
+    name=$1
+    shift
+fi
+
+# All of stdin first: the request carries its length. A terminal is not forwarded:
+# the request would wait for Ctrl-D even if the script never reads it.
+input=$(mktemp)
+trap 'rm -f "$input"' EXIT
+[ -t 0 ] || cat >"$input"
+
+field() { printf '%s\0' "$1"; }
+# A context variable $1, sent only if its value $2 is set.
+context() { [ -z "$2" ] || field "$1=$2"; }
+request() {
+    printf 'omvm-action/2\0'
+    field "$name"
+    field "$#"
+    for arg; do field "$arg"; done
+    context OMVM_PWD "$PWD"
+    context OMVM_UID "$(id -u)"
+    context OMVM_GID "$(id -g)"
+    if root=$(git rev-parse --show-toplevel 2>/dev/null); then
+        context OMVM_GIT_ROOT "$root"
+        branch=$(git symbolic-ref --quiet --short HEAD) || branch=
+        context OMVM_GIT_BRANCH "$branch"
+        context OMVM_GIT_HEAD "$(git rev-parse --verify --quiet HEAD || :)"
+        # The branch's upstream remote, otherwise origin.
+        remote=$(git config "branch.$branch.remote" 2>/dev/null) || remote=origin
+        if url=$(git remote get-url "$remote" 2>/dev/null); then
+            context OMVM_GIT_REMOTE "$remote"
+            context OMVM_GIT_REMOTE_URL "$url"
+        fi
+    fi
+    printf '\0'
+    field "$(($(wc -c <"$input")))"
+}
+
+# shut-none: the host learns the end of stdin from the request, not from a shutdown
+# (see src/vmm/action.rs). By default socat gives up on the script's output 0.5 s
+# after the request ends; wait up to about 11 days (whose milliseconds fit in an int).
+# -d0 drops the warning that socat may not read the local CID from /dev/vsock.
+{ request "$@"; cat "$input"; } | socat -d0 -t 1000000 - "VSOCK-CONNECT:2:$ACTION_PORT,shut-none"
