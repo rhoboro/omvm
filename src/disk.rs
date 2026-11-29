@@ -77,6 +77,7 @@ impl Disk {
             let _ = fs::remove_file(staged);
             return Err(e);
         }
+
         #[cfg(target_os = "linux")]
         File::open(dir)
             .and_then(|directory| directory.sync_all())

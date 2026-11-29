@@ -90,9 +90,13 @@ for name in OMVM_VM OMVM_PWD OMVM_UID OMVM_GID OMVM_GIT_ROOT OMVM_GIT_BRANCH OMV
 done
 echo stderr >&2
 SCRIPT
-printf '#!/bin/sh\ncat\n' >"$actions/host-cat"
+printf '#!/bin/sh\n# Usage:\n# Prints stdin.\ncat\n' >"$actions/host-cat"
 printf '#!/bin/sh\necho host\n' >"$actions/id"
 printf '#!/bin/sh\nsleep 5\n' >"$actions/slow"
+printf '#!/bin/sh\necho started\nsleep 3\necho done\n' >"$actions/stream"
+# Output without a trailing newline, then the status.
+# shellcheck disable=SC2016 # Expanded by the action.
+printf '#!/bin/sh\nprintf "exit %%s" "$1"\nexit "$1"\n' >"$actions/exit-status"
 chmod +x "$actions"/*
 printf 'Include "%s/*/ssh_config"\n' "$OMVM_HOME" >"$scratch/ssh_config"
 cleanup() {
@@ -260,6 +264,7 @@ group_ssh() {
     assert_eq "$(ssh-add -L)" "$(guest -- env SSH_AUTH_SOCK=/run/ssh-agent.sock ssh-add -L)" 'fixed agent socket'
     # shellcheck disable=SC2016 # The guest expands the variable.
     assert_eq /run/ssh-agent.sock "$(printf '%s\n' 'echo "$SSH_AUTH_SOCK"' | omvm ssh "$vm")" 'agent socket in sessions'
+    assert_eq C.UTF-8 "$(guest -- printenv LANG)" 'UTF-8 locale in sessions'
     ssh-add -L | guest -- sh -ec 'cat > /tmp/e2e-key.pub; ssh-add -T /tmp/e2e-key.pub'
 
     step 'Keep the host key and the fixed agent socket after a reboot from ProxyCommand without session forwarding'
@@ -372,28 +377,50 @@ YAML
 
 group_image() {
     need_vm
-    step 'Block overlay writes until the host sends a newline or disconnects'
+    step 'Block overlay writes until the host sends a newline, disconnects, or is killed'
     python3 - "$OMVM_HOME/$vm/freeze.sock" ssh -n -F "$scratch/ssh_config" -o BatchMode=yes "$vm.omvm" 'echo > /home/ubuntu/freeze-test' <<'PY'
 import socket, subprocess, sys
+
+socket_path, write = sys.argv[1], sys.argv[2:]
+
+def blocked_write():
+    """Starts a guest write and checks that the frozen disk holds it."""
+    writer = subprocess.Popen(write)
+    try:
+        writer.wait(2)
+        sys.exit("wrote to a frozen disk")
+    except subprocess.TimeoutExpired:
+        return writer
 
 for disconnect in (False, True):
     with socket.socket(socket.AF_UNIX) as freeze:
         freeze.settimeout(15)
-        freeze.connect(sys.argv[1])
+        freeze.connect(socket_path)
         reply = freeze.makefile("rb")
         assert reply.readline() == b"frozen\n"
-        writer = subprocess.Popen(sys.argv[2:])
-        try:
-            writer.wait(2)
-            sys.exit("wrote to a frozen disk")
-        except subprocess.TimeoutExpired:
-            pass
+        writer = blocked_write()
         if disconnect:
             reply.close()
         else:
             freeze.sendall(b"\n")
             assert reply.readline() == b"thawed\n"
     assert writer.wait(15) == 0
+
+# omvm image create killed while the disk is frozen: the kernel closes its connection.
+holder = subprocess.Popen([sys.executable, "-c", """
+import socket, sys, time
+freeze = socket.socket(socket.AF_UNIX)
+freeze.settimeout(15)
+freeze.connect(sys.argv[1])
+assert freeze.makefile("rb").readline() == b"frozen\\n"
+print("frozen", flush=True)
+time.sleep(60)
+""", socket_path], stdout=subprocess.PIPE)
+assert holder.stdout.readline() == b"frozen\n"
+writer = blocked_write()
+holder.kill()
+holder.wait()
+assert writer.wait(15) == 0
 PY
     guest -- rm /home/ubuntu/freeze-test
 
@@ -499,6 +526,18 @@ RESIZE
         fail 'old HTTP port is still forwarded'
     fi
 
+    step 'Turn the SSH agent off and on with update'
+    omvm stop "$vm"
+    omvm update "$vm" --no-ssh-agent
+    (unset SSH_AUTH_SOCK; omvm start "$vm")
+    if guest -- test -e /run/ssh-agent.sock; then fail 'agent relay exists after --no-ssh-agent'; fi
+    omvm stop "$vm"
+    omvm update "$vm" --ssh-agent
+    if (unset SSH_AUTH_SOCK; omvm start "$vm" 2>"$scratch/agent-start"); then fail 'start accepted a missing agent'; fi
+    grep -q 'SSH agent has no usable keys' "$scratch/agent-start"
+    omvm start "$vm"
+    assert_eq "$(ssh-add -L)" "$(guest -- ssh-add -L)" 'agent keys after update --ssh-agent'
+
     step 'Shrink storage, grow the overlay, and read the existing files'
     assert_eq "$vm" "$(omvm stop --all)" 'stopped all running VMs'
     assert_eq stopped "$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $2}')" 'stopped VM'
@@ -538,7 +577,26 @@ group_scripts() {
 OMVM_VM=$vm
 OMVM_PWD=/tmp" "$(guest -w /tmp -- omvm-action context '' </dev/null | head -3)" 'action outside Git'
     assert_eq 500000 "$(guest -- sh -c 'head -c 500000 /dev/zero | host-cat | wc -c')" 'action stdin'
+    assert_eq 'context
+exit-status
+host-cat
+    Prints stdin.
+id
+slow
+stream' "$(guest -- omvm-action)" 'action list'
     assert_eq 'omvm-action: no action missing' "$(guest -- omvm-action missing </dev/null)" 'missing action'
+    status=0
+    guest -- omvm-action missing </dev/null >/dev/null || status=$?
+    assert_eq 255 "$status" 'missing action status'
+    status=0
+    actual=$(guest -- exit-status 8 </dev/null) || status=$?
+    assert_eq 'exit 8' "$actual" 'action output before the status'
+    assert_eq 8 "$status" 'action exit status'
+    # Output arrives as the action writes it, not once it exits.
+    # shellcheck disable=SC2016 # Expanded by the guest.
+    actual=$(guest -- sh -c 'stream </dev/null | while read -r line; do echo "$line $(date +%s)"; done')
+    (( $(awk '$1 == "done" {print $2}' <<<"$actual") - $(awk '$1 == "started" {print $2}' <<<"$actual") >= 2 )) ||
+        fail "action output was held until the action ended: $actual"
     # Host actions come after the guest's commands.
     assert_eq /usr/bin/id "$(guest -- sh -c 'command -v id')" 'guest command before action'
     assert_eq host "$(guest -- omvm-action id </dev/null)" 'action shadowed by a guest command'

@@ -187,8 +187,18 @@ impl Context {
         #[cfg(target_os = "macos")]
         let add = self.api.krun_add_net_unixgram;
         const MAC: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee];
+        // NET_FEATURE_GUEST_CSUM | NET_FEATURE_GUEST_TSO4: without a TSO feature, the
+        // guest's receive buffers hold only 1500-byte frames.
+        const FEATURES: u32 = (1 << 1) | (1 << 7);
         checked("attach virtio-net", unsafe {
-            add(self.id, ptr::null(), socket.as_raw_fd(), MAC.as_ptr(), 0, 0)
+            add(
+                self.id,
+                ptr::null(),
+                socket.as_raw_fd(),
+                MAC.as_ptr(),
+                FEATURES,
+                0,
+            )
         })?;
         let _ = socket.into_raw_fd(); // libkrun owns the fd after success.
         Ok(())

@@ -5,7 +5,7 @@
 //! writes libslirp's replies back. Host ports reach the guest via `add_hostfwd`.
 //!
 //! The guest network is the static one in the parent module.
-use super::{DNS, GATEWAY, GUEST, PREFIX_LEN, dl};
+use super::{DNS, GATEWAY, GUEST, MTU, PREFIX_LEN, dl};
 use crate::{Result, err};
 use libc::{c_char, c_int, c_short, c_void, in_addr, in6_addr, pollfd};
 use std::io;
@@ -228,6 +228,8 @@ fn config() -> Config {
     config.dns = ipv4(DNS);
     // The guest must not reach host services through the gateway address.
     config.disable_host_loopback = true;
+    config.mtu = MTU.into();
+    config.mru = MTU.into();
     config
 }
 
@@ -291,7 +293,8 @@ const MAX_FRAMES: usize = 64;
 /// process ready host sockets and feed it frames the guest sent.
 fn relay(api: &Api, slirp: Slirp, nic: &UnixDatagram) -> io::Result<()> {
     let mut fds = Vec::new();
-    let mut frame = [0; 2048];
+    // An MTU-sized IP packet plus the Ethernet header.
+    let mut frame = vec![0; usize::from(MTU) + 14];
     loop {
         fds.clear();
         fds.push(pollfd {

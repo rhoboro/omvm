@@ -21,6 +21,7 @@ pub struct CreateOptions {
     pub overlay_gib: Option<u32>,
     pub image: ImageChoice,
 }
+
 impl CreateOptions {
     /// `env` looks up an environment variable.
     pub fn parse(args: &mut Args, env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
@@ -109,15 +110,18 @@ pub struct UpdateOptions {
     pub overlay_gib: Option<u32>,
     added_ports: Vec<(u16, u16)>,
     removed_ports: Vec<u16>,
+    ssh_agent: Option<bool>,
 }
+
 impl UpdateOptions {
     pub fn parse(args: &mut Args) -> Result<Self> {
         if args.peek().is_none() {
             return Err(err(
-                "update requires --cpu, --mem, --disk, --overlay, -p, or --remove-port",
+                "update requires --cpu, --mem, --disk, --overlay, -p, --remove-port, --ssh-agent, or --no-ssh-agent",
             ));
         }
         let mut options = Self::default();
+        let (mut ssh_agent, mut no_ssh_agent) = (false, false);
         while let Some(flag) = args.next() {
             let (opt, inline) = split_option(&flag);
             let mut value = |label| args.option_value(inline, label);
@@ -128,14 +132,21 @@ impl UpdateOptions {
                 "--disk" => options.storage_gib = Some(positive(&value("GiB")?)?),
                 "-p" | "--port" => options.added_ports.push(port(&value("HOST:GUEST")?)?),
                 "--remove-port" => options.removed_ports.push(port_number(&value("HOST")?)?),
+                "--ssh-agent" if inline.is_none() => ssh_agent = true,
+                "--no-ssh-agent" if inline.is_none() => no_ssh_agent = true,
                 _ => return Err(err(format!("unknown update option {flag:?}"))),
             }
         }
+        if ssh_agent || no_ssh_agent {
+            options.ssh_agent = Some(switch("ssh-agent", ssh_agent, no_ssh_agent, |_| None)?);
+        }
         Ok(options)
     }
+
     pub fn apply(&self, config: &mut Config) -> Result<()> {
         config.cpu = self.cpu.unwrap_or(config.cpu);
         config.mem = self.mem.unwrap_or(config.mem);
+        config.ssh_agent = self.ssh_agent.unwrap_or(config.ssh_agent);
         // Removals first, so a mapping can be replaced in one command.
         for &host in &self.removed_ports {
             config.remove_port(host)?;
@@ -157,6 +168,7 @@ pub enum ImageCommand {
     /// None deletes every image.
     Delete(Option<String>),
 }
+
 impl ImageCommand {
     pub fn parse(args: &mut Args) -> Result<Self> {
         let command = match args.required("image command")?.as_str() {
@@ -186,27 +198,34 @@ impl Args {
             .collect::<Result<_>>()
             .map(Self)
     }
+
     pub fn rest(&mut self) -> Vec<String> {
         self.0.drain(..).collect()
     }
+
     pub fn next(&mut self) -> Option<String> {
         self.0.pop_front()
     }
+
     pub fn peek(&self) -> Option<&str> {
         self.0.front().map(String::as_str)
     }
+
     pub fn required(&mut self, label: &str) -> Result<String> {
         self.next().ok_or_else(|| err(format!("expected {label}")))
     }
+
     pub fn end(&mut self) -> Result<()> {
         if let Some(a) = self.next() {
             return Err(err(format!("unexpected argument {a:?}")));
         }
         Ok(())
     }
+
     fn consume(&mut self, forms: &[&str]) -> bool {
         self.peek().is_some_and(|arg| forms.contains(&arg)) && self.next().is_some()
     }
+
     /// A required `label`, or None for `--all`.
     pub fn target(&mut self, label: &str) -> Result<Option<String>> {
         if self.consume(&["--all"]) {
@@ -214,17 +233,20 @@ impl Args {
         }
         self.required(label).map(Some)
     }
+
     pub fn flag(&mut self, forms: &[&str]) -> Result<bool> {
         let present = self.consume(forms);
         self.end()?;
         Ok(present)
     }
+
     fn option_value(&mut self, inline: Option<&str>, label: &str) -> Result<String> {
         inline
             .map(str::to_owned)
             .map_or_else(|| self.required(label), Ok)
     }
 }
+
 fn split_option(flag: &str) -> (&str, Option<&str>) {
     match flag.split_once('=') {
         Some((key, value)) if key.starts_with("--") => (key, Some(value)),
@@ -239,12 +261,14 @@ mod tests {
     fn args(line: &str) -> Args {
         Args(line.split_whitespace().map(str::to_owned).collect())
     }
+
     /// `env` holds the environment variables that are set.
     fn create(line: &str, env: &[(&str, &str)]) -> Result<CreateOptions> {
         CreateOptions::parse(&mut args(line), |k| {
             env.iter().find(|(key, _)| *key == k).map(|(_, v)| v.into())
         })
     }
+
     fn update(line: &str) -> Result<UpdateOptions> {
         UpdateOptions::parse(&mut args(line))
     }
@@ -333,7 +357,23 @@ mod tests {
                 .is_err()
         );
         assert!(update("-p 80:3").unwrap().apply(&mut config).is_err());
-        for bad in ["", "--cpu 0", "--nested", "--remove-port x"] {
+        update("--ssh-agent").unwrap().apply(&mut config).unwrap();
+        assert!(config.ssh_agent);
+        update("--cpu 1").unwrap().apply(&mut config).unwrap();
+        assert!(config.ssh_agent);
+        update("--no-ssh-agent")
+            .unwrap()
+            .apply(&mut config)
+            .unwrap();
+        assert!(!config.ssh_agent);
+        for bad in [
+            "",
+            "--cpu 0",
+            "--nested",
+            "--remove-port x",
+            "--ssh-agent=on",
+            "--ssh-agent --no-ssh-agent",
+        ] {
             assert!(update(bad).is_err(), "{bad}");
         }
     }

@@ -34,6 +34,8 @@ Both NATs use the same fixed IPv4 addresses as QEMU user-mode networking. They a
 | Gateway | 10.0.2.2 |
 | DNS | 10.0.2.3 (forwarded to the host's resolver) |
 
+The MTU is 65520, the largest both NATs support. At 1500, the NAT's per-frame work limits TCP throughput.
+
 `/omvm-init` configures `eth0`, the default route, and `/etc/resolv.conf` without DHCP. IPv6 is not used.
 
 The gateway address is not translated to the host's loopback (`--no-map-gw` in passt, `disable_host_loopback` in libslirp). The guest cannot reach services listening on the host's `127.0.0.1`.

@@ -54,6 +54,8 @@ const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 const PREFIX_LEN: u8 = 24;
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 const DNS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+/// The largest MTU passt and libslirp support. At 1500, their per-frame work limits TCP throughput.
+const MTU: u16 = 65520;
 const GUEST_INIT: &str = include_str!("../../guest/omvm-init");
 const GUEST_BUILD: &str = include_str!("../../guest/omvm-build");
 
@@ -82,10 +84,13 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
 
     let mut variables =
         format!("SSH_PORT={SSH_PORT}\nCONTROL_PORT={CONTROL_PORT}\nFREEZE_PORT={FREEZE_PORT}\n");
-    if vm.rescue().exists() {
+    let rescue = vm.rescue().exists();
+    if rescue {
         variables.push_str("RESCUE=1\n");
     }
-    if config.ssh_agent {
+    // Rescue boots without the host agent.
+    let agent = config.ssh_agent && !rescue;
+    if agent {
         variables.push_str(&format!("AGENT_PORT={AGENT_PORT}\n"));
     }
     set_root(&ctx, &vm.dir, GUEST_INIT, &variables)?;
@@ -100,9 +105,9 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
     ctx.map_vsock_port(CONTROL_PORT, &vm.control_socket(), true)?;
     ctx.map_vsock_port(FREEZE_PORT, &vm.freeze_socket(), true)?;
 
-    if config.ssh_agent {
+    if agent {
         let socket = std::env::var_os("SSH_AUTH_SOCK").ok_or_else(|| {
-            err("SSH_AUTH_SOCK is not set; start an SSH agent (this VM was created with --ssh-agent)")
+            err("SSH_AUTH_SOCK is not set; start an SSH agent (this VM uses --ssh-agent)")
         })?;
         ctx.map_vsock_port(AGENT_PORT, Path::new(&socket), false)?;
     }
@@ -151,6 +156,7 @@ STORAGE_LABEL={}
 ADDRESS={GUEST}/{PREFIX_LEN}
 GATEWAY={GATEWAY}
 DNS={DNS}
+MTU={MTU}
 GUEST_USER={user}
 ",
         base::LABEL,

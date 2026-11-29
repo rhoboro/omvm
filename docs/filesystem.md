@@ -18,7 +18,7 @@ Boot sequence (`guest/omvm-init`):
 1. libkrun boots with `<VM>/root/` (an Alpine minirootfs boot root, virtiofs, read-only) as the root and runs `/omvm-init`.
 2. It mounts `base.img` read-only on `/run/omvm/lower` and uses the `socat` inside it to start relaying stop requests and SSH. It mounts `overlay.img` on `/run/omvm/disk`, then creates an overlayfs on `/run/omvm/root` with `/run/omvm/lower` as the lower layer and `/run/omvm/disk/upper` as the upper layer.
 3. It makes the overlay the new root with `unshare -m` and `pivot_root`, mounts `/storage` and `/omvm-config`, and configures the network ([network.md](network.md)).
-4. It copies the SSH host key and `authorized_keys` from `/omvm-config` to `/run` and unmounts `/omvm-config`. In `--actions` VMs, it also places `omvm-action` and a link per host action in `/run/omvm/bin`. None of this is written to the overlay.
+4. It copies the SSH host key and `authorized_keys` from `/omvm-config` to `/run` and unmounts `/omvm-config`. In `--actions` VMs, it also places `omvm-action` and a link per host action in `/run/omvm/bin`, and the host action usage in `/run/omvm/usage`. None of this is written to the overlay.
 5. The `socat` from step 2 relays vsock port 22 to `sshd`. On the host, libkrun exposes it as `<VM>/ssh.sock`.
 
 `image create` on a running VM uses `<VM>/freeze.sock` (vsock). The `socat` from step 2 freezes `overlay.img` with the `fsfreeze` in `base.img`, and thaws it when the host sends a newline or closes the connection. `overlay.img` is also bind-mounted on `/mnt` in `base.img`. overlayfs does not follow mounts inside a layer, so the guest's root does not show it.
@@ -28,6 +28,10 @@ A stop request reaches the outer `omvm-init` through `<VM>/ctl.sock` (vsock), wh
 With `start --rescue`, the upper layer of `/` is a throwaway tmpfs, and the VM's own root is mounted on `/rescue`. Boot continues even if `overlay.img` or `storage.img` cannot be mounted, but both image files must exist on the host.
 
 The guest cannot write to `base.img`. On every start, the worker overwrites `omvm-init` in `<VM>/root/`, embedding values such as network settings (`src/vmm/mod.rs`).
+
+To save disk space, the guest changes some apt defaults in `/etc/apt/apt.conf.d/90omvm`: package lists are stored compressed, the cache is built in memory, downloaded `.deb` files are not kept, and connections time out. Edit that file in the VM, or override it with a later file such as `99local`.
+
+`/etc/dpkg/dpkg.cfg.d/90omvm` sets `force-unsafe-io`, so dpkg does not sync each file it unpacks. Instead, apt runs `sync` after each dpkg run (`DPkg::Post-Invoke` in the apt file above). If the host crashes or the worker is killed during an installation, or shortly after a direct `dpkg -i`, packages may be left broken.
 
 ### Capacity and where to put files
 
@@ -40,7 +44,7 @@ The lower layer uses no capacity. Both disks are sparse files, so the host spend
 
 Choose where to put large build outputs, such as Rust's `target/`, as follows.
 
-- `~/app/target` (default): included in images, so VMs created from them start already built. Grow `--overlay` as needed.
+- `target/` in the repository (default): included in images, so VMs created from them start already built. Grow `--overlay` as needed.
 - `/storage/target`: keeps images small, and a growing `target/` does not affect `/`. Every new VM does a full build, and the capacity is shared with Docker.
 
 To use `/storage`, set it in `~/.cargo/config.toml`. This also applies to processes that do not read shell rc files, such as Zed's rust-analyzer.
@@ -60,7 +64,7 @@ target-dir = "/storage/target"
 | --- | --- |
 | `root/` | Boot root |
 | `base.img` | Root of Ubuntu Base plus OpenSSH and socat (the overlay's lower layer) |
-| `overlay.img` | Every change to the root: apt packages, `/etc`, and everything under `/home/ubuntu` (`~/app`, `mise` tools, shell history, tool credentials, and so on) |
+| `overlay.img` | Every change to the root: apt packages, `/etc`, and everything under `/home/ubuntu` (`~/apps`, `mise` tools, shell history, tool credentials, and so on) |
 | `provisioned` | Marker that `init.sh` has run. If present, `start` skips `init.sh` |
 
 ### What is not saved
@@ -68,7 +72,7 @@ target-dir = "/storage/target"
 | Item | Reason |
 | --- | --- |
 | `storage.img` (`/storage`: Docker images, containers, and volumes) | Not copied. A new VM gets an empty disk. Docker itself is in the overlay and is saved |
-| `config` (CPU, memory, ports, and whether the SSH agent, host actions, and nested virtualization are used) | Set by `create` arguments |
+| `config` (CPU, memory, ports, and whether the SSH agent, host actions, and nested virtualization are used) | Set by `create` and `update` arguments |
 | `guest-config/` (SSH host key and the source of `authorized_keys`) | Generated per VM |
 | `known_hosts`, `ssh_config`, `ssh.sock`, `ctl.sock`, `freeze.sock`, `action.sock`, `rescue`, `console.log`, `lease` | Per-VM runtime files |
 | `/run`, `/tmp` | tmpfs |
@@ -77,7 +81,7 @@ Credentials stored under `/home/ubuntu`, such as the login of a CLI installed wi
 
 ### How it works
 
-- Copy: `disk::clone_command` uses `cp -a -c` on macOS (APFS clonefile) and `cp -a --reflink=auto --sparse=always` on Linux. On filesystems that support cloning, blocks are shared, so even a 10 GiB `overlay.img` copies quickly without using more space. Otherwise it is an ordinary copy.
+- Copy: `disk::clone_command` uses `cp -a -c` on macOS (APFS clonefile) and `cp -a --reflink=auto --sparse=always` on Linux. On filesystems that support cloning, blocks are shared, so even a 10 GiB `overlay.img` copies quickly without using more space. Otherwise it is an ordinary copy. `base.img` is never written after it is built, so `base::copy` hard-links it instead, and VMs and images share its blocks and the host's page cache.
 - Publish: the image is built in `.images/.staging-<PID>/` and `rename`d to `.images/<name>`. It fails if an image with that name exists.
 - Locking: an `flock` on `.locks/.state` serializes saving, deletion, and disk preparation in `create`. The source VM's lifecycle lock (`.locks/<VM name>`) is taken.
 - Saving a running VM: `runtime::while_frozen` copies while the guest's `overlay.img` is frozen. Freezing flushes dirty pages, so the image is consistent, with an empty journal, and includes unsynced data. Writes to `/` wait while frozen, but cloning finishes quickly. If `omvm` fails or is killed midway, the connection closes and the filesystem thaws. A VM cannot be saved while `init.sh` is running.
@@ -119,6 +123,8 @@ $OMVM_HOME/
     └── passt.ready                        # Linux only; present while running
 ```
 
+Each VM's `ssh_config` contains the paths of `OMVM_HOME`, the `omvm` binary, and the config directory, so these paths must be UTF-8 without newlines, `"`, `\`, `$`, `%`, or `` ` ``. Because macOS limits the length of Unix socket paths, `<state directory>/<VM name>/freeze.sock` must be at most 103 bytes. A VM name can be at most 63 characters, and at most "90 minus the byte length of the state directory's real path" characters. For example, `/Users/alice/.local/share/omvm` (30 bytes) allows up to 60 characters.
+
 If you change `OMVM_HOME`, `omvm` cannot find the previous location. The E2E tests use `/tmp/omvm-e2e.XXXXXXXX` and delete it on exit. It remains if a test VM could not be deleted.
 
 ### Outside `OMVM_HOME`
@@ -130,7 +136,7 @@ If you change `OMVM_HOME`, `omvm` cannot find the previous location. The E2E tes
 | `Include` line in `~/.ssh/config` | You | Loads each VM's `ssh_config`, for external SSH clients and Zed |
 | Shell configuration files | You | `OMVM_HOME`, `PATH`, and so on |
 | Zed connection history and settings | Zed | Connections opened with `ssh://<VM name>.omvm/...` from `omvm url`. Settings are in `~/.config/zed/`; history is in `~/Library/Application Support/Zed/` on macOS and `~/.local/share/zed/` on Linux |
-| macOS: Homebrew packages (`/opt/homebrew`) | You | libkrun, libkrunfw, e2fsprogs, libslirp. May be shared with other software |
+| macOS: Homebrew packages (`/opt/homebrew`) | You | omvm from `brew install rhoboro/tap/omvm`, libkrun, libkrunfw, e2fsprogs, libslirp. May be shared with other software |
 | Linux: distribution packages or `make install` | You | libkrun, libkrunfw, e2fsprogs, passt. libkrun built from source installs to `/usr/local` by default |
 
 `omvm` does not create: `~/.ssh/known_hosts` (it sets `UserKnownHostsFile` to a per-VM file), files in `/tmp`, launchd or systemd services, keychain items, or files in `~/.config`.

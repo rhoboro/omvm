@@ -1,0 +1,20 @@
+#!/bin/sh
+# Usage: --title TITLE (--body BODY | --body-file -) [--draft]
+# Opens a PR from the current branch to main.
+set -e
+# Only these options: others such as --base, --head, and --repo would override the
+# ones below, and --body-file with a path would read a host file.
+check() {
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --draft) shift; continue ;;
+            --title | --body) [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 1; } ;;
+            --body-file) [ "${2:-}" = - ] || { echo '--body-file takes only -' >&2; exit 1; } ;;
+            *) echo "unsupported argument: $1" >&2; exit 1 ;;
+        esac
+        shift 2
+    done
+}
+check "$@"
+repo=$(printf '%s\n' "$OMVM_GIT_REMOTE_URL" | sed -E 's#^(git@|https://)github.com[:/]##; s#\.git$##')
+exec gh pr create --repo "$repo" --base main --head "$OMVM_GIT_BRANCH" "$@"

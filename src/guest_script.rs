@@ -1,6 +1,6 @@
 //! Guest scripts: shell scripts from the config directory that run as the guest user
 //! over SSH. `init.sh` runs once in a new VM; `omvm run` runs `scripts/NAME.sh`.
-use crate::{Result, err, vm};
+use crate::{Result, err, name};
 use std::{fs, io, path::Path};
 
 /// Runs the script in $1 with the remaining arguments under the guest's setup lock:
@@ -26,11 +26,7 @@ pub fn init(config_dir: &Path) -> Result<String> {
 }
 
 pub fn script(config_dir: &Path, name: &str) -> Result<String> {
-    if !vm::name_ok(name) {
-        return Err(err(
-            "invalid script name (use ASCII letters, digits, - and _)",
-        ));
-    }
+    name::check("script", name)?;
     let path = config_dir.join("scripts").join(format!("{name}.sh"));
     read(&path)?.ok_or_else(|| err(format!("no script {name}; create {}", path.display())))
 }

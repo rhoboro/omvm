@@ -1,9 +1,9 @@
 //! The base that new VMs clone: an Alpine boot root and a read-only Ubuntu image
 //! with OpenSSH and socat. Building it once spares every VM the package installation.
 use crate::{
-    FORMAT, Result,
+    FORMAT, Result, atomic_dir,
     disk::{self, check_command, clone_command, successful},
-    err, runtime, vm,
+    err, runtime,
 };
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -49,6 +49,7 @@ pub const DONE: &str = "done";
 pub fn root(dir: &Path) -> PathBuf {
     dir.join("root")
 }
+
 /// The read-only image under the overlay.
 pub fn disk(dir: &Path) -> PathBuf {
     dir.join("base.img")
@@ -63,9 +64,11 @@ fn versions(dir: &Path) -> PathBuf {
 fn format(dir: &Path) -> PathBuf {
     dir.join("format")
 }
+
 pub fn mark_format(dir: &Path) -> io::Result<()> {
     fs::write(format(dir), FORMAT)
 }
+
 /// Fails unless `dir`, a base or image directory, has this omvm's format.
 pub fn check_format(dir: &Path, what: &str, fix: &str) -> Result<()> {
     if !fs::read_to_string(format(dir)).is_ok_and(|text| text == FORMAT) {
@@ -76,9 +79,11 @@ pub fn check_format(dir: &Path, what: &str, fix: &str) -> Result<()> {
     Ok(())
 }
 
-/// Clones the boot root and the image between base, VM, and image directories.
+/// Clones the boot root and links the image between base, VM, and image directories.
+/// Nothing writes a published image, so links share its blocks and page cache.
 pub fn copy(from: &Path, to: &Path) -> Result<()> {
-    check_command(clone_command().arg(root(from)).arg(disk(from)).arg(to))
+    check_command(clone_command().arg(root(from)).arg(to))?;
+    fs::hard_link(disk(from), disk(to)).map_err(Into::into)
 }
 
 /// The base, built first if there is none. The caller holds the state lock.
@@ -98,10 +103,10 @@ pub fn ensure(state: &Path) -> Result<PathBuf> {
 pub fn build(state: &Path) -> Result<()> {
     eprintln!("Building the Ubuntu {UBUNTU_VERSION} base");
     let dir = dir(state);
-    vm::publish(&dir, |staged| {
+    atomic_dir::publish(&dir, |staged| {
         build_in(staged)?;
         if dir.try_exists()? {
-            vm::remove_dir(&dir)?;
+            atomic_dir::remove(&dir)?;
         }
         Ok(())
     })
@@ -178,6 +183,7 @@ fn alpine_url() -> String {
         "https://dl-cdn.alpinelinux.org/alpine/v{branch}/releases/{arch}/alpine-minirootfs-{ALPINE_VERSION}-{arch}.tar.gz"
     )
 }
+
 fn ubuntu_url() -> String {
     let arch = UBUNTU.0;
     let (release, _) = UBUNTU_VERSION.rsplit_once('.').expect("three-part version");
@@ -198,6 +204,7 @@ fn download(target: &Path, url: &str, sha: &str) -> Result<()> {
     }
     Ok(())
 }
+
 fn checksum_matches(path: &Path, expected: &str) -> Result<bool> {
     #[cfg(target_os = "linux")]
     let (program, args): (&str, &[&str]) = ("sha256sum", &[]);
@@ -214,7 +221,7 @@ mod tests {
 
     #[test]
     fn only_this_format_is_accepted() {
-        let dir = vm::scratch("format");
+        let dir = crate::scratch("format");
         let check = || check_format(&dir, "the base", "rebuild it");
         let e = check().unwrap_err();
         assert_eq!(

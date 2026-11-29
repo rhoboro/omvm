@@ -62,7 +62,7 @@ pub fn require_agent_keys() -> Result<()> {
         .map_err(|e| err(format!("run ssh-add -L: {e}")))?;
     if !keys.status.success() || keys.stdout.is_empty() {
         return Err(err(format!(
-            "SSH agent has no usable keys; check SSH_AUTH_SOCK and load a key with ssh-add ({}), or create the VM without the agent (--no-ssh-agent)",
+            "SSH agent has no usable keys; check SSH_AUTH_SOCK and load a key with ssh-add ({}), or disable the agent with --no-ssh-agent on create or update",
             String::from_utf8_lossy(&keys.stderr).trim()
         )));
     }
@@ -94,6 +94,7 @@ fn config_path(vm: &Vm) -> PathBuf {
 
 /// The VM's only SSH client settings: omvm and external clients both use this host block.
 /// It is rewritten only on start, so later releases must accept its `__proxy` call.
+/// AES-GCM comes first: with AES instructions, it moves data faster than ChaCha20.
 fn config(vm: &Vm, config_dir: &Path) -> Result<String> {
     let alias = vm.ssh_alias();
     let executable = ssh_path(&std::env::current_exe()?)?;
@@ -114,6 +115,7 @@ fn config(vm: &Vm, config_dir: &Path) -> Result<String> {
     IdentityFile \"{key}\"
     IdentitiesOnly yes
     PreferredAuthentications publickey
+    Ciphers ^aes128-gcm@openssh.com,aes256-gcm@openssh.com
     ForwardAgent no
     StrictHostKeyChecking yes
     HostKeyAlias {alias}
@@ -174,6 +176,7 @@ fn client(program: &str, vm: &Vm) -> Command {
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
+
 pub fn status_code(status: ExitStatus) -> i32 {
     status
         .code()

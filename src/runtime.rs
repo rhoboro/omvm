@@ -1,7 +1,4 @@
-use crate::{
-    Result, VERSION, err, remove_file_if_exists, ssh,
-    vm::{self, Vm},
-};
+use crate::{Result, VERSION, err, lock, remove_file_if_exists, ssh, vm::Vm};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
@@ -25,6 +22,9 @@ const SSH_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 const CONSOLE: &str = "console.log";
 
 fn launch(vm: &Vm, lease: &File, rescue: bool, config_dir: &Path) -> Result<Child> {
+    if !rescue && vm.config()?.ssh_agent {
+        ssh::require_agent_keys()?;
+    }
     // libkrun creates the sockets and fails if a crashed worker left one behind.
     remove_file_if_exists(&vm.ssh_socket())?;
     remove_file_if_exists(&vm.control_socket())?;
@@ -146,7 +146,7 @@ pub fn provision(state: &Path, vm: &Vm, init: &str, guard: File) -> Result<()> {
     if !status.success() {
         return Err(err(format!("guest setup exited with {status}")));
     }
-    let _guard = vm::lifecycle_lock(state, vm.name())?;
+    let _guard = lock::lifecycle(state, vm.name())?;
     if !vm.is_dir(&dir)? {
         return Err(err("VM was deleted during guest setup"));
     }
@@ -339,7 +339,7 @@ fn poll_until<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vm::scratch;
+    use crate::{scratch, vm};
     use std::fs::{self, OpenOptions};
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
