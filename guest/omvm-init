@@ -113,19 +113,22 @@ if [ "${1:-}" = services ]; then
     for iface in lo eth0; do ip link set "$iface" up; done
     # The host's NAT uses fixed addresses, so there is no DHCP round trip.
     ip addr add "$ADDRESS" dev eth0
+    ip link set eth0 mtu "$MTU"
     ip route add default via "$GATEWAY"
     echo "nameserver $DNS" > /etc/resolv.conf
 
     install -m 0644 "$config/key.pub" "$stage/authorized_keys"
     install -m 0600 "$config/ssh_host_ed25519_key" "$stage/ssh_host_ed25519_key"
     # sshd takes only the first SetEnv line, so sessions get their variables on one.
-    session_env=
+    session_env=LANG=C.UTF-8
     if [ -f "$config/omvm-action" ]; then
-        # Host actions: a link per name to the client, after the guest's own commands.
+        # Host actions: a link per name to the client, after the guest's own commands,
+        # and the usage the client prints.
         mkdir "$stage/bin"
         install -m 0755 "$config/omvm-action" "$stage/bin/omvm-action"
+        install -m 0644 "$config/usage" "$stage/usage"
         while IFS= read -r name; do ln -s omvm-action "$stage/bin/$name"; done <"$config/actions"
-        session_env="PATH=$PATH:$stage/bin"
+        session_env="$session_env PATH=$PATH:$stage/bin"
     fi
     umount "$config"
     ssh_config=$stage/sshd_config
@@ -151,7 +154,7 @@ CONFIG
             "VSOCK-CONNECT:2:$AGENT_PORT" </dev/null &
         session_env="$session_env SSH_AUTH_SOCK=/run/ssh-agent.sock"
     fi
-    [ -z "$session_env" ] || echo "SetEnv $session_env" >> "$ssh_config"
+    echo "SetEnv $session_env" >> "$ssh_config"
     # omvm run scripts take this lock as the user.
     install -m 0600 -o "$GUEST_USER" /dev/null "$stage/setup.lock"
     # Services such as Docker register start hooks. Run them without delaying
@@ -184,7 +187,8 @@ trap stop USR1
 relay "VSOCK-LISTEN:$CONTROL_PORT,fork" "SYSTEM:kill -USR1 $$ && echo ok"
 # Without nodelay, Nagle delays each SSH handshake round trip. The retries wait for sshd:
 # on macOS, libkrun spins for 5 seconds on a connection that the guest closes first.
-relay "VSOCK-LISTEN:$SSH_PORT,fork" TCP4:127.0.0.1:22,nodelay,retry=100,interval=0.01
+# socat's default 8 KiB buffer limits guest-to-host transfers to about a third of the speed.
+relay -b 262144 "VSOCK-LISTEN:$SSH_PORT,fork" TCP4:127.0.0.1:22,nodelay,retry=100,interval=0.01
 
 mount -t ext4 -o discard "LABEL=$OVERLAY_LABEL" "$disk" || [ -n "${RESCUE:-}" ]
 if [ -n "${RESCUE:-}" ]; then

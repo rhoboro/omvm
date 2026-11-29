@@ -1,11 +1,13 @@
 #!/bin/sh
 # Runs the host's actions/NAME in the config directory: omvm-action NAME [ARG...], or NAME [ARG...]
-# through a link named NAME. src/vmm/action.rs sets ACTION_PORT below the shebang and
-# describes the protocol. The script's stdout and stderr both arrive on stdout.
+# through a link named NAME; without arguments, lists the actions' usage. src/vmm/action.rs
+# sets ACTION_PORT below the shebang and describes the protocol. The script's stdout and
+# stderr both arrive on stdout, and its exit status becomes this command's.
 set -eu
 name=${0##*/}
 if [ "$name" = omvm-action ]; then
-    [ $# -gt 0 ] || { echo 'usage: omvm-action NAME [ARG...]' >&2; exit 2; }
+    # Written by /omvm-init.
+    [ $# -gt 0 ] || exec cat /run/omvm/usage
     name=$1
     shift
 fi
@@ -20,7 +22,7 @@ field() { printf '%s\0' "$1"; }
 # A context variable $1, sent only if its value $2 is set.
 context() { [ -z "$2" ] || field "$1=$2"; }
 request() {
-    printf 'omvm-action/2\0'
+    printf 'omvm-action/3\0'
     field "$name"
     field "$#"
     for arg; do field "$arg"; done
@@ -47,4 +49,26 @@ request() {
 # (see src/vmm/action.rs). By default socat gives up on the script's output 0.5 s
 # after the request ends; wait up to about 11 days (whose milliseconds fit in an int).
 # -d0 drops the warning that socat may not read the local CID from /dev/vsock.
-{ request "$@"; cat "$input"; } | socat -d0 -t 1000000 - "VSOCK-CONNECT:2:$ACTION_PORT,shut-none"
+# The host ends the output with NUL, "omvm-action exit ", the exit status in three digits,
+# and a newline. perl (Ubuntu's essential perl-base) prints the output as it arrives,
+# holding back only what could still become that status, and exits with the status.
+# Without it, as when the connection breaks, it prints the rest and exits with 255.
+{ request "$@"; cat "$input"; } |
+    socat -d0 -t 1000000 - "VSOCK-CONNECT:2:$ACTION_PORT,shut-none" |
+    perl -e '
+        $| = 1;
+        my ($mark, $buf) = ("\0omvm-action exit ", "");
+        # Whether $_[0] is the status or could still become it.
+        sub partial {
+            my ($text, $n) = ($_[0], length $mark);
+            return substr($mark, 0, length $text) eq $text if length $text <= $n;
+            return substr($text, 0, $n) eq $mark && substr($text, $n) =~ /\A[0-9]{0,3}\z|\A[0-9]{3}\n\z/;
+        }
+        while (sysread(STDIN, $buf, 65536, length $buf)) {
+            my $at = rindex($buf, "\0");
+            print substr($buf, 0, $at >= 0 && partial(substr($buf, $at)) ? $at : length $buf, "");
+        }
+        exit $1 if $buf =~ /\A\0omvm-action exit ([0-9]{3})\n\z/;
+        print $buf;
+        exit 255;
+    '

@@ -9,51 +9,61 @@ English | [日本語](README.ja.md)
 
 A small VM manager for local development. It runs Ubuntu VMs on Linux (KVM) and macOS (Hypervisor.framework, Apple silicon).
 
-Git and ssh inside the guest can sign with the host's SSH agent (`SSH_AUTH_SOCK`).
+## Features
+
+- Images: Save an initialized VM as an image so later VMs are created faster.
+- SSH agent forwarding: Git and ssh inside the VM can sign with the host's SSH agent (`SSH_AUTH_SOCK`).
+- SSH over vsock: No SSH port to assign per VM.
+- Auto-start on SSH: A stopped VM starts when Zed or another client connects.
+- Guest scripts: Run steps once when a VM is created or on every boot.
+- Host actions: Keep powerful commands such as `gh` away from AI agents in the VM and let the VM run only the scripts you put on the host.
+- Nested virtualization: With `--nested`, KVM is available inside the VM.
 
 ## Setup
 
-The example below is for macOS. See [docs/installation.md](docs/installation.md) for details and for Linux.
+On macOS (Apple silicon), install with Homebrew. See [docs/installation.md](docs/installation.md) for building from source and for Linux.
 
 ```bash
 brew install rhoboro/tap/omvm
 omvm --version
 ```
 
-## Usage
+Create the config directory and add the files you need, based on the samples in [config/](config/). It can be left empty.
 
 ```bash
-# Copy the sample guest scripts and host actions
 mkdir -p ~/.config/omvm
-cp -R config/. ~/.config/omvm/
-# Build the base (otherwise the first create builds it)
-omvm init
-# Create a VM and run ~/.config/omvm/init.sh in it
-omvm create myvm --ssh-agent --actions -p 8080:8080
-omvm ssh myvm
-# Install and set up Docker by running ~/.config/omvm/scripts/docker.sh
-omvm run myvm docker
-
-# Save the VM, with init.sh already run, as the default image
-omvm image create myvm default
-# The default image is used automatically when it exists
-omvm create myvm2 --ssh-agent --actions -p 8081:8080
 ```
 
-`~/.config/omvm/init.sh` runs automatically, once, after a VM is created. If you save a VM that has run it with `omvm image create myvm default`, later `omvm create` commands start from that `default` image and finish much sooner.
+```text
+~/.config/omvm
+├── init.sh    # runs once after a VM is created
+├── scripts    # run inside a VM, as in omvm run myvm docker
+│   ├── docker.sh
+│   └── ...
+└── actions    # run on the host from a VM created with --actions
+```
 
-`omvm run` runs `~/.config/omvm/scripts/NAME.sh` inside a VM. See [Guest scripts](docs/installation.md#guest-scripts).
+The basic workflow is shown below. See [docs/usage.md](docs/usage.md) for more.
 
-In a VM created with `--actions`, the guest command `NAME` runs `~/.config/omvm/actions/NAME` on the host. See [Host actions](docs/installation.md#host-actions).
+```bash
+# Create a VM and run a command in it
+omvm create myvm
+omvm ssh myvm
+~$ uname -a
+Linux localhost 6.18.60 #1 SMP Mon Jun  1 16:28:39 CEST 2026 aarch64 GNU/Linux
+~$ logout
+Connection to myvm.omvm closed.
 
-### SSH configuration for external clients
-
-Add an `Include` line to the top of `~/.ssh/config` to connect with `ssh <VM name>.omvm`. See [Zed and external SSH clients](docs/installation.md#zed-and-external-ssh-clients).
+# Stop and delete the VM
+omvm stop myvm
+omvm delete myvm
+```
 
 ## Non-goals
 
 - Distributions other than Ubuntu
 - Mounting host directories
+- Joining the host network
 - Complex features that add dependencies
 
 ## Development
@@ -67,7 +77,7 @@ omvm delete --all -f
 rm -rf ~/.local/share/omvm
 rm -rf ~/.config/omvm
 brew uninstall omvm
-brew autoremove
+brew autoremove   # removes dependencies no longer needed
 ```
 
 Remove this by hand:

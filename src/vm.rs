@@ -1,10 +1,11 @@
+//! A VM's directory: creation, its files and sockets, and whether its worker runs.
 use crate::{
-    Result, VERSION, base,
+    Result, VERSION, atomic_dir, base,
     config::Config,
     disk::{Disk, check_command, clone_command},
-    err,
+    err, lock, name,
 };
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -19,8 +20,6 @@ const CONTROL_SOCKET: &str = "ctl.sock";
 const ACTION_SOCKET: &str = "action.sock";
 /// The longest socket name, whose path length `create` checks.
 const FREEZE_SOCKET: &str = "freeze.sock";
-const STAGING_PREFIX: &str = ".staging-";
-const TRASH_PREFIX: &str = ".trash-";
 /// How long to let a `locked` probe finish before trying its lock again.
 const PROBE_INTERVAL: Duration = Duration::from_millis(1);
 /// macOS limits a Unix socket path to 103 bytes plus the terminating NUL.
@@ -34,42 +33,15 @@ pub enum Base {
     Image(PathBuf),
 }
 
-pub fn name_ok(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 63
-        && name.as_bytes()[0].is_ascii_alphanumeric()
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-}
-/// Sorted valid names of the entries in `dir` that pass `keep`; none if `dir` is missing.
-pub fn names(dir: &Path, keep: impl Fn(&Path) -> bool) -> Result<Vec<String>> {
-    let entries = match fs::read_dir(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-        entries => entries?,
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        if let Ok(name) = entry.file_name().into_string()
-            && name_ok(&name)
-            && keep(&entry.path())
-        {
-            names.push(name);
-        }
-    }
-    names.sort();
-    Ok(names)
-}
 fn ssh_alias(name: &str) -> String {
     format!("{name}.omvm")
 }
+
 fn vm_path(state: &Path, name: &str) -> Result<PathBuf> {
-    if !name_ok(name) {
-        return Err(err("invalid VM name (use ASCII letters, digits, - and _)"));
-    }
+    name::check("VM", name)?;
     Ok(state.join(name))
 }
+
 pub fn state_dir(home: &Path) -> Result<PathBuf> {
     let path = std::env::var_os("OMVM_HOME")
         .map(PathBuf::from)
@@ -83,51 +55,21 @@ pub fn state_dir(home: &Path) -> Result<PathBuf> {
             "OMVM_HOME must be owned by the current user and not writable by others",
         ));
     }
-    builder.create(path.join(".locks"))?;
+    builder.create(path.join(lock::DIR))?;
     Ok(path.canonicalize()?)
-}
-/// Serializes state that VMs share: the base and images.
-pub fn state_lock(state: &Path) -> Result<File> {
-    lock(&state.join(".locks/.state"))
-}
-pub fn lifecycle_lock(state: &Path, name: &str) -> Result<File> {
-    // Keep the lock inode across VM deletion and re-creation.
-    lock(&vm_path(&state.join(".locks"), name)?)
-}
-/// An exclusive flock on `path`, held until the returned file is closed.
-fn lock(path: &Path) -> Result<File> {
-    let file = lock_file(path)?;
-    file.lock()?;
-    Ok(file)
-}
-fn lock_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-}
-/// Whether another process holds `file`'s exclusive lock. Probes share their lock,
-/// so they never mistake each other for a holder.
-fn locked(file: &File) -> io::Result<bool> {
-    match file.try_lock_shared() {
-        Ok(()) => file.unlock().map(|()| false),
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(e)) => Err(e),
-    }
 }
 
 /// Whether `dir` is a VM's, even if its configuration is missing or unreadable.
 fn is_vm(dir: &Path) -> bool {
     dir.join(CONFIG).exists() || dir.join(GUEST_CONFIG).exists()
 }
+
 /// Saved VMs by name.
 pub fn list(state: &Path) -> Result<Vec<Vm>> {
     let vm = |name| Vm {
         dir: state.join(name),
     };
-    Ok(names(state, is_vm)?.into_iter().map(vm).collect())
+    Ok(name::list(state, is_vm)?.into_iter().map(vm).collect())
 }
 
 /// What a worker records in its lease: its PID, then the omvm release it runs.
@@ -139,6 +81,7 @@ pub fn lease_text(pid: u32) -> String {
 pub struct Vm {
     pub dir: PathBuf,
 }
+
 impl Vm {
     pub fn load(state: &Path, name: &str) -> Result<Self> {
         let dir = vm_path(state, name)?;
@@ -147,6 +90,7 @@ impl Vm {
         }
         Ok(Self { dir })
     }
+
     /// Read only where needed, so a VM with a broken configuration can still be deleted.
     pub fn config(&self) -> Result<Config> {
         fs::read_to_string(self.dir.join(CONFIG))
@@ -154,6 +98,7 @@ impl Vm {
             .and_then(|text| Config::parse(&text))
             .map_err(|e| err(format!("read configuration of VM {}: {e}", self.name())))
     }
+
     pub fn create(
         state: &Path,
         name: &str,
@@ -171,12 +116,13 @@ impl Vm {
             ));
         }
         eprintln!("{name}: preparing guest disks");
-        publish(&dest, |dir| {
+        atomic_dir::publish(&dest, |dir| {
             let dir = dir.to_owned();
             Self { dir }.prepare(name, config, storage_gib, base)
         })?;
         Ok(Self { dir: dest })
     }
+
     fn prepare(&self, name: &str, config: &Config, storage_gib: u32, base: Base) -> Result<()> {
         let cfg = self.guest_config();
         fs::DirBuilder::new().mode(0o700).create(&cfg)?;
@@ -220,61 +166,74 @@ impl Vm {
         fs::write(&tmp, config.text())?;
         fs::rename(tmp, self.dir.join(CONFIG)).map_err(Into::into)
     }
+
     pub fn provisioned(&self) -> PathBuf {
         self.dir.join(PROVISIONED)
     }
+
     pub fn name(&self) -> &str {
         self.dir
             .file_name()
             .and_then(|name| name.to_str())
             .expect("validated VM name")
     }
+
     pub fn ssh_alias(&self) -> String {
         ssh_alias(self.name())
     }
+
     pub fn client_key(&self) -> PathBuf {
         self.dir.join("id_ed25519")
     }
+
     pub fn guest_config(&self) -> PathBuf {
         self.dir.join(GUEST_CONFIG)
     }
+
     /// Host end of the guest's sshd, created by the worker.
     pub fn ssh_socket(&self) -> PathBuf {
         self.dir.join(SSH_SOCKET)
     }
+
     /// Host end of the guest's stop requests, created by the worker.
     pub fn control_socket(&self) -> PathBuf {
         self.dir.join(CONTROL_SOCKET)
     }
+
     /// Host end of the guest's overlay disk freezes, created by the worker.
     pub fn freeze_socket(&self) -> PathBuf {
         self.dir.join(FREEZE_SOCKET)
     }
+
     /// Where the worker takes the guest's host action requests.
     pub fn action_socket(&self) -> PathBuf {
         self.dir.join(ACTION_SOCKET)
     }
+
     /// Exists if the latest start was a rescue.
     pub fn rescue(&self) -> PathBuf {
         self.dir.join("rescue")
     }
+
     /// Locked by the worker for its whole life; holds the worker's PID.
     pub fn lease_path(&self) -> PathBuf {
         self.dir.join("lease")
     }
+
     /// The VM's lease, or None while a worker holds it. The caller holds the lifecycle lock.
     pub fn lease(&self) -> io::Result<Option<File>> {
-        let file = lock_file(&self.lease_path())?;
+        let file = lock::open(&self.lease_path())?;
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(Some(file)),
-                Err(TryLockError::WouldBlock) if locked(&file)? => return Ok(None),
+                Err(TryLockError::WouldBlock) if lock::held(&file)? => return Ok(None),
                 // Only a probe was in the way.
                 Err(TryLockError::WouldBlock) => std::thread::sleep(PROBE_INTERVAL),
                 Err(TryLockError::Error(e)) => return Err(e),
             }
         }
     }
+
     pub fn worker_pid(&self) -> Result<libc::pid_t> {
         let lease = self.lease_path();
         // kill(2) gives 0 and negative PIDs a different meaning.
@@ -285,25 +244,30 @@ impl Vm {
             .filter(|&pid| pid > 1)
             .ok_or_else(|| err(format!("{} has no worker PID", lease.display())))
     }
+
     /// Whether the running worker is from this release. Another release's guest
     /// bootstrap may speak another protocol, except for stop requests.
     pub fn worker_is_current(&self) -> Result<bool> {
         Ok(fs::read_to_string(self.lease_path())?.lines().nth(1) == Some(VERSION))
     }
+
     pub fn running(&self) -> Result<bool> {
         match File::open(self.lease_path()) {
-            Ok(lease) => Ok(locked(&lease)?),
+            Ok(lease) => Ok(lock::held(&lease)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
+
     /// The VM directory itself, which is locked while init.sh runs.
     pub fn open_dir(&self) -> io::Result<File> {
         File::open(&self.dir)
     }
+
     pub fn provisioning(&self) -> Result<bool> {
-        Ok(locked(&self.open_dir()?)?)
+        Ok(lock::held(&self.open_dir()?)?)
     }
+
     /// Whether `dir` is still this VM's, not that of a deleted VM with the same name.
     pub fn is_dir(&self, dir: &File) -> Result<bool> {
         let (opened, current) = (dir.metadata()?, fs::metadata(&self.dir)?);
@@ -344,67 +308,10 @@ pub fn copy_overlay(from: &Path, to: &Path) -> Result<()> {
     check_command(copy.arg(to))
 }
 
-/// Fills a private directory and renames it to `dest`, which is therefore never partial.
-/// The caller holds the state lock.
-pub fn publish(dest: &Path, fill: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    sweep(dest.parent().expect("published directories have a parent"));
-    let staged = dest.with_file_name(format!("{STAGING_PREFIX}{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&staged)?;
-    let result = fill(&staged).and_then(|()| fs::rename(&staged, dest).map_err(Into::into));
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&staged);
-    }
-    result
-}
-
-/// Deletes `dir` after renaming it away, so an interruption never leaves it partial.
-pub fn remove_dir(dir: &Path) -> Result<()> {
-    let trash = dir.with_file_name(format!("{TRASH_PREFIX}{}", std::process::id()));
-    // Left by an earlier process with this PID.
-    remove_dir_if_exists(&trash)?;
-    fs::rename(dir, &trash)?;
-    // A concurrent sweep may delete it first.
-    remove_dir_if_exists(&trash).map_err(Into::into)
-}
-
-/// Deletes what interrupted commands left in `parent`. The state lock keeps staging
-/// directories that are still in use out of sight; trash is never needed again.
-fn sweep(parent: &Path) {
-    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        // Best effort: the next sweep tries again.
-        if name.starts_with(STAGING_PREFIX) || name.starts_with(TRASH_PREFIX) {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-fn remove_dir_if_exists(dir: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
-/// A directory named after `name` and the test process.
-#[cfg(test)]
-pub fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("omvm-{name}-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn valid_vm_names_are_safe_path_components() {
-        assert!(!name_ok("../foo"));
-        assert!(!name_ok(""));
-        assert!(name_ok("my-vm_1"));
-    }
+    use crate::scratch;
 
     #[test]
     fn probes_do_not_look_like_a_worker() {
@@ -446,30 +353,10 @@ mod tests {
         assert!(vm.is_dir(&dir).unwrap());
         dir.lock().unwrap();
         assert!(vm.provisioning().unwrap());
-        remove_dir(&vm.dir).unwrap();
+        atomic_dir::remove(&vm.dir).unwrap();
         fs::create_dir(&vm.dir).unwrap();
         assert!(!vm.is_dir(&dir).unwrap());
         assert!(!vm.provisioning().unwrap());
         fs::remove_dir_all(&vm.dir).unwrap();
-    }
-
-    #[test]
-    fn interrupted_leftovers_are_replaced_and_swept() {
-        let state = scratch("sweep");
-        let own = std::process::id().to_string();
-        for name in [".staging-1", ".trash-1", &format!(".trash-{own}"), "vm"] {
-            fs::create_dir(state.join(name)).unwrap();
-            fs::write(state.join(name).join("file"), "").unwrap();
-        }
-        remove_dir(&state.join("vm")).unwrap();
-        assert!(!state.join("vm").exists());
-        fs::create_dir(state.join(format!(".staging-{own}"))).unwrap();
-        publish(&state.join("new"), |_| Ok(())).unwrap();
-        let left: Vec<_> = fs::read_dir(&state)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(left, ["new"]);
-        fs::remove_dir_all(&state).unwrap();
     }
 }

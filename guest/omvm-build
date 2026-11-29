@@ -19,6 +19,7 @@ done
 
 for iface in lo eth0; do ip link set "$iface" up; done
 ip addr add "$ADDRESS" dev eth0
+ip link set eth0 mtu "$MTU"
 ip route add default via "$GATEWAY"
 echo "nameserver $DNS" > /mnt/etc/resolv.conf
 mount -o bind /dev /mnt/dev
@@ -40,7 +41,11 @@ Dir::Cache::pkgcache "";
 Dir::Cache::srcpkgcache "";
 // apt-get otherwise keeps every downloaded .deb in /var/cache/apt/archives.
 APT::Keep-Downloaded-Packages "false";
+// dpkg uses force-unsafe-io, so this flush keeps packages intact if the VM dies right after.
+DPkg::Post-Invoke { "sync"; };
 APT
+# dpkg otherwise syncs every unpacked file, which costs a host fsync per file.
+echo force-unsafe-io > /mnt/etc/dpkg/dpkg.cfg.d/90omvm
 apt() { chroot /mnt env DEBIAN_FRONTEND=noninteractive apt-get "$@"; }
 progress 'updating package lists'
 apt update >&2

@@ -1,5 +1,5 @@
 //! Linux guest networking: a passt child process provides user-mode NAT.
-use super::{DNS, GATEWAY, GUEST, PREFIX_LEN};
+use super::{DNS, GATEWAY, GUEST, MTU, PREFIX_LEN};
 use crate::{Result, err, remove_file_if_exists};
 use std::fs;
 use std::os::fd::OwnedFd;
@@ -31,18 +31,17 @@ pub fn start(dir: &Path, ports: &[(u16, u16)]) -> Result<(Passt, UnixStream)> {
     let ready = dir.join("passt.ready");
     remove_file_if_exists(&ready)?;
     let mut cmd = Command::new("passt");
-    cmd.args([
-        "-f", "-e", "-4", "-m", "1500", "-u", "none", "--fd", "0", "--pid",
-    ])
-    .arg(&ready)
-    // The guest configures these itself. The gateway address must not reach
-    // host loopback services.
-    .args(["--no-dhcp", "--no-map-gw", "-a", &GUEST.to_string()])
-    .args(["-n", &PREFIX_LEN.to_string(), "-g", &GATEWAY.to_string()])
-    .args(["--dns-forward", &DNS.to_string()])
-    // --fd serves only this socket. The worker holds the only peer, so even
-    // SIGKILL of the worker stops passt.
-    .stdin(Stdio::from(OwnedFd::from(peer)));
+    cmd.args(["-f", "-e", "-4", "-u", "none", "--fd", "0", "--pid"])
+        .arg(&ready)
+        .args(["-m", &MTU.to_string()])
+        // The guest configures these itself. The gateway address must not reach
+        // host loopback services.
+        .args(["--no-dhcp", "--no-map-gw", "-a", &GUEST.to_string()])
+        .args(["-n", &PREFIX_LEN.to_string(), "-g", &GATEWAY.to_string()])
+        .args(["--dns-forward", &DNS.to_string()])
+        // --fd serves only this socket. The worker holds the only peer, so even
+        // SIGKILL of the worker stops passt.
+        .stdin(Stdio::from(OwnedFd::from(peer)));
     for (host, guest) in ports {
         cmd.arg("-t").arg(format!("127.0.0.1/{host}:{guest}"));
     }

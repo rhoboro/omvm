@@ -1,10 +1,13 @@
 mod args;
+mod atomic_dir;
 mod base;
 mod commands;
 mod config;
 mod disk;
 mod guest_script;
 mod image;
+mod lock;
+mod name;
 mod runtime;
 mod ssh;
 mod vm;
@@ -53,6 +56,14 @@ fn remove_file_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
+/// A directory named after `name` and the test process.
+#[cfg(test)]
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("omvm-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 const USAGE: &str = "Usage: omvm <command>
   init                (builds or refreshes the Ubuntu base for new VMs)
   create NAME [-p HOST:GUEST] [--cpu COUNT] [--mem SIZE] [--disk GiB]
@@ -61,9 +72,9 @@ const USAGE: &str = "Usage: omvm <command>
   start NAME [--rescue]   (boots the base with the VM's system at /rescue)
   stop (NAME | --all) [-f]
   update NAME [--cpu COUNT] [--mem SIZE] [--disk GiB] [--overlay GiB]
-              [-p HOST:GUEST] [--remove-port HOST]
+              [-p HOST:GUEST] [--remove-port HOST] [--ssh-agent | --no-ssh-agent]
   list
-  ssh NAME            (starts the VM if it is stopped)
+  ssh NAME
   forward NAME PORT   (temporary loopback forwarding, mainly for OAuth callbacks)
   cp SRC DST          (one side is NAME:PATH)
   run NAME SCRIPT [ARG...]  (runs ~/.config/omvm/scripts/SCRIPT.sh)

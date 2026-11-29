@@ -1,5 +1,5 @@
 //! Saved VM systems (root and overlay) that new VMs can start from.
-use crate::{Result, base, err, runtime, vm};
+use crate::{Result, atomic_dir, base, err, name, runtime, vm};
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::DirBuilderExt;
@@ -12,11 +12,7 @@ fn dir(state: &Path) -> PathBuf {
 }
 
 fn path(state: &Path, name: &str) -> Result<PathBuf> {
-    if !vm::name_ok(name) {
-        return Err(err(
-            "invalid image name (use ASCII letters, digits, - and _)",
-        ));
-    }
+    name::check("image", name)?;
     Ok(dir(state).join(name))
 }
 
@@ -60,7 +56,7 @@ pub fn save(state: &Path, vm: &vm::Vm, name: &str) -> Result<()> {
         .mode(0o700)
         .recursive(true)
         .create(dir(state))?;
-    vm::publish(&dest, |staged| {
+    atomic_dir::publish(&dest, |staged| {
         // The lifecycle lock keeps the base unchanged; only the overlay needs a freeze.
         base::copy(&vm.dir, staged)?;
         let copy = || vm::copy_overlay(&vm.dir, staged);
@@ -75,7 +71,7 @@ pub fn save(state: &Path, vm: &vm::Vm, name: &str) -> Result<()> {
 
 /// Saved image names; the caller holds the state lock.
 fn names(state: &Path) -> Result<Vec<String>> {
-    vm::names(&dir(state), |_| true)
+    name::list(&dir(state), |_| true)
 }
 
 /// The caller holds the state lock.
@@ -88,7 +84,7 @@ pub fn list(state: &Path) -> Result<()> {
 }
 
 pub fn remove(state: &Path, name: &str) -> Result<()> {
-    vm::remove_dir(&find(state, name)?)
+    atomic_dir::remove(&find(state, name)?)
 }
 
 /// Remove every saved image.

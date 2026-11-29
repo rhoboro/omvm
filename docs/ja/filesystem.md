@@ -18,7 +18,7 @@
 1. libkrun が `<VM>/root/`（Alpine minirootfs の起動用ルート、virtiofs、読み取り専用）をルートとして起動し、`/omvm-init` を実行します。
 2. `base.img` を読み取り専用で `/run/omvm/lower` にマウントし、その中の `socat` で停止要求と SSH の中継を始めます。`overlay.img` は `/run/omvm/disk` にマウントします。`/run/omvm/lower` を下層、`/run/omvm/disk/upper` を上層とする overlayfs を `/run/omvm/root` に作ります。
 3. `unshare -m` と `pivot_root` で overlay を新しいルートにして、`/storage` と `/omvm-config` をマウントし、ネットワークを設定します（[network.md](network.md)）。
-4. SSH ホスト鍵と `authorized_keys` は `/omvm-config` から `/run` にコピーし、`/omvm-config` をアンマウントします。`--actions` の VM では、`omvm-action` とホストアクションごとのリンクも `/run/omvm/bin` に置きます。これらの情報は overlay に書き込まれません。
+4. SSH ホスト鍵と `authorized_keys` は `/omvm-config` から `/run` にコピーし、`/omvm-config` をアンマウントします。`--actions` の VM では、`omvm-action` とホストアクションごとのリンクを `/run/omvm/bin` に、ホストアクションの使い方を `/run/omvm/usage` に置きます。これらの情報は overlay に書き込まれません。
 5. 2 の `socat` が vsock の 22 番を `sshd` に中継します。ホスト側では libkrun が `<VM>/ssh.sock` として公開します。
 
 起動中の `image create` は `<VM>/freeze.sock`（vsock）を使います。2 の `socat` が `base.img` 内の `fsfreeze` で `overlay.img` を凍結し、ホストが改行を送るか接続を閉じると解除します。`overlay.img` は `base.img` の `/mnt` にもバインドマウントされます。overlayfs は層の中のマウントをたどらないため、ゲストのルートからは見えません。
@@ -28,6 +28,10 @@
 `start --rescue` では、`/` の上層を使い捨ての tmpfs にし、VM 本来のルートを `/rescue` にマウントします。`overlay.img` や `storage.img` がマウントできなくても起動を続けます。ただし、両方のイメージファイルがホスト上に必要です。
 
 `base.img` にはゲストから書き込めません。ワーカーが起動のたびに `<VM>/root/` の `omvm-init` を、ネットワークなどの値を埋め込んで上書きします（`src/vmm/mod.rs`）。
+
+ゲストの apt は、ディスク使用量を抑えるため `/etc/apt/apt.conf.d/90omvm` で既定値を変えています（パッケージリストの圧縮保存、キャッシュをメモリ上に作成、ダウンロードした `.deb` を残さない、接続のタイムアウト）。VM 内でこのファイルを編集するか、後に読まれる `99local` などで上書きできます。
+
+`/etc/dpkg/dpkg.cfg.d/90omvm` で `force-unsafe-io` を設定しているため、dpkg は展開したファイルを1つずつ同期しません。代わりに、apt が dpkg を実行するたびに、その後で `sync` を実行します（上記の設定ファイルの `DPkg::Post-Invoke`）。インストール中や、`dpkg -i` を直接実行した直後に、ホストのクラッシュやワーカーの強制終了で VM が止まると、パッケージが壊れることがあります。
 
 ### 容量と使い分け
 
@@ -40,7 +44,7 @@
 
 Rust の `target/` のように大きくなるビルド成果物は、次の基準で置き場所を選びます。
 
-- `~/app/target`（既定）: イメージに含まれ、そこから作る VM はビルド済みの状態で始まります。必要に応じて `--overlay` で広げます。
+- リポジトリの `target`（既定）: イメージに含まれ、そこから作る VM はビルド済みの状態で始まります。必要に応じて `--overlay` で広げます。
 - `/storage/target`: イメージが小さく保たれ、`target/` が膨らんでも `/` は影響を受けません。新しい VM では毎回フルビルドになり、容量は Docker と共有します。
 
 `/storage` に置く場合は `~/.cargo/config.toml` で指定します。シェルの rc を読まないプロセス（Zed の rust-analyzer など）にも設定が効きます。
@@ -60,7 +64,7 @@ target-dir = "/storage/target"
 | --- | --- |
 | `root/` | 起動用ルート |
 | `base.img` | Ubuntu Base に OpenSSH と socat を加えたルート（overlay の下層） |
-| `overlay.img` | ルートへの変更すべて。apt で入れたパッケージ、`/etc`、`/home/ubuntu` 配下（`~/app`、`mise` のツール、シェル履歴、各ツールの認証情報など） |
+| `overlay.img` | ルートへの変更すべて。apt で入れたパッケージ、`/etc`、`/home/ubuntu` 配下（`~/apps`、`mise` のツール、シェル履歴、各ツールの認証情報など） |
 | `provisioned` | `init.sh` の実行済みマーカー。あると `start` で `init.sh` を省略する |
 
 ### 保存されないもの
@@ -68,7 +72,7 @@ target-dir = "/storage/target"
 | 項目 | 理由 |
 | --- | --- |
 | `storage.img`（`/storage`、Docker のイメージ・コンテナ・ボリューム） | コピー対象外。新しい VM では空のディスクが作られる。Docker 本体は overlay にあるため保存される |
-| `config`（CPU・メモリ・ポート・SSH エージェント、ホストアクション、入れ子仮想化の利用有無） | `create` の引数で決まる |
+| `config`（CPU・メモリ・ポート・SSH エージェント、ホストアクション、入れ子仮想化の利用有無） | `create` と `update` の引数で決まる |
 | `guest-config/`（SSH ホスト鍵、`authorized_keys` の元） | VM ごとに生成する |
 | `known_hosts`、`ssh_config`、`ssh.sock`、`ctl.sock`、`freeze.sock`、`action.sock`、`rescue`、`console.log`、`lease` | VM ごとの実行時ファイル |
 | `/run`、`/tmp` | tmpfs |
@@ -77,7 +81,7 @@ target-dir = "/storage/target"
 
 ### 仕組み
 
-- コピー: `disk::clone_command`。macOS は `cp -a -c`（APFS の clonefile）、Linux は `cp -a --reflink=auto --sparse=always`。クローン可能なファイルシステムではブロックを共有するため、10 GiB の `overlay.img` でもすぐに終わり、容量も増えません。非対応なら通常のコピーです。
+- コピー: `disk::clone_command`。macOS は `cp -a -c`（APFS の clonefile）、Linux は `cp -a --reflink=auto --sparse=always`。クローン可能なファイルシステムではブロックを共有するため、10 GiB の `overlay.img` でもすぐに終わり、容量も増えません。非対応なら通常のコピーです。`base.img` は作成後に書き込まれないため、`base::copy` はハードリンクにします。VM とイメージはそのブロックとホストのページキャッシュを共有します。
 - 公開: `.images/.staging-<PID>/` に作ってから `rename` で `.images/<名前>` にします。同名のイメージがあれば失敗します。
 - 排他: `.locks/.state` の `flock` で、保存・削除・`create` のディスク準備を直列化します。保存元 VM はライフサイクルロック（`.locks/<VM名>`）を取ります。
 - 起動中の保存: `runtime::while_frozen` がゲストの `overlay.img` を凍結している間にコピーします。凍結時に dirty page が書き出されるため、未同期のデータも含め、ジャーナルが空の整合した状態で保存されます。凍結中は `/` への書き込みが待たされますが、クローンならすぐ終わります。`omvm` が途中で失敗したり強制終了されたりしても、接続が閉じるので凍結は解除されます。`init.sh` の実行中は保存できません。
@@ -119,6 +123,8 @@ $OMVM_HOME/
     └── passt.ready                        # Linux のみ。起動中だけ存在する
 ```
 
+VM ごとの `ssh_config` には `OMVM_HOME`、`omvm` 本体、設定ディレクトリのパスが入るため、これらは UTF-8 で改行、`"`、`\`、`$`、`%`、`` ` `` を含まないパスにしてください。macOS の Unix ソケットの長さ制限のため、`<状態ディレクトリ>/<VM名>/freeze.sock` は 103 バイト以内にします。VM 名は 63 文字以内かつ「90 − 状態ディレクトリの実パスのバイト数」文字以内です。例えば `/Users/alice/.local/share/omvm`（30 バイト）なら 60 文字までです。
+
 `OMVM_HOME` を途中で変えた場合、以前の場所は `omvm` から見つけられません。E2E テストは `/tmp/omvm-e2e.XXXXXXXX` を使い、終了時に削除します。テスト用の VM を削除できなかった場合は残ります。
 
 ### `OMVM_HOME` の外
@@ -130,7 +136,7 @@ $OMVM_HOME/
 | `~/.ssh/config` の `Include` 行 | ユーザー | 各 VM の `ssh_config` を読み込む。外部 SSH クライアント・Zed 向け |
 | シェルの設定ファイル | ユーザー | `OMVM_HOME`、`PATH` など |
 | Zed の接続履歴・設定 | Zed | `omvm url` の `ssh://<VM名>.omvm/...` で開いた接続。設定は `~/.config/zed/`、履歴は macOS では `~/Library/Application Support/Zed/`、Linux では `~/.local/share/zed/` |
-| macOS: Homebrew（`/opt/homebrew`）のパッケージ | ユーザー | libkrun、libkrunfw、e2fsprogs、libslirp。他のソフトと共有しうる |
+| macOS: Homebrew（`/opt/homebrew`）のパッケージ | ユーザー | `brew install rhoboro/tap/omvm` で入れた omvm、libkrun、libkrunfw、e2fsprogs、libslirp。他のソフトと共有しうる |
 | Linux: ディストリビューションのパッケージまたは `make install` | ユーザー | libkrun、libkrunfw、e2fsprogs、passt。ソースからビルドした libkrun は既定で `/usr/local` に入る |
 
 `omvm` が作らないもの: `~/.ssh/known_hosts`（`UserKnownHostsFile` に VM ごとのファイルを指定するため）、`/tmp` のファイル、launchd / systemd のサービス、キーチェーンの項目、`~/.config` のファイル。

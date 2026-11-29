@@ -13,6 +13,7 @@ pub struct Config {
     /// Exposes hardware virtualization to the guest (/dev/kvm).
     pub nested: bool,
 }
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -25,6 +26,7 @@ impl Default for Config {
         }
     }
 }
+
 impl Config {
     pub fn add_port(&mut self, (host, guest): (u16, u16)) -> Result<()> {
         if self.ports.iter().any(|(h, _)| *h == host) {
@@ -33,6 +35,7 @@ impl Config {
         self.ports.push((host, guest));
         Ok(())
     }
+
     pub fn remove_port(&mut self, host: u16) -> Result<()> {
         let count = self.ports.len();
         self.ports.retain(|(h, _)| *h != host);
@@ -41,6 +44,7 @@ impl Config {
         }
         Ok(())
     }
+
     pub fn parse(text: &str) -> Result<Self> {
         let mut c = Self::default();
         let mut lines = text.lines();
@@ -63,10 +67,12 @@ impl Config {
         }
         Ok(c)
     }
+
     pub fn ports_text(&self) -> String {
         let ports: Vec<_> = self.ports.iter().map(|(h, g)| format!("{h}:{g}")).collect();
         ports.join(",")
     }
+
     pub fn text(&self) -> String {
         let mut text = format!("{FORMAT}\ncpu\t{}\nmem\t{}\n", self.cpu, self.mem);
         if self.ssh_agent {
@@ -92,6 +98,7 @@ pub fn positive(value: &str) -> Result<u32> {
     }
     Ok(n)
 }
+
 /// Parses a memory size such as `512M` or `16G` into MiB.
 pub fn memory(value: &str) -> Result<u32> {
     let (n, scale) = match value.split_at_checked(value.len().saturating_sub(1)) {
@@ -101,10 +108,12 @@ pub fn memory(value: &str) -> Result<u32> {
     };
     memory_mib(n.parse::<u32>().ok().and_then(|n| n.checked_mul(scale)))
 }
+
 fn memory_mib(mib: Option<u32>) -> Result<u32> {
     mib.filter(|&mib| mib >= MIN_MEMORY_MIB)
         .ok_or_else(|| err(format!("memory must be at least {MIN_MEMORY_MIB}M")))
 }
+
 /// Parses a HOST:GUEST port mapping.
 pub fn port(value: &str) -> Result<(u16, u16)> {
     let (host, guest) = value
@@ -112,6 +121,7 @@ pub fn port(value: &str) -> Result<(u16, u16)> {
         .ok_or_else(|| err("port must be HOST:GUEST"))?;
     Ok((port_number(host)?, port_number(guest)?))
 }
+
 pub fn port_number(value: &str) -> Result<u16> {
     value
         .parse()
@@ -119,12 +129,14 @@ pub fn port_number(value: &str) -> Result<u16> {
         .filter(|&n| n != 0)
         .ok_or_else(|| err(format!("port {value:?} must be between 1 and 65535")))
 }
+
 pub fn cpus(value: &str) -> Result<u8> {
     match value.parse::<u8>() {
         Ok(n @ 1..=32) => Ok(n),
         _ => Err(err("CPU count must be between 1 and 32")),
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +164,7 @@ mod tests {
         assert_eq!(Config::parse(&text).unwrap().text(), text);
         assert_eq!(Config::parse(&text).unwrap().cpu, 2);
     }
+
     #[test]
     fn invalid_input() {
         assert!(Config::parse("omvm-1\nssh-agent\tbogus\n").is_err());
