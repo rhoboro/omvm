@@ -1,9 +1,23 @@
 #!/bin/sh
 # Runs the host's actions/NAME in the config directory: omvm-action NAME [ARG...], or NAME [ARG...]
-# through a link named NAME; without arguments, lists the actions' usage. src/vmm/action.rs
-# sets ACTION_PORT below the shebang and describes the protocol. The script's stdout and
-# stderr both arrive on stdout, and its exit status becomes this command's.
+# through a copy named NAME; without arguments, lists the actions' usage. src/vmm/action/
+# sets ACTION_PORT, REQUEST_VERSION and STATUS_VERSION below the shebang, and its
+# protocol.rs defines what this script sends. The script's stdout and stderr both arrive
+# on stdout, and its exit status becomes this command's.
 set -eu
+# connect (below) runs this script again for each connection, with OMVM_ACTION_IO set:
+# stdin and stdout are then the connection, and fd 4 is the caller's stdout.
+case ${OMVM_ACTION_IO:-} in
+send)
+    # A refused request may end the connection before all of it is written.
+    cat "$OMVM_ACTION_MESSAGE" 2>/dev/null || :
+    exec cat >&4
+    ;;
+status)
+    printf '%s\0%s\0' "$STATUS_VERSION" "$OMVM_ACTION_TOKEN"
+    exec cat >&4
+    ;;
+esac
 name=${0##*/}
 if [ "$name" = omvm-action ]; then
     # Written by /omvm-init.
@@ -15,14 +29,17 @@ fi
 # All of stdin first: the request carries its length. A terminal is not forwarded:
 # the request would wait for Ctrl-D even if the script never reads it.
 input=$(mktemp)
-trap 'rm -f "$input"' EXIT
+message=$(mktemp)
+trap 'rm -f "$input" "$message"' EXIT
 [ -t 0 ] || cat >"$input"
+token=$(cat /proc/sys/kernel/random/uuid)
 
 field() { printf '%s\0' "$1"; }
 # A context variable $1, sent only if its value $2 is set.
 context() { [ -z "$2" ] || field "$1=$2"; }
 request() {
-    printf 'omvm-action/3\0'
+    field "$REQUEST_VERSION"
+    field "$token"
     field "$name"
     field "$#"
     for arg; do field "$arg"; done
@@ -45,30 +62,20 @@ request() {
     field "$(($(wc -c <"$input")))"
 }
 
-# shut-none: the host learns the end of stdin from the request, not from a shutdown
-# (see src/vmm/action.rs). By default socat gives up on the script's output 0.5 s
-# after the request ends; wait up to about 11 days (whose milliseconds fit in an int).
+# Runs this script as $1 (send or status) on a new connection. With nofork, socat becomes the script, so
+# nothing waits for the connection to become writable: once the host resets it with output
+# still unread, Linux never reports it writable, while blocking reads and writes still end.
 # -d0 drops the warning that socat may not read the local CID from /dev/vsock.
-# The host ends the output with NUL, "omvm-action exit ", the exit status in three digits,
-# and a newline. perl (Ubuntu's essential perl-base) prints the output as it arrives,
-# holding back only what could still become that status, and exits with the status.
-# Without it, as when the connection breaks, it prints the rest and exits with 255.
-{ request "$@"; cat "$input"; } |
-    socat -d0 -t 1000000 - "VSOCK-CONNECT:2:$ACTION_PORT,shut-none" |
-    perl -e '
-        $| = 1;
-        my ($mark, $buf) = ("\0omvm-action exit ", "");
-        # Whether $_[0] is the status or could still become it.
-        sub partial {
-            my ($text, $n) = ($_[0], length $mark);
-            return substr($mark, 0, length $text) eq $text if length $text <= $n;
-            return substr($text, 0, $n) eq $mark && substr($text, $n) =~ /\A[0-9]{0,3}\z|\A[0-9]{3}\n\z/;
-        }
-        while (sysread(STDIN, $buf, 65536, length $buf)) {
-            my $at = rindex($buf, "\0");
-            print substr($buf, 0, $at >= 0 && partial(substr($buf, $at)) ? $at : length $buf, "");
-        }
-        exit $1 if $buf =~ /\A\0omvm-action exit ([0-9]{3})\n\z/;
-        print $buf;
-        exit 255;
-    '
+connect() {
+    OMVM_ACTION_IO=$1 OMVM_ACTION_MESSAGE=$message OMVM_ACTION_TOKEN=$token \
+        socat -d0 "VSOCK-CONNECT:2:$ACTION_PORT" EXEC:/run/omvm/bin/omvm-action,nofork 4>&1
+}
+
+{ request "$@"; cat "$input"; } >"$message"
+connect send || :
+# Without a status, as when the connection breaks, exit with 255.
+status=$(connect status) || status=
+case $status in
+'' | *[!0-9]*) exit 255 ;;
+*) exit "$status" ;;
+esac

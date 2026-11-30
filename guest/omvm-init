@@ -1,6 +1,6 @@
 #!/bin/sh
-# src/vmm/mod.rs sets the uppercase variables below the shebang; RESCUE and AGENT_PORT
-# are optional.
+# src/vmm/mod.rs sets the uppercase variables below the shebang; RESCUE, AGENT_PORT,
+# and ACTION_* are optional.
 # Executed as the supervised workload of libkrun's init (not PID 1).
 # shellcheck disable=SC3040 # BusyBox ash (boot root) and dash (Ubuntu) support pipefail.
 set -eu -o pipefail
@@ -11,7 +11,6 @@ lower=$stage/lower
 disk=$stage/disk
 scratch=$stage/scratch
 workload=
-config=/omvm-config
 
 # The host shows lines with this prefix while it waits for SSH.
 progress() {
@@ -63,14 +62,14 @@ cleanup() {
     stop_tasks
     stop_relays
     sync
-    # Children first. These are only the bootstrap's own mounts, so paths need no decoding.
-    # shellcheck disable=SC2013 # These paths have no spaces.
-    for path in $(awk -v prefix="$stage/" '
+    # Children first, in one umount: each exec costs milliseconds. These are only the
+    # bootstrap's own mounts, so paths need no decoding and have no spaces.
+    paths=$(awk -v prefix="$stage/" '
         index($5, prefix) == 1 { path[++n] = $5 }
         END { for (; n > 0; n--) print path[n] }
-    ' /proc/self/mountinfo); do
-        umount "$path" || rc=1
-    done
+    ' /proc/self/mountinfo)
+    # shellcheck disable=SC2086 # One argument per path.
+    [ -z "$paths" ] || umount $paths || rc=1
     sync
     exit "$rc"
 }
@@ -90,10 +89,14 @@ stop() {
     trap : USR1
     set +e
     # shellcheck disable=SC2016 # Expanded by the workload's shell.
+    # The start hooks hold the setup lock; waiting for them lets the stop hooks see the
+    # daemons they start. omvm run scripts hold it too, so the wait is short.
     [ -z "$workload" ] || nsenter -t "$workload" -m /bin/sh -c '
         cd /root
+        exec 9>/run/omvm/setup.lock
+        flock -w 1 9
         for hook in /etc/omvm/stop.d/*; do
-            if [ -x "$hook" ]; then "$hook" || echo "omvm-init: $hook failed" >&2; fi
+            if [ -x "$hook" ]; then "$hook" 9>&- || echo "omvm-init: $hook failed" >&2; fi
         done
     ' </dev/null >&2
     exit 0
@@ -104,48 +107,50 @@ if [ "${1:-}" = services ]; then
     exec 8<&-
     mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
     mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp
-    mkdir -p /run/lock /run/sshd "$stage" "$config" /storage
+    mkdir -p /run/lock /run/sshd "$stage" /storage
     # sshd reads authorized_keys as the user, who may only traverse the stage.
     chmod 711 "$stage"
-    mount -t ext4 -o discard "LABEL=$STORAGE_LABEL" /storage || [ -n "${RESCUE:-}" ]
-    mount -t virtiofs -o ro,nosuid,nodev,noexec omvm-config "$config"
+    # The disk reads overlap the network setup.
+    mount -t ext4 -o discard "LABEL=$STORAGE_LABEL" /storage &
+    storage=$!
 
-    for iface in lo eth0; do ip link set "$iface" up; done
     # The host's NAT uses fixed addresses, so there is no DHCP round trip.
-    ip addr add "$ADDRESS" dev eth0
-    ip link set eth0 mtu "$MTU"
-    ip route add default via "$GATEWAY"
+    ip -batch - <<NET
+link set lo up
+link set eth0 up mtu $MTU
+addr add $ADDRESS dev eth0
+route add default via $GATEWAY
+NET
     echo "nameserver $DNS" > /etc/resolv.conf
 
-    install -m 0644 "$config/key.pub" "$stage/authorized_keys"
-    install -m 0600 "$config/ssh_host_ed25519_key" "$stage/ssh_host_ed25519_key"
+    umask 022
+    printf '%s\n' "$AUTHORIZED_KEY" > "$stage/authorized_keys"
+    (umask 077 && printf '%s\n' "$HOST_KEY" > "$stage/ssh_host_ed25519_key")
     # sshd takes only the first SetEnv line, so sessions get their variables on one.
     session_env=LANG=C.UTF-8
-    if [ -f "$config/omvm-action" ]; then
-        # Host actions: a link per name to the client, after the guest's own commands,
-        # and the usage the client prints.
+    if [ -n "${ACTION_CLIENT:-}" ]; then
+        # Host actions: the client, a copy per name, after the guest's own commands, and
+        # the usage the client prints. Only mkdir and chmod are not builtins.
         mkdir "$stage/bin"
-        install -m 0755 "$config/omvm-action" "$stage/bin/omvm-action"
-        install -m 0644 "$config/usage" "$stage/usage"
-        while IFS= read -r name; do ln -s omvm-action "$stage/bin/$name"; done <"$config/actions"
+        printf '%s\n' "$ACTION_CLIENT" > "$stage/bin/omvm-action"
+        for name in $ACTION_NAMES; do printf '%s\n' "$ACTION_CLIENT" > "$stage/bin/$name"; done
+        chmod 755 "$stage/bin"/*
+        printf '%s' "$ACTION_USAGE" > "$stage/usage"
         session_env="$session_env PATH=$PATH:$stage/bin"
     fi
-    umount "$config"
     ssh_config=$stage/sshd_config
-    cat > "$ssh_config" <<'CONFIG'
-AddressFamily inet
-HostKey /run/omvm/ssh_host_ed25519_key
-AuthorizedKeysFile /run/omvm/authorized_keys
-PermitRootLogin no
-AuthenticationMethods publickey
-AllowAgentForwarding yes
-Subsystem sftp internal-sftp
-PidFile /run/sshd.pid
-# Host connections arrive from socat on loopback. Startup probes close before
-# authenticating, which would otherwise lock out every host connection.
-PerSourcePenaltyExemptList 127.0.0.1
-CONFIG
-    echo "AllowUsers $GUEST_USER" >> "$ssh_config"
+    # Host connections arrive from socat on loopback. Startup probes close before
+    # authenticating, which would otherwise lock out every host connection.
+    printf '%s\n' 'AddressFamily inet' \
+        "HostKey $stage/ssh_host_ed25519_key" \
+        "AuthorizedKeysFile $stage/authorized_keys" \
+        'PermitRootLogin no' \
+        'AuthenticationMethods publickey' \
+        'AllowAgentForwarding yes' \
+        'Subsystem sftp internal-sftp' \
+        'PidFile /run/sshd.pid' \
+        'PerSourcePenaltyExemptList 127.0.0.1' \
+        "AllowUsers $GUEST_USER" > "$ssh_config"
     # Without udev, /dev/kvm is root's alone; Ubuntu's udev rule gives it to the kvm group.
     if [ -c /dev/kvm ]; then chgrp kvm /dev/kvm && chmod 0660 /dev/kvm; fi
     if [ -n "${AGENT_PORT:-}" ]; then
@@ -157,12 +162,15 @@ CONFIG
     echo "SetEnv $session_env" >> "$ssh_config"
     # omvm run scripts take this lock as the user.
     install -m 0600 -o "$GUEST_USER" /dev/null "$stage/setup.lock"
-    # Services such as Docker register start hooks. Run them without delaying
-    # sshd, under the lock that omvm run scripts take. Daemons they start inherit
-    # neither the lock nor anything its holder waits for.
+    wait "$storage" || [ -n "${RESCUE:-}" ]
+    # Services such as Docker register start hooks. Run them once sshd listens (its PID
+    # file appears), so they don't compete with it for the CPU, under the lock that omvm
+    # run scripts take. Daemons they start inherit neither the lock nor anything its
+    # holder waits for.
     (
         exec 9>"$stage/setup.lock" </dev/null
         flock 9
+        until [ -e /run/sshd.pid ]; do sleep 0.01; done
         cd /root
         for hook in /etc/omvm/start.d/*; do
             [ -x "$hook" ] || continue
@@ -180,7 +188,25 @@ mount --make-rprivate /
 mount -t tmpfs -o mode=0755 tmpfs /run
 mkdir -p "$root" "$lower" "$disk" "$scratch"
 trap cleanup EXIT
-mount -t ext4 -o ro "LABEL=$BASE_LABEL" "$lower"
+# The two disks' reads overlap.
+mount -t ext4 -o ro "LABEL=$BASE_LABEL" "$lower" &
+base=$!
+# libkrun's /dev has /dev/fd but none of the links, modes, or devpts options that
+# udev and systemd would set. Their execs run alongside the boot.
+{
+    ln -s /proc/self/fd/0 /dev/stdin
+    ln -s /proc/self/fd/1 /dev/stdout
+    ln -s /proc/self/fd/2 /dev/stderr
+    chmod 666 /dev/fuse /dev/net/tun
+    mount -o remount,gid=5,mode=620 /dev/pts
+} &
+devices=$!
+overlay=1
+if ! mount -t ext4 -o discard "LABEL=$OVERLAY_LABEL" "$disk"; then
+    [ -n "${RESCUE:-}" ]
+    overlay=
+fi
+wait "$base"
 # The host's only way to stop the VM, and its way to sshd (the VM's ctl.sock and
 # ssh.sock). They run in the base, out of reach of what the user installs or removes.
 trap stop USR1
@@ -188,15 +214,14 @@ relay "VSOCK-LISTEN:$CONTROL_PORT,fork" "SYSTEM:kill -USR1 $$ && echo ok"
 # Without nodelay, Nagle delays each SSH handshake round trip. The retries wait for sshd:
 # on macOS, libkrun spins for 5 seconds on a connection that the guest closes first.
 # socat's default 8 KiB buffer limits guest-to-host transfers to about a third of the speed.
-relay -b 262144 "VSOCK-LISTEN:$SSH_PORT,fork" TCP4:127.0.0.1:22,nodelay,retry=100,interval=0.01
+relay -b 262144 "VSOCK-LISTEN:$SSH_PORT,fork" TCP4:127.0.0.1:22,nodelay,retry=1000,interval=0.001
 
-mount -t ext4 -o discard "LABEL=$OVERLAY_LABEL" "$disk" || [ -n "${RESCUE:-}" ]
 if [ -n "${RESCUE:-}" ]; then
     echo 'omvm-init: rescue mode: changes to / are discarded; the VM system is at /rescue' >&2
     mount -t tmpfs -o mode=0755 tmpfs "$scratch"
     mount_root "$scratch" "$root"
     mkdir "$root/rescue"
-    if mountpoint -q "$disk"; then mount_root "$disk" "$root/rescue"; fi
+    if [ -n "$overlay" ]; then mount_root "$disk" "$root/rescue"; fi
 else
     mount_root "$disk" "$root"
 fi
@@ -205,11 +230,12 @@ fi
 # doesn't show (it never crosses mounts in its layers), and have no /dev/null.
 # Ignoring SIGPIPE would need quotes, which socat strips; with a handler, a write
 # to a closed connection only fails.
-if mountpoint -q "$disk"; then
+if [ -n "$overlay" ]; then
     mount -o bind "$disk" "$lower/mnt"
     relay "VSOCK-LISTEN:$FREEZE_PORT,fork" "SYSTEM:trap true PIPE; fsfreeze -f /mnt || exit; \
 echo frozen; read -r _; fsfreeze -u /mnt && echo thawed"
 fi
+wait "$devices"
 # chroot alone would keep libkrun's initial root at the top of the mount tree,
 # and a process joining a container's namespace (docker exec) would land there.
 # Give the workload its own namespace whose real root is the overlay.

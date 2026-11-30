@@ -1,5 +1,6 @@
 //! Parses command-line arguments into typed options; has no other effects.
-use crate::config::{Config, cpus, memory, port, port_number, positive};
+use crate::config::{Config, cpus, gib, memory, port, port_number};
+use crate::disk::Disk;
 use crate::{Result, err};
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -38,8 +39,8 @@ impl CreateOptions {
                 "-p" | "--port" => config.add_port(port(&value("HOST:GUEST")?)?)?,
                 "--cpu" => cpu = Some(cpus(&value("COUNT")?)?),
                 "--mem" => mem = Some(memory(&value("SIZE")?)?),
-                "--disk" => storage_gib = positive(&value("GiB")?)?,
-                "--overlay" => overlay_gib = Some(positive(&value("GiB")?)?),
+                "--disk" => storage_gib = gib(&value("GiB")?)?,
+                "--overlay" => overlay_gib = Some(gib(&value("GiB")?)?),
                 "--image" => image = Some(value("IMAGE")?),
                 "--no-image" if inline.is_none() => no_image = true,
                 "--ssh-agent" if inline.is_none() => ssh_agent = true,
@@ -106,8 +107,8 @@ fn switch(name: &str, on: bool, off: bool, env: impl Fn(&str) -> Option<OsString
 pub struct UpdateOptions {
     cpu: Option<u8>,
     mem: Option<u32>,
-    pub storage_gib: Option<u32>,
-    pub overlay_gib: Option<u32>,
+    storage_gib: Option<u32>,
+    overlay_gib: Option<u32>,
     added_ports: Vec<(u16, u16)>,
     removed_ports: Vec<u16>,
     ssh_agent: Option<bool>,
@@ -128,8 +129,8 @@ impl UpdateOptions {
             match opt {
                 "--cpu" => options.cpu = Some(cpus(&value("COUNT")?)?),
                 "--mem" => options.mem = Some(memory(&value("SIZE")?)?),
-                "--overlay" => options.overlay_gib = Some(positive(&value("GiB")?)?),
-                "--disk" => options.storage_gib = Some(positive(&value("GiB")?)?),
+                "--overlay" => options.overlay_gib = Some(gib(&value("GiB")?)?),
+                "--disk" => options.storage_gib = Some(gib(&value("GiB")?)?),
                 "-p" | "--port" => options.added_ports.push(port(&value("HOST:GUEST")?)?),
                 "--remove-port" => options.removed_ports.push(port_number(&value("HOST")?)?),
                 "--ssh-agent" if inline.is_none() => ssh_agent = true,
@@ -143,6 +144,17 @@ impl UpdateOptions {
         Ok(options)
     }
 
+    /// The disks to resize and their new sizes in GiB.
+    pub fn resizes(&self) -> impl Iterator<Item = (Disk, u32)> {
+        [
+            (Disk::Overlay, self.overlay_gib),
+            (Disk::Storage, self.storage_gib),
+        ]
+        .into_iter()
+        .filter_map(|(disk, size)| Some((disk, size?)))
+    }
+
+    /// Applies the changes other than disk sizes.
     pub fn apply(&self, config: &mut Config) -> Result<()> {
         config.cpu = self.cpu.unwrap_or(config.cpu);
         config.mem = self.mem.unwrap_or(config.mem);

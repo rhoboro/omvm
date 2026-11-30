@@ -46,6 +46,7 @@ api! {
     fn krun_set_log_level(u32);
     fn krun_set_vm_config(u32, u8, u32);
     fn krun_add_virtiofs3(u32, Str, Str, u64, bool);
+    fn krun_fs_add_overlay_file(u32, Str, Str, *const u8, usize, u32, bool);
     fn krun_add_disk(u32, Str, Str, bool);
     fn krun_set_exec(u32, Str, *const Str, *const Str);
     #[cfg(target_os = "linux")]
@@ -145,6 +146,25 @@ impl Context {
         Ok(())
     }
 
+    /// Adds a read-only file `name` with `data` to the root of the virtio-fs mount `tag`,
+    /// hiding a host file of the same name.
+    pub fn add_file(&self, tag: &str, name: &str, data: &'static [u8], mode: u32) -> Result<()> {
+        let ctag = CString::new(tag)?;
+        let cname = CString::new(name)?;
+        checked(&format!("add {name} to {tag}"), unsafe {
+            (self.api.krun_fs_add_overlay_file)(
+                self.id,
+                ctag.as_ptr(),
+                cname.as_ptr(),
+                data.as_ptr(),
+                data.len(),
+                mode,
+                false,
+            )
+        })?;
+        Ok(())
+    }
+
     /// Attaches a raw disk image as a virtio-blk device.
     pub fn add_disk(&self, name: &str, path: &Path, read_only: bool) -> Result<()> {
         let cname = CString::new(name)?;
@@ -156,11 +176,16 @@ impl Context {
     }
 
     /// Runs `init` as the guest's first process with an empty environment,
-    /// so host secrets are never copied into the guest.
-    pub fn set_init(&self, init: &CStr) -> Result<()> {
+    /// so host secrets are never copied into the guest. libkrun puts the
+    /// environment on the kernel command line, so `kernel_params` go there; the
+    /// kernel consumes the ones it knows.
+    pub fn set_init(&self, init: &CStr, kernel_params: &[&CStr]) -> Result<()> {
         // libkrun reads envp up to its MAX_ARGS length even though the first
         // null entry terminates it, so back it with a full-size array.
-        let envp = [ptr::null(); 4096];
+        let mut envp = [ptr::null(); 4096];
+        for (entry, param) in envp.iter_mut().zip(kernel_params) {
+            *entry = param.as_ptr();
+        }
         checked("set guest init", unsafe {
             (self.api.krun_set_exec)(self.id, init.as_ptr(), ptr::null(), envp.as_ptr())
         })?;

@@ -1,11 +1,11 @@
 //! The host's SSH access to a guest: the generated client config, the OpenSSH commands
 //! that use it, and the proxy to the VM's socket.
-use crate::{Result, base, err, guest_script, runtime, vm::Vm};
+use crate::{Result, base, err, runtime, vm::Vm};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::num::NonZeroU16;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,10 @@ pub fn proxy(socket: &Path) -> Result<()> {
             socket.display()
         ))
     })?;
+    // libkrun stalls every vsock connection of the VM while one host socket is full.
+    // Out of SSH's process group, a stopped SSH (Ctrl-Z) does not stop this relay.
+    // SAFETY: setpgid takes plain integers and has no memory-safety preconditions.
+    unsafe { libc::setpgid(0, 0) };
     let upstream = stream.try_clone()?;
     // Unbuffered handles: SSH must see each chunk as soon as it arrives.
     let stdin = File::from(io::stdin().as_fd().try_clone_to_owned()?);
@@ -28,17 +32,19 @@ pub fn proxy(socket: &Path) -> Result<()> {
         let _ = upstream.shutdown(Shutdown::Write);
     });
     let stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-    match relay(&stream, stdout) {
+    match relay_buffered(&stream, stdout) {
         // SSH closes the pipe once its session ends.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         result => Ok(result?),
     }
 }
 
+const RELAY_CHUNK: usize = 64 * 1024;
+
 /// A plain read/write loop. On Linux, io::copy splices between pipes and sockets,
 /// which stalled SSH's handshake through this proxy.
 fn relay(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
-    let mut buf = [0; 64 * 1024];
+    let mut buf = [0; RELAY_CHUNK];
     loop {
         match from.read(&mut buf)? {
             0 => return Ok(()),
@@ -47,11 +53,71 @@ fn relay(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
     }
 }
 
-/// Runs `script` in the guest under the setup lock.
-pub fn script_command(vm: &Vm, script: &str, args: &[String], tty: bool) -> Command {
-    let mut cmd = command(vm, tty);
-    cmd.arg(setup_command(script, args));
-    cmd
+/// `relay` that keeps reading `from` while `to` is full, holding what it read in memory.
+/// SSH's channel windows bound how much the guest sends unread. Until `to` fills, it
+/// makes the same calls as `relay`; a reader thread instead slowed bulk transfers.
+fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Result<()> {
+    set_nonblocking(&to)?;
+    let mut buf = [0; RELAY_CHUNK];
+    let mut pending = Vec::new();
+    let mut open = true;
+    while open || !pending.is_empty() {
+        let (mut readable, mut writable) = (true, false);
+        if !pending.is_empty() {
+            // poll(2) skips a negative descriptor.
+            let fd = if open { from.as_raw_fd() } else { -1 };
+            let mut fds =
+                [(fd, libc::POLLIN), (to.as_raw_fd(), libc::POLLOUT)].map(|(fd, events)| {
+                    libc::pollfd {
+                        fd,
+                        events,
+                        revents: 0,
+                    }
+                });
+            // SAFETY: fds is a live array of two pollfd.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            (readable, writable) = (fds[0].revents != 0, fds[1].revents != 0);
+        }
+        if writable {
+            let n = write_some(&mut to, &pending)?;
+            pending.drain(..n);
+        }
+        if readable {
+            let n = from.read(&mut buf)?;
+            open = n > 0;
+            let written = if pending.is_empty() && open {
+                write_some(&mut to, &buf[..n])?
+            } else {
+                0
+            };
+            pending.extend_from_slice(&buf[written..n]);
+        }
+    }
+    Ok(())
+}
+
+/// Writes what `to` takes now.
+fn write_some(to: &mut impl Write, data: &[u8]) -> io::Result<usize> {
+    match to.write(data) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
+        result => result,
+    }
+}
+
+fn set_nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
+    let fd = fd.as_raw_fd();
+    // SAFETY: fcntl on a live descriptor with integer arguments.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Guest processes using the host agent need a loaded key.
@@ -173,7 +239,8 @@ fn client(program: &str, vm: &Vm) -> Command {
     cmd
 }
 
-fn quote(s: &str) -> String {
+/// `s` as a single-quoted shell word.
+pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -183,24 +250,30 @@ pub fn status_code(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
-/// `args` become the script's positional parameters.
-fn setup_command(script: &str, args: &[String]) -> String {
-    let source = format!("{}{script}", guest_script::PRELUDE);
-    let mut command = format!(
-        "exec /bin/sh -c {} omvm-setup {}",
-        quote(guest_script::LOCKED),
-        quote(&source)
-    );
-    for arg in args {
-        command.push(' ');
-        command.push_str(&quote(arg));
-    }
-    command
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_guest_is_read_while_ssh_is_not() {
+        let data: Vec<u8> = (0..4 << 20).map(|i| i as u8).collect();
+        let (mut guest, host) = UnixStream::pair().unwrap();
+        let (mut ssh, proxy) = UnixStream::pair().unwrap();
+        let relay = thread::spawn(move || relay_buffered(&host, proxy));
+        // Far more than the sockets hold, written before SSH reads any of it.
+        guest.write_all(&data).unwrap();
+        drop(guest);
+        let mut received = vec![];
+        ssh.read_to_end(&mut received).unwrap();
+        relay.join().unwrap().unwrap();
+        assert!(received == data);
+    }
+
+    #[test]
+    fn exit_codes_pass_through_and_signals_add_128() {
+        assert_eq!(status_code(ExitStatus::from_raw(3 << 8)), 3);
+        assert_eq!(status_code(ExitStatus::from_raw(libc::SIGKILL)), 137);
+    }
 
     #[test]
     fn ssh_command_reads_only_the_vm_config() {

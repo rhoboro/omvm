@@ -2,7 +2,7 @@
 use crate::{
     Result, VERSION, atomic_dir, base,
     config::Config,
-    disk::{Disk, check_command, clone_command},
+    disk::{self, Disk, check_command},
     err, lock, name,
 };
 use std::fs::{self, File, TryLockError};
@@ -15,9 +15,6 @@ use std::time::Duration;
 const CONFIG: &str = "config";
 const GUEST_CONFIG: &str = "guest-config";
 const PROVISIONED: &str = "provisioned";
-const SSH_SOCKET: &str = "ssh.sock";
-const CONTROL_SOCKET: &str = "ctl.sock";
-const ACTION_SOCKET: &str = "action.sock";
 /// The longest socket name, whose path length `create` checks.
 const FREEZE_SOCKET: &str = "freeze.sock";
 /// How long to let a `locked` probe finish before trying its lock again.
@@ -29,8 +26,8 @@ const MAX_SOCKET_PATH: usize = 103;
 pub enum Base {
     /// The base directory (see `base`) with an empty overlay of this size in GiB.
     Fresh(PathBuf, u32),
-    /// A saved image directory (see `image`).
-    Image(PathBuf),
+    /// A saved image directory (see `image`) and an optional overlay size override.
+    Image(PathBuf, Option<u32>),
 }
 
 fn ssh_alias(name: &str) -> String {
@@ -99,13 +96,9 @@ impl Vm {
             .map_err(|e| err(format!("read configuration of VM {}: {e}", self.name())))
     }
 
-    pub fn create(
-        state: &Path,
-        name: &str,
-        config: &Config,
-        storage_gib: u32,
-        base: Base,
-    ) -> Result<Self> {
+    /// The directory for a new VM `name`, checked before any slow preparation.
+    /// The caller holds the VM's lifecycle lock until `create`.
+    pub fn new_dir(state: &Path, name: &str) -> Result<PathBuf> {
         let dest = vm_path(state, name)?;
         if dest.exists() {
             return Err(err(format!("VM {name} already exists")));
@@ -115,12 +108,19 @@ impl Vm {
                 "VM path is too long for its sockets; use a shorter name or OMVM_HOME",
             ));
         }
+        Ok(dest)
+    }
+
+    /// Creates the VM in `dest` from `new_dir`.
+    pub fn create(dest: PathBuf, config: &Config, storage_gib: u32, base: Base) -> Result<Self> {
+        let vm = Self { dir: dest };
+        let name = vm.name();
         eprintln!("{name}: preparing guest disks");
-        atomic_dir::publish(&dest, |dir| {
+        atomic_dir::publish(&vm.dir, |dir| {
             let dir = dir.to_owned();
             Self { dir }.prepare(name, config, storage_gib, base)
         })?;
-        Ok(Self { dir: dest })
+        Ok(vm)
     }
 
     fn prepare(&self, name: &str, config: &Config, storage_gib: u32, base: Base) -> Result<()> {
@@ -148,7 +148,13 @@ impl Vm {
                 }));
                 jobs.push(Box::new(move || base::copy(&dir, &self.dir)));
             }
-            Base::Image(image) => jobs.push(Box::new(move || copy_system(&image, &self.dir))),
+            Base::Image(image, overlay_gib) => jobs.push(Box::new(move || {
+                copy_system(&image, &self.dir)?;
+                if let Some(size) = overlay_gib {
+                    Disk::Overlay.resize_unpublished(&self.dir, size)?;
+                }
+                Ok(())
+            })),
         }
         run_parallel(jobs)?;
         fs::rename(self.client_key().with_extension("pub"), cfg.join("key.pub"))?;
@@ -192,12 +198,12 @@ impl Vm {
 
     /// Host end of the guest's sshd, created by the worker.
     pub fn ssh_socket(&self) -> PathBuf {
-        self.dir.join(SSH_SOCKET)
+        self.dir.join("ssh.sock")
     }
 
     /// Host end of the guest's stop requests, created by the worker.
     pub fn control_socket(&self) -> PathBuf {
-        self.dir.join(CONTROL_SOCKET)
+        self.dir.join("ctl.sock")
     }
 
     /// Host end of the guest's overlay disk freezes, created by the worker.
@@ -207,7 +213,7 @@ impl Vm {
 
     /// Where the worker takes the guest's host action requests.
     pub fn action_socket(&self) -> PathBuf {
-        self.dir.join(ACTION_SOCKET)
+        self.dir.join("action.sock")
     }
 
     /// Exists if the latest start was a rescue.
@@ -299,13 +305,12 @@ fn copy_system(from: &Path, to: &Path) -> Result<()> {
 
 /// Copy the overlay and the provisioning marker.
 pub fn copy_overlay(from: &Path, to: &Path) -> Result<()> {
-    let mut copy = clone_command();
-    copy.arg(Disk::Overlay.path(from));
+    disk::clone(&Disk::Overlay.path(from), &Disk::Overlay.path(to))?;
     let marker = from.join(PROVISIONED);
     if marker.is_file() {
-        copy.arg(marker);
+        disk::clone(&marker, &to.join(PROVISIONED))?;
     }
-    check_command(copy.arg(to))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -341,6 +346,24 @@ mod tests {
             lease.unlock().unwrap();
         });
         assert!(!vm.running().unwrap());
+        fs::remove_dir_all(&vm.dir).unwrap();
+    }
+
+    #[test]
+    fn leases_name_a_killable_worker_and_its_release() {
+        let vm = Vm {
+            dir: scratch("worker"),
+        };
+        fs::write(vm.lease_path(), lease_text(1234)).unwrap();
+        assert_eq!(vm.worker_pid().unwrap(), 1234);
+        assert!(vm.worker_is_current().unwrap());
+        fs::write(vm.lease_path(), "1234\n0.0.0\n").unwrap();
+        assert!(!vm.worker_is_current().unwrap());
+        // kill(2) treats these PIDs specially.
+        for bad in ["", "0\n", "1\n", "-1\n", "x\n"] {
+            fs::write(vm.lease_path(), bad).unwrap();
+            assert!(vm.worker_pid().is_err(), "{bad:?}");
+        }
         fs::remove_dir_all(&vm.dir).unwrap();
     }
 

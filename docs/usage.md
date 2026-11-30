@@ -108,7 +108,7 @@ Without an image, `create` builds the VM from the Ubuntu base and runs `init.sh`
 
 A VM with `--ssh-agent` signs with the host's SSH agent (`SSH_AUTH_SOCK`) inside the guest. Any guest process can request signatures from every key in the agent, so enable it only for VMs you trust.
 
-The setting is saved per VM. Change it with `omvm update myvm --ssh-agent` or `--no-ssh-agent`. With the setting on, `create` and `start` (except with `--rescue`) fail if `ssh-add -L` lists no keys.
+The setting is saved per VM and shown in the `SSH-AGENT` column of `omvm list`. Change it with `omvm update myvm --ssh-agent` or `--no-ssh-agent`. With the setting on, `create` and `start` (except with `--rescue`) fail if `ssh-add -L` lists no keys.
 
 ## Zed and external SSH clients
 
@@ -148,7 +148,7 @@ For example, [config/actions/main-pr](../config/actions/main-pr) opens a pull re
 main-pr --title 'Fix typo' --body-file - < body.md
 ```
 
-The script runs as the host user with `$HOME` as the working directory. Arguments and standard input come from the guest, and the output appears in the guest. The exit code becomes the guest command's; it is 255 if the host refuses the request.
+The script runs as the host user with `$HOME` as the working directory, in the environment of the command that started the VM, such as `omvm start` or an SSH client like Zed. Arguments and standard input come from the guest, and the output appears in the guest. Unless standard input is a terminal, the guest command reads it to the end before sending the request; give it `</dev/null` where standard input stays open, as in a background job or a tool that keeps a pipe open. The exit code becomes the guest command's; it is 255 if the host refuses the request. Interrupting the guest command does not stop the script. Up to 4 scripts run at once; further requests are refused until one ends.
 
 The following variables are set in the script's environment. `OMVM_GIT_*` are set only inside a Git repository.
 
@@ -184,6 +184,8 @@ Any guest process can call host actions. Do not trust the `OMVM_*` values uncond
 ## Images
 
 `image create` saves a VM as an image, and `create --image IMAGE` builds a new VM on it. Without an explicit choice, the image named `default` is used if it exists. If there is no `default`, or with `--no-image`, the VM is created from the Ubuntu base. Updating `init.sh` or the base does not change saved images. Credentials in `/home/ubuntu` are included in images.
+
+With an image, `create --overlay` resizes the copied overlay. If resizing fails, no VM is created.
 
 ```sh
 # Rebuild default with the latest init.sh

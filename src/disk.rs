@@ -39,39 +39,26 @@ impl Disk {
         format(&self.path(dir), u64::from(size_gib) * GIB, self.label())
     }
 
-    pub fn capacity_gib(self, dir: &Path) -> Result<u32> {
-        let path = self.path(dir);
-        let bytes = fs::metadata(&path)
-            .map_err(|e| err(format!("{}: {e}", path.display())))?
-            .len();
-        capacity_gib(bytes).ok_or_else(|| {
-            err(format!(
-                "invalid image size: {} ({bytes} bytes)",
-                path.display()
-            ))
-        })
-    }
-
-    /// Bytes allocated on the host; blocks shared with clones count in full.
-    pub fn used_bytes(self, dir: &Path) -> io::Result<u64> {
-        Ok(fs::metadata(self.path(dir))?.blocks() * 512)
+    /// Capacity in whole GiB and bytes allocated on the host, from the same metadata.
+    /// Blocks shared with clones count in full.
+    pub fn usage(self, dir: &Path) -> io::Result<(Option<u32>, u64)> {
+        let meta = fs::metadata(self.path(dir))?;
+        Ok((capacity_gib(meta.len()), meta.blocks() * 512))
     }
 
     /// Replace the image with a resized copy; nothing to do at the same size.
     /// The caller must hold the stopped VM's lifecycle lock through the replacement.
     pub fn resize(self, dir: &Path, size_gib: u32) -> Result<()> {
-        if self.capacity_gib(dir).ok() == Some(size_gib) {
+        if !self.needs_resize(dir, size_gib)? {
             return Ok(());
         }
         let path = self.path(dir);
-        if !fs::symlink_metadata(&path)?.is_file() {
-            return Err(err(format!("{} image must be a regular file", self.name())));
-        }
         let staged = dir.join(format!("{}.resize", self.name()));
         remove_file_if_exists(&staged)?;
         // The only commit point is the rename. An interrupted tool can leave a
         // temporary image behind, but it never edits the VM's active image.
-        if let Err(e) = resize_copy(&path, &staged, size_gib)
+        if let Err(e) = clone(&path, &staged)
+            .and_then(|()| resize_in_place(&staged, size_gib))
             .and_then(|()| fs::rename(&staged, &path).map_err(Into::into))
         {
             let _ = fs::remove_file(staged);
@@ -88,6 +75,24 @@ impl Disk {
                 ))
             })?;
         Ok(())
+    }
+
+    /// Resize the private copy in a VM's creation directory. Failure discards
+    /// that directory, so it needs no separate rollback copy.
+    pub fn resize_unpublished(self, dir: &Path, size_gib: u32) -> Result<()> {
+        if !self.needs_resize(dir, size_gib)? {
+            return Ok(());
+        }
+        resize_in_place(&self.path(dir), size_gib)
+    }
+
+    /// Whether the image, which must be a regular file, differs from `size_gib`.
+    fn needs_resize(self, dir: &Path, size_gib: u32) -> Result<bool> {
+        let meta = fs::symlink_metadata(self.path(dir))?;
+        if !meta.is_file() {
+            return Err(err(format!("{} image must be a regular file", self.name())));
+        }
+        Ok(capacity_gib(meta.len()) != Some(size_gib))
     }
 }
 
@@ -109,9 +114,8 @@ fn capacity_gib(bytes: u64) -> Option<u32> {
         .filter(|&gib| gib != 0 && bytes.is_multiple_of(GIB))
 }
 
-fn resize_copy(path: &Path, staged: &Path, size_gib: u32) -> Result<()> {
-    check_command(clone_command().arg(path).arg(staged))?;
-    let check = status(e2fs_command("e2fsck").args(["-f", "-p"]).arg(staged))?;
+fn resize_in_place(path: &Path, size_gib: u32) -> Result<()> {
+    let check = status(e2fs_command("e2fsck").args(["-f", "-p"]).arg(path))?;
     if !matches!(check.code(), Some(0 | 1)) {
         return Err(err(format!(
             "e2fsck exited with {check}; disk was not resized"
@@ -119,23 +123,41 @@ fn resize_copy(path: &Path, staged: &Path, size_gib: u32) -> Result<()> {
     }
     check_command(
         e2fs_command("resize2fs")
-            .arg(staged)
+            .arg(path)
             .arg(format!("{size_gib}G")),
     )?;
-    let image = OpenOptions::new().write(true).open(staged)?;
+    let image = OpenOptions::new().write(true).open(path)?;
     image.set_len(u64::from(size_gib) * GIB)?;
     image.sync_all().map_err(Into::into)
 }
 
-/// `cp` that shares blocks with the source where the filesystem allows it.
-pub fn clone_command() -> Command {
+/// Copies the file or directory tree `from` to the new path `to`, sharing blocks with
+/// the source where the filesystem allows it.
+pub fn clone(from: &Path, to: &Path) -> Result<()> {
+    // One clonefile(2) clones a whole tree, many times faster than cp -c file by file.
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let src = CString::new(from.as_os_str().as_bytes())?;
+        let dst = CString::new(to.as_os_str().as_bytes())?;
+        // SAFETY: both arguments are NUL-terminated paths that outlive the call.
+        if unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        // Other file systems than APFS, or another volume.
+        if !matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV)) {
+            return Err(err(format!("clone {}: {e}", from.display())));
+        }
+    }
     let mut copy = Command::new("cp");
     copy.arg("-a");
     #[cfg(target_os = "linux")]
     copy.args(["--reflink=auto", "--sparse=always"]);
     #[cfg(target_os = "macos")]
     copy.arg("-c");
-    copy
+    check_command(copy.arg(from).arg(to))
 }
 
 fn e2fs_command(program: &str) -> Command {

@@ -26,7 +26,6 @@ fn lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Opens `path` for locking, creating it if needed.
 pub fn open(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)

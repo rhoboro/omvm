@@ -10,24 +10,23 @@ English | [日本語](ja/filesystem.md)
 | `/` (upper layer) | `upper/` and `work/` in `<VM>/overlay.img` | overlayfs on ext4 (label `omvm-ovl`) | Same as the VM |
 | `/storage` | `<VM>/storage.img` | ext4 (label `omvm-data`) | Same as the VM |
 | `/var/lib/docker`, `/var/lib/containerd` | `/storage/docker`, `/storage/containerd` | bind mount (set up by `run docker`) | Same as the VM |
-| `/omvm-config` | `<VM>/guest-config/` | virtiofs (read-only), unmounted after boot setup | While running |
 | `/run`, `/tmp` | None | tmpfs | While running |
 
 Boot sequence (`guest/omvm-init`):
 
-1. libkrun boots with `<VM>/root/` (an Alpine minirootfs boot root, virtiofs, read-only) as the root and runs `/omvm-init`.
+1. libkrun boots with `<VM>/root/` (an Alpine minirootfs boot root, virtiofs, read-only) as the root and runs `/omvm-init`, which the worker serves from memory with the VM's SSH keys and, in `--actions` VMs, the host action client, names, and usage in its variables.
 2. It mounts `base.img` read-only on `/run/omvm/lower` and uses the `socat` inside it to start relaying stop requests and SSH. It mounts `overlay.img` on `/run/omvm/disk`, then creates an overlayfs on `/run/omvm/root` with `/run/omvm/lower` as the lower layer and `/run/omvm/disk/upper` as the upper layer.
-3. It makes the overlay the new root with `unshare -m` and `pivot_root`, mounts `/storage` and `/omvm-config`, and configures the network ([network.md](network.md)).
-4. It copies the SSH host key and `authorized_keys` from `/omvm-config` to `/run` and unmounts `/omvm-config`. In `--actions` VMs, it also places `omvm-action` and a link per host action in `/run/omvm/bin`, and the host action usage in `/run/omvm/usage`. None of this is written to the overlay.
-5. The `socat` from step 2 relays vsock port 22 to `sshd`. On the host, libkrun exposes it as `<VM>/ssh.sock`.
+3. It makes the overlay the new root with `unshare -m` and `pivot_root`, mounts `/storage`, and configures the network ([network.md](network.md)).
+4. It writes the SSH host key and `authorized_keys` to `/run`. In `--actions` VMs, it writes `omvm-action` and a copy per host action to `/run/omvm/bin` and the host action usage to `/run/omvm/usage`. None of this is written to the overlay.
+5. The `socat` from step 2 relays vsock port 22 to `sshd`. On the host, libkrun exposes it as `<VM>/ssh.sock`. The `start.d` hooks run once `sshd` listens.
 
 `image create` on a running VM uses `<VM>/freeze.sock` (vsock). The `socat` from step 2 freezes `overlay.img` with the `fsfreeze` in `base.img`, and thaws it when the host sends a newline or closes the connection. `overlay.img` is also bind-mounted on `/mnt` in `base.img`. overlayfs does not follow mounts inside a layer, so the guest's root does not show it.
 
-A stop request reaches the outer `omvm-init` through `<VM>/ctl.sock` (vsock), which runs `stop.d` and then shuts everything down. It uses only the boot root and the base, so a VM can be stopped even if the guest's sshd, socat, or shell is broken (`stop.d` does not run if the shell is broken).
+A stop request reaches the outer `omvm-init` through `<VM>/ctl.sock` (vsock), which runs `stop.d` once the `start.d` hooks have finished (waiting up to 1 second) and then shuts everything down. It uses only the boot root and the base, so a VM can be stopped even if the guest's sshd, socat, or shell is broken (`stop.d` does not run if the shell is broken).
 
 With `start --rescue`, the upper layer of `/` is a throwaway tmpfs, and the VM's own root is mounted on `/rescue`. Boot continues even if `overlay.img` or `storage.img` cannot be mounted, but both image files must exist on the host.
 
-The guest cannot write to `base.img`. On every start, the worker overwrites `omvm-init` in `<VM>/root/`, embedding values such as network settings (`src/vmm/mod.rs`).
+The guest cannot write to `base.img`. The worker builds `omvm-init` from the running binary on every start, embedding values such as network settings (`src/vmm/mod.rs`), and never writes it to `<VM>/root/`.
 
 To save disk space, the guest changes some apt defaults in `/etc/apt/apt.conf.d/90omvm`: package lists are stored compressed, the cache is built in memory, downloaded `.deb` files are not kept, and connections time out. Edit that file in the VM, or override it with a later file such as `99local`.
 
@@ -81,7 +80,7 @@ Credentials stored under `/home/ubuntu`, such as the login of a CLI installed wi
 
 ### How it works
 
-- Copy: `disk::clone_command` uses `cp -a -c` on macOS (APFS clonefile) and `cp -a --reflink=auto --sparse=always` on Linux. On filesystems that support cloning, blocks are shared, so even a 10 GiB `overlay.img` copies quickly without using more space. Otherwise it is an ordinary copy. `base.img` is never written after it is built, so `base::copy` hard-links it instead, and VMs and images share its blocks and the host's page cache.
+- Copy: `disk::clone` uses `clonefile(2)` on macOS, which clones a directory tree in one call, and `cp -a --reflink=auto --sparse=always` on Linux and other filesystems. On filesystems that support cloning, blocks are shared, so even a 10 GiB `overlay.img` copies quickly without using more space. Otherwise it is an ordinary copy. `base.img` is never written after it is built, so `base::copy` hard-links it instead, and VMs and images share its blocks and the host's page cache.
 - Publish: the image is built in `.images/.staging-<PID>/` and `rename`d to `.images/<name>`. It fails if an image with that name exists.
 - Locking: an `flock` on `.locks/.state` serializes saving, deletion, and disk preparation in `create`. The source VM's lifecycle lock (`.locks/<VM name>`) is taken.
 - Saving a running VM: `runtime::while_frozen` copies while the guest's `overlay.img` is frozen. Freezing flushes dirty pages, so the image is consistent, with an empty journal, and includes unsynced data. Writes to `/` wait while frozen, but cloning finishes quickly. If `omvm` fails or is killed midway, the connection closes and the filesystem thaws. A VM cannot be saved while `init.sh` is running.
@@ -111,7 +110,7 @@ $OMVM_HOME/
     ├── overlay.resize  storage.resize     # Left by an interrupted update
     ├── provisioned                        # Marker that init.sh has run
     ├── id_ed25519                         # Client key omvm logs in with
-    ├── guest-config/                      # key.pub, ssh_host_ed25519_key(.pub); with --actions, omvm-action and actions
+    ├── guest-config/                      # key.pub, ssh_host_ed25519_key(.pub)
     ├── known_hosts                        # VM host key (also read by external SSH clients)
     ├── ssh_config                         # Host settings used by omvm and external SSH clients
     ├── ssh.sock                           # Unix socket to the guest's sshd (vsock)
@@ -119,8 +118,7 @@ $OMVM_HOME/
     ├── freeze.sock                        # Unix socket for image create to freeze overlay.img (vsock)
     ├── action.sock                        # --actions only; Unix socket for host action requests from the guest (vsock)
     ├── rescue                             # Present if the last start used --rescue
-    ├── lease  console.log                 # The worker holds lease and records its PID and omvm version there
-    └── passt.ready                        # Linux only; present while running
+    └── lease  console.log                 # The worker holds lease and records its PID and omvm version there
 ```
 
 Each VM's `ssh_config` contains the paths of `OMVM_HOME`, the `omvm` binary, and the config directory, so these paths must be UTF-8 without newlines, `"`, `\`, `$`, `%`, or `` ` ``. Because macOS limits the length of Unix socket paths, `<state directory>/<VM name>/freeze.sock` must be at most 103 bytes. A VM name can be at most 63 characters, and at most "90 minus the byte length of the state directory's real path" characters. For example, `/Users/alice/.local/share/omvm` (30 bytes) allows up to 60 characters.

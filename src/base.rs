@@ -2,7 +2,7 @@
 //! with OpenSSH and socat. Building it once spares every VM the package installation.
 use crate::{
     FORMAT, Result, atomic_dir,
-    disk::{self, check_command, clone_command, successful},
+    disk::{self, check_command, successful},
     err, runtime,
 };
 use std::fs;
@@ -82,7 +82,7 @@ pub fn check_format(dir: &Path, what: &str, fix: &str) -> Result<()> {
 /// Clones the boot root and links the image between base, VM, and image directories.
 /// Nothing writes a published image, so links share its blocks and page cache.
 pub fn copy(from: &Path, to: &Path) -> Result<()> {
-    check_command(clone_command().arg(root(from)).arg(to))?;
+    disk::clone(&root(from), &root(to))?;
     fs::hard_link(disk(from), disk(to)).map_err(Into::into)
 }
 

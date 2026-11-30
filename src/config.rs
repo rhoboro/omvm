@@ -57,7 +57,7 @@ impl Config {
                 .ok_or_else(|| err("invalid VM configuration"))?;
             match k {
                 "cpu" => c.cpu = cpus(v)?,
-                "mem" => c.mem = memory_mib(v.parse().ok())?,
+                "mem" => c.mem = memory_mib(v.parse()?)?,
                 "port" => c.add_port(port(v)?)?,
                 "ssh-agent" if v == "on" => c.ssh_agent = true,
                 "actions" if v == "on" => c.actions = true,
@@ -91,27 +91,32 @@ impl Config {
     }
 }
 
-pub fn positive(value: &str) -> Result<u32> {
-    let n = value.parse()?;
-    if n == 0 {
-        return Err(err("size must be positive"));
-    }
-    Ok(n)
+/// Parses a disk size in GiB.
+pub fn gib(value: &str) -> Result<u32> {
+    value
+        .parse()
+        .ok()
+        .filter(|&n| n != 0)
+        .ok_or_else(|| err(format!("size {value:?} must be a positive number of GiB")))
 }
 
 /// Parses a memory size such as `512M` or `16G` into MiB.
 pub fn memory(value: &str) -> Result<u32> {
-    let (n, scale) = match value.split_at_checked(value.len().saturating_sub(1)) {
-        Some((n, "M")) => (n, 1),
-        Some((n, "G")) => (n, 1024),
-        _ => return Err(err("memory must end with M or G, e.g. 512M or 16G")),
+    let mib = match value.split_at_checked(value.len().saturating_sub(1)) {
+        Some((n, "M")) => n.parse().ok(),
+        Some((n, "G")) => n.parse::<u32>().ok().and_then(|n| n.checked_mul(1024)),
+        _ => None,
     };
-    memory_mib(n.parse::<u32>().ok().and_then(|n| n.checked_mul(scale)))
+    memory_mib(
+        mib.ok_or_else(|| err("memory must be a number ending with M or G, e.g. 512M or 16G"))?,
+    )
 }
 
-fn memory_mib(mib: Option<u32>) -> Result<u32> {
-    mib.filter(|&mib| mib >= MIN_MEMORY_MIB)
-        .ok_or_else(|| err(format!("memory must be at least {MIN_MEMORY_MIB}M")))
+fn memory_mib(mib: u32) -> Result<u32> {
+    if mib < MIN_MEMORY_MIB {
+        return Err(err(format!("memory must be at least {MIN_MEMORY_MIB}M")));
+    }
+    Ok(mib)
 }
 
 /// Parses a HOST:GUEST port mapping.
@@ -182,6 +187,14 @@ mod tests {
             "", "M", "512", "255M", "1K", "16g", "-1G", "4194304G", "１Ｇ",
         ] {
             assert!(memory(bad).is_err(), "{bad}");
+        }
+        assert_eq!(gib("4").unwrap(), 4);
+        assert_eq!(
+            gib("abc").unwrap_err().to_string(),
+            r#"size "abc" must be a positive number of GiB"#
+        );
+        for bad in ["0", "-1", "4294967296"] {
+            assert!(gib(bad).is_err(), "{bad}");
         }
         let mut c = Config::default();
         assert!(port("0:22").is_err());

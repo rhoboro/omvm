@@ -64,6 +64,28 @@ echo 'sh omvm/tests/setup-linux.sh' | omvm ssh linux
 echo 'cd omvm && OMVM_BIN=$PWD/target/release/omvm tests/e2e.sh' | omvm ssh linux
 ```
 
+## Benchmarks
+
+Requires Python 3. Times each command in a scratch state directory and prints the median, minimum, and maximum in ms, daily commands first. They run on a VM as in [usage](usage.md): created from an image with Docker, with `--ssh-agent`, `--actions`, and a forwarded port, and reached with `ssh NAME.omvm`, which also calls a host action. A minimal VM without them follows.
+
+```sh
+cargo build --release
+OMVM_BIN=$PWD/target/release/omvm tests/bench.py [RUNS]
+```
+
+`RUNS` defaults to 20. It clones the base from `OMVM_BENCH_BASE` (default: `~/.local/share/omvm/.base`) and the image from `OMVM_BENCH_IMAGE` (default: `~/.local/share/omvm/.images/e2e-tools`, created as described in [E2E tests](#e2e-tests)).
+
+The figures in [performance.md](performance.md) come from a base and an image that the measured version builds in a new state directory, and 10 runs. Record adopted and rejected measures there too.
+
+```sh
+cargo build --release
+export PATH=$PWD/target/release:$PATH OMVM_HOME=$(mktemp -d)
+omvm init
+# Create the e2e-tools image as in E2E tests, then:
+OMVM_BIN=$PWD/target/release/omvm OMVM_BENCH_BASE=$OMVM_HOME/.base \
+    OMVM_BENCH_IMAGE=$OMVM_HOME/.images/e2e-tools tests/bench.py 10
+```
+
 ## Policies
 
 - Until 1.0, migration from existing VMs or older versions is not supported.

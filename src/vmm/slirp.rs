@@ -122,20 +122,16 @@ const EVENTS: [c_short; 5] = [
 
 /// poll(2) events for libslirp's SLIRP_POLL_* `events`.
 fn poll_events(events: c_int) -> c_short {
-    EVENTS
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| events & (1 << i) != 0)
-        .fold(0, |mask, (_, flag)| mask | flag)
+    (0..EVENTS.len())
+        .filter(|i| events & (1 << i) != 0)
+        .fold(0, |mask, i| mask | EVENTS[i])
 }
 
 /// libslirp's SLIRP_POLL_* events for poll(2) `revents`.
 fn slirp_events(revents: c_short) -> c_int {
-    EVENTS
-        .iter()
-        .enumerate()
-        .filter(|(_, flag)| revents & **flag != 0)
-        .fold(0, |mask, (i, _)| mask | (1 << i))
+    (0..EVENTS.len())
+        .filter(|&i| revents & EVENTS[i] != 0)
+        .fold(0, |mask, i| mask | (1 << i))
 }
 
 unsafe extern "C" fn add_poll(fd: c_int, events: c_int, fds: *mut c_void) -> c_int {

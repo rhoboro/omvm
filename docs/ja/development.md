@@ -64,6 +64,28 @@ echo 'sh omvm/tests/setup-linux.sh' | omvm ssh linux
 echo 'cd omvm && OMVM_BIN=$PWD/target/release/omvm tests/e2e.sh' | omvm ssh linux
 ```
 
+## ベンチマーク
+
+Python 3 が必要です。一時的な状態ディレクトリで各コマンドの所要時間を計り、中央値、最小値、最大値を ms で、日常的に使うコマンドから順に表示します。計測には[使い方](usage.md)と同じ構成の VM を使います。Docker 入りのイメージから `--ssh-agent`、`--actions`、ポート転送付きで作り、`ssh NAME.omvm` で接続して、ホストアクションも呼び出します。続けて、これらを使わない最小構成の VM も計測します。
+
+```sh
+cargo build --release
+OMVM_BIN=$PWD/target/release/omvm tests/bench.py [回数]
+```
+
+回数の既定値は 20 です。ベースは `OMVM_BENCH_BASE`（既定値: `~/.local/share/omvm/.base`）から、イメージは `OMVM_BENCH_IMAGE`（既定値: `~/.local/share/omvm/.images/e2e-tools`。作り方は [E2E テスト](#e2e-テスト)）から複製します。
+
+[performance.md](performance.md) の数値は、計測するバージョンで新しい状態ディレクトリにベースとイメージを作り、10回実行して計ります。採用した施策と採用しなかった施策も、ここに記録します。
+
+```sh
+cargo build --release
+export PATH=$PWD/target/release:$PATH OMVM_HOME=$(mktemp -d)
+omvm init
+# E2E テストと同じ手順で e2e-tools イメージを作ってから:
+OMVM_BIN=$PWD/target/release/omvm OMVM_BENCH_BASE=$OMVM_HOME/.base \
+    OMVM_BENCH_IMAGE=$OMVM_HOME/.images/e2e-tools tests/bench.py 10
+```
+
 ## 方針
 
 - 1.0 になるまでは、既存 VM や旧版からの移行・互換性は考慮しません。

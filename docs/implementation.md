@@ -31,7 +31,7 @@ When the guest powers off, libkrun exits the worker process. See [filesystem.md]
 
 - virtio: a standard for virtual machine devices.
 - virtio-blk: disks. A host image file becomes a guest block device.
-- virtio-fs: sharing a host directory. Used for the boot root and `/omvm-config`.
+- virtio-fs: sharing a host directory. Used for the boot root.
 - virtio-net: a network interface. Frames go to passt or libslirp.
 - vsock: sockets between the host and guest. libkrun connects guest ports to host Unix sockets.
 - user-mode NAT: relays guest traffic over ordinary host sockets. Needs no root privileges or TAP device.
@@ -51,9 +51,9 @@ See [network.md](network.md) for the network and vsock paths.
 - `src/disk.rs`: creates images, reads capacities, and swaps storage. Capacities are read from the images, not saved in the config.
 - `src/ssh.rs`: SSH connections from the host. It uses only the generated `ssh_config` and relays to the VM's `ssh.sock` (guest vsock port 22) through `ProxyCommand` (`omvm __proxy`). A stopped VM is started without `init.sh` before relaying. The config directory is passed as an argument to `ProxyCommand` and the worker, so editors and other environments need no `OMVM_CONFIG_DIR`.
 - `src/runtime.rs`: starts and stops workers. Stop is requested from the outer `omvm-init` through `ctl.sock`, not SSH. When saving an image of a running VM, it freezes `overlay.img` through `freeze.sock` before copying. A VM is considered running while its worker holds the `lease` lock. `src/lock.rs` has the per-VM lifecycle lock that prevents races between CLI operations.
-- `src/vmm/`: the worker process that runs a VM (`omvm __worker`). `mod.rs` has the whole startup sequence, `libkrun.rs` is a safe wrapper over libkrun's C API, and `dl.rs` loads shared libraries. Host networking uses passt in `passt.rs` on Linux and libslirp in `slirp.rs` on macOS. `omvm-init` also starts the SSH agent relay (vsock → `/run/ssh-agent.sock`) and the start.d hooks during boot, so `start` finishes once SSH answers. `action.rs` receives host action requests from the guest (vsock → `action.sock`) and runs `actions/NAME` in the config directory.
-- `guest/`: guest start and stop. The worker writes these to the boot root on every start. Values such as disk labels, network settings, and vsock ports are defined in Rust, and the worker writes them as variables at the top of the script. `omvm-build` runs in the throwaway VM that builds the base. `omvm-action` is the guest command that calls host actions; for `--actions` VMs, the worker writes it to `guest-config/`.
-- `src/guest_script.rs`: guest scripts (shell scripts sent over SSH). A new VM runs `init.sh` from the config directory once. `run` runs `scripts/NAME.sh`. `config/` holds examples. Only the selected script is sent, so updates also apply to existing VMs.
+- `src/vmm/`: the worker process that runs a VM (`omvm __worker`). `mod.rs` has the whole startup sequence, `libkrun.rs` is a safe wrapper over libkrun's C API, and `dl.rs` loads shared libraries. Host networking uses passt in `passt.rs` on Linux and libslirp in `slirp.rs` on macOS. `omvm-init` also starts the SSH agent relay (vsock → `/run/ssh-agent.sock`) and the start.d hooks during boot, so `start` finishes once SSH answers. `action/` receives host action requests from the guest (vsock → `action.sock`) and runs `actions/NAME` in the config directory; `action/protocol.rs` defines what the guest and the host send.
+- `guest/`: guest start and stop. The worker serves these from memory as `/omvm-init` on the boot root on every start. Values such as disk labels, network settings, and vsock ports are defined in Rust, and the worker writes them as variables at the top of the script. `omvm-build` runs in the throwaway VM that builds the base. `omvm-action` is the guest command that calls host actions; for `--actions` VMs, the worker passes it to `omvm-init` in a variable.
+- `src/guest_script.rs`: guest scripts, shell scripts sent over SSH. A new VM runs `init.sh` from the config directory once. `run` runs `scripts/NAME.sh`. `config/` holds examples. Only the selected script is sent, so updates also apply to existing VMs.
 - `src/image.rs`: manages saved root systems (images).
 
 ### Reading order

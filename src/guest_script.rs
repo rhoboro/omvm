@@ -1,21 +1,48 @@
 //! Guest scripts: shell scripts from the config directory that run as the guest user
 //! over SSH. `init.sh` runs once in a new VM; `omvm run` runs `scripts/NAME.sh`.
-use crate::{Result, err, name};
-use std::{fs, io, path::Path};
+use crate::{Result, err, name, ssh, vm::Vm};
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::process::Command;
+
+/// Runs `script` in the guest under the setup lock.
+pub fn command(vm: &Vm, script: &str, args: &[String], tty: bool) -> Command {
+    let mut cmd = ssh::command(vm, tty);
+    cmd.arg(setup_command(script, args));
+    cmd
+}
+
+/// `args` become the script's positional parameters.
+fn setup_command(script: &str, args: &[String]) -> String {
+    let source = format!("{PRELUDE}{script}");
+    let mut command = format!(
+        "exec /bin/sh -c {} omvm-setup {}",
+        ssh::quote(LOCKED),
+        ssh::quote(&source)
+    );
+    for arg in args {
+        command.push(' ');
+        command.push_str(&ssh::quote(arg));
+    }
+    command
+}
 
 /// Runs the script in $1 with the remaining arguments under the guest's setup lock:
 /// a second request must not race apt, daemon startup, or dotfile updates.
 /// Only this outer shell holds the lock, so daemons the script starts cannot keep it.
-/// The trailing exit keeps the shell from replacing itself with the script's.
-pub const LOCKED: &str = r#"
-exec 9>/run/omvm/setup.lock && flock 9 || exit
+/// The trailing exit keeps the shell from replacing itself with the script's. A wait of
+/// more than 2 s is reported: start.d hooks that never end would hold it for good.
+const LOCKED: &str = r#"
+exec 9>/run/omvm/setup.lock || exit
+flock -w 2 9 || { echo 'omvm: waiting for start.d hooks or another omvm run' >&2 && flock 9; } || exit
 source=$1
 shift
 /bin/sh -c "$source" omvm-setup "$@" 9>&-
 exit $?
 "#;
 
-pub const PRELUDE: &str = r#"
+const PRELUDE: &str = r#"
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 "#;
@@ -42,6 +69,7 @@ fn read(path: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn scripts_come_from_the_user_config() {
         let config = std::env::temp_dir().join(format!("omvm-guest-script-{}", std::process::id()));

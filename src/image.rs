@@ -1,7 +1,6 @@
 //! Saved VM systems (root and overlay) that new VMs can start from.
 use crate::{Result, atomic_dir, base, err, name, runtime, vm};
 use std::fs;
-use std::io::{self, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -16,28 +15,37 @@ fn path(state: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir(state).join(name))
 }
 
-/// An existing image to create a VM from.
-pub fn find(state: &Path, name: &str) -> Result<PathBuf> {
+fn existing(state: &Path, name: &str) -> Result<PathBuf> {
     let path = path(state, name)?;
     if !path.is_dir() {
         return Err(err(format!("image {name} does not exist")));
     }
+    Ok(path)
+}
+
+/// An existing image to create a VM from.
+pub fn find(state: &Path, name: &str) -> Result<PathBuf> {
+    compatible(existing(state, name)?, name)
+}
+
+/// The image `create` uses unless told otherwise, if it exists.
+pub fn find_default(state: &Path) -> Result<Option<PathBuf>> {
+    let path = path(state, DEFAULT)?;
+    if !path.is_dir() {
+        return Ok(None);
+    }
+    let path = compatible(path, DEFAULT)?;
+    eprintln!("Using image {DEFAULT} (--no-image to start from the Ubuntu base)");
+    Ok(Some(path))
+}
+
+fn compatible(path: PathBuf, name: &str) -> Result<PathBuf> {
     base::check_format(
         &path,
         &format!("image {name}"),
         &format!("delete it with omvm image delete {name}"),
     )?;
     Ok(path)
-}
-
-/// The image `create` uses unless told otherwise, if it exists.
-pub fn find_default(state: &Path) -> Result<Option<PathBuf>> {
-    if !dir(state).join(DEFAULT).is_dir() {
-        return Ok(None);
-    }
-    let path = find(state, DEFAULT)?;
-    eprintln!("Using image {DEFAULT} (--no-image to start from the Ubuntu base)");
-    Ok(Some(path))
 }
 
 /// Copy a VM's system, freezing its overlay disk if it is running.
@@ -70,28 +78,36 @@ pub fn save(state: &Path, vm: &vm::Vm, name: &str) -> Result<()> {
 }
 
 /// Saved image names; the caller holds the state lock.
-fn names(state: &Path) -> Result<Vec<String>> {
+pub fn names(state: &Path) -> Result<Vec<String>> {
     name::list(&dir(state), |_| true)
 }
 
-/// The caller holds the state lock.
-pub fn list(state: &Path) -> Result<()> {
-    let mut out = io::stdout().lock();
-    for name in names(state)? {
-        writeln!(out, "{name}")?;
-    }
-    Ok(())
-}
-
+/// Also removes images of other formats, which `find` rejects.
 pub fn remove(state: &Path, name: &str) -> Result<()> {
-    atomic_dir::remove(&find(state, name)?)
+    atomic_dir::remove(&existing(state, name)?)
 }
 
-/// Remove every saved image.
 pub fn remove_all(state: &Path) -> Result<()> {
     for name in names(state)? {
         remove(state, &name)?;
         println!("{name}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incompatible_images_can_be_removed() {
+        let state = crate::scratch("image-remove");
+        fs::create_dir_all(dir(&state).join("old")).unwrap();
+        fs::write(dir(&state).join("old/format"), "omvm-0").unwrap();
+        assert!(find(&state, "old").is_err());
+        remove_all(&state).unwrap();
+        assert!(names(&state).unwrap().is_empty());
+        assert!(remove(&state, "old").is_err());
+        fs::remove_dir_all(&state).unwrap();
+    }
 }
