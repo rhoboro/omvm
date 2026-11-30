@@ -50,7 +50,11 @@ fn config_dir(home: &Path) -> Result<PathBuf> {
 }
 
 fn remove_file_if_exists(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
+    ignore_missing(std::fs::remove_file(path))
+}
+
+fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
+    match result {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -214,7 +218,7 @@ fn run() -> Result<i32> {
                 .parse::<NonZeroU16>()
                 .map_err(|_| err("PORT must be between 1 and 65535"))?;
             args.end()?;
-            commands::forward(&Vm::load(&state, &name)?, port)
+            ssh::forward(&Vm::load(&state, &name)?, port)
         }
         "run" => {
             let name = args.required("NAME")?;
@@ -225,7 +229,9 @@ fn run() -> Result<i32> {
         "url" => {
             let name = args.required("NAME")?;
             args.end()?;
-            commands::url(&Vm::load(&state, &name)?).map(|()| 0)
+            // For editors such as Zed.
+            println!("ssh://{}", Vm::load(&state, &name)?.ssh_alias());
+            Ok(0)
         }
         _ => Err(err(format!("unknown command {action:?}; see omvm --help"))),
     }

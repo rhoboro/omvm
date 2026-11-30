@@ -27,15 +27,15 @@ mod slirp;
 use crate::{
     Result, base,
     disk::Disk,
-    err,
+    err, ssh,
     vm::{self, Vm},
 };
 use libkrun::Context;
+use std::ffi::CStr;
 use std::fs::{self, File};
 use std::net::Ipv4Addr;
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::fs::FileExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// Guest vsock port forwarded to the host's `SSH_AUTH_SOCK`.
@@ -56,6 +56,8 @@ const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 const DNS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
 /// The largest MTU passt and libslirp support. At 1500, their per-frame work limits TCP throughput.
 const MTU: u16 = 65520;
+/// The crypto self-tests delay every boot by about 40 ms, as in Kata Containers' guests.
+const KERNEL_PARAMS: &[&CStr] = &[c"cryptomgr.notests=1"];
 const GUEST_INIT: &str = include_str!("../../guest/omvm-init");
 const GUEST_BUILD: &str = include_str!("../../guest/omvm-build");
 
@@ -93,10 +95,21 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
     if agent {
         variables.push_str(&format!("AGENT_PORT={AGENT_PORT}\n"));
     }
+    // The keys come with the script, so the guest needs no config mount.
+    let guest_config = vm.guest_config();
+    for (name, file) in [
+        ("AUTHORIZED_KEY", "key.pub"),
+        ("HOST_KEY", "ssh_host_ed25519_key"),
+    ] {
+        let text = fs::read_to_string(guest_config.join(file))?;
+        variables.push_str(&format!("{name}={}\n", ssh::quote(text.trim_end())));
+    }
+    if config.actions {
+        variables.push_str(&action::start(vm, ACTION_PORT, config_dir)?);
+    }
     set_root(&ctx, &vm.dir, GUEST_INIT, &variables)?;
 
     // Storage: the guest mounts these by tag and label in /omvm-init.
-    ctx.share_dir("omvm-config", &vm.guest_config())?;
     for disk in Disk::ALL {
         ctx.add_disk(disk.name(), &disk.path(&vm.dir), false)?;
     }
@@ -112,7 +125,6 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
         ctx.map_vsock_port(AGENT_PORT, Path::new(&socket), false)?;
     }
     if config.actions {
-        action::start(vm, ACTION_PORT, config_dir)?;
         ctx.map_vsock_port(ACTION_PORT, &vm.action_socket(), false)?;
     }
 
@@ -167,14 +179,14 @@ GUEST_USER={user}
     after_shebang(script, &(shared + variables))
 }
 
-/// Boots from the boot root in `dir`, with `script` as the guest's init.
+/// Boots from the boot root in `dir`, with `script` as the guest's init. The script
+/// lives only in memory, so the keys in its variables never reach the boot root.
 fn set_root(ctx: &Context, dir: &Path, script: &str, variables: &str) -> Result<()> {
-    let root = base::root(dir);
-    let init = root.join("omvm-init");
-    fs::write(&init, with_variables(script, variables))?;
-    fs::set_permissions(init, fs::Permissions::from_mode(0o755))?;
-    ctx.share_dir("/dev/root", &root)?;
-    ctx.set_init(c"/omvm-init")
+    ctx.share_dir("/dev/root", &base::root(dir))?;
+    // libkrun reads the script for the life of the VM, which is the life of this process.
+    let init = with_variables(script, variables).leak();
+    ctx.add_file("/dev/root", "omvm-init", init.as_bytes(), 0o100700)?;
+    ctx.set_init(c"/omvm-init", KERNEL_PARAMS)
 }
 
 #[cfg(test)]

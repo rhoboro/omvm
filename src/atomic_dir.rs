@@ -45,10 +45,7 @@ fn sweep(parent: &Path) {
 }
 
 fn remove_if_exists(dir: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
+    crate::ignore_missing(fs::remove_dir_all(dir))
 }
 
 #[cfg(test)]

@@ -6,7 +6,6 @@ use crate::vm::{self, Base, Vm};
 use crate::{Result, atomic_dir, base, err, guest_script, image, lock, name, runtime, ssh};
 use std::fs::File;
 use std::io::{self, IsTerminal, Write};
-use std::num::NonZeroU16;
 use std::path::Path;
 
 const DEFAULT_OVERLAY_GIB: u32 = 20;
@@ -28,6 +27,7 @@ pub fn create(config_dir: &Path, state: &Path, name: &str, options: CreateOption
         ssh::require_agent_keys()?;
     }
     let guard = lock::lifecycle(state, name)?;
+    let dest = Vm::new_dir(state, name)?;
     let init = guest_script::init(config_dir)?;
     let shared = lock::state(state)?;
     let image_path = match image {
@@ -35,26 +35,15 @@ pub fn create(config_dir: &Path, state: &Path, name: &str, options: CreateOption
         ImageChoice::None => None,
         ImageChoice::Default => image::find_default(state)?,
     };
-    // An image brings its overlay; --overlay then resizes the copy.
-    let (base, overlay_resize) = match image_path {
-        Some(path) => (Base::Image(path), overlay_gib),
-        None => (
-            Base::Fresh(
-                base::ensure(state)?,
-                overlay_gib.unwrap_or(DEFAULT_OVERLAY_GIB),
-            ),
-            None,
+    let base = match image_path {
+        Some(path) => Base::Image(path, overlay_gib),
+        None => Base::Fresh(
+            base::ensure(state)?,
+            overlay_gib.unwrap_or(DEFAULT_OVERLAY_GIB),
         ),
     };
-    let vm = Vm::create(state, name, &config, storage_gib, base)?;
+    let vm = Vm::create(dest, &config, storage_gib, base)?;
     drop(shared);
-    if let Some(size) = overlay_resize {
-        Disk::Overlay.resize(&vm.dir, size).map_err(|e| {
-            err(format!(
-                "{e}\nVM {name} was created from the image; retry with 'omvm update {name} --overlay {size}'"
-            ))
-        })?;
-    }
     runtime::start(&vm, false, config_dir)
         .and_then(|()| runtime::provision(state, &vm, &init, guard))
         .map_err(|e| {
@@ -109,13 +98,8 @@ pub fn update(state: &Path, name: &str, options: &UpdateOptions) -> Result<()> {
     let mut config = vm.config()?;
     let old_config = config.text();
     options.apply(&mut config)?;
-    for (disk, size) in [
-        (Disk::Overlay, options.overlay_gib),
-        (Disk::Storage, options.storage_gib),
-    ] {
-        if let Some(size) = size {
-            disk.resize(&vm.dir, size)?;
-        }
+    for (disk, size) in options.resizes() {
+        disk.resize(&vm.dir, size)?;
     }
     if config.text() != old_config {
         vm.save(&config)?;
@@ -124,8 +108,8 @@ pub fn update(state: &Path, name: &str, options: &UpdateOptions) -> Result<()> {
         "{name}: {} vCPU, {} MiB RAM, {} GiB disk, {} GiB overlay, ports {}",
         config.cpu,
         config.mem,
-        disk_size_column(Disk::Storage, &vm),
-        disk_size_column(Disk::Overlay, &vm),
+        disk_columns(Disk::Storage, &vm).0,
+        disk_columns(Disk::Overlay, &vm).0,
         config.ports_text()
     );
     Ok(())
@@ -140,6 +124,7 @@ pub fn list(state: &Path) -> Result<()> {
             "MEM(MiB)",
             "DISK/OVERLAY(GiB)",
             "USED(GiB)",
+            "SSH-AGENT",
             "PORTS (127.0.0.1:HOST:GUEST)",
         ]
         .map(String::from),
@@ -152,21 +137,16 @@ pub fn list(state: &Path) -> Result<()> {
             Some(_) if vm.running()? => "running",
             Some(_) => "stopped",
         };
+        let (storage_size, storage_used) = disk_columns(Disk::Storage, &vm);
+        let (overlay_size, overlay_used) = disk_columns(Disk::Overlay, &vm);
         rows.push([
             vm.name().into(),
             status.into(),
             column(|c| c.cpu.to_string()),
             column(|c| c.mem.to_string()),
-            format!(
-                "{}/{}",
-                disk_size_column(Disk::Storage, &vm),
-                disk_size_column(Disk::Overlay, &vm)
-            ),
-            format!(
-                "{}/{}",
-                disk_used_column(Disk::Storage, &vm),
-                disk_used_column(Disk::Overlay, &vm)
-            ),
+            format!("{storage_size}/{overlay_size}"),
+            format!("{storage_used}/{overlay_used}"),
+            column(|c| if c.ssh_agent { "on" } else { "off" }.into()),
             column(Config::ports_text),
         ]);
     }
@@ -189,10 +169,6 @@ pub fn proxy(state: &Path, config_dir: &Path, name: &str) -> Result<()> {
     ssh::proxy(&vm.ssh_socket())
 }
 
-pub fn forward(vm: &Vm, port: NonZeroU16) -> Result<i32> {
-    ssh::forward(vm, port)
-}
-
 /// Copies recursively between the host and an absolute guest path.
 pub fn copy(state: &Path, src: &str, dst: &str) -> Result<i32> {
     let CopyPaths {
@@ -201,14 +177,13 @@ pub fn copy(state: &Path, src: &str, dst: &str) -> Result<i32> {
         guest,
         upload,
     } = CopyPaths::parse(src, dst)?;
-    let vm = Vm::load(state, name)?;
-    let mut scp = ssh::scp(&vm, host, guest, upload);
+    let mut scp = ssh::scp(&Vm::load(state, name)?, host, guest, upload);
     Ok(ssh::status_code(scp.status()?))
 }
 
 pub fn run(config_dir: &Path, vm: &Vm, name: &str, args: &[String]) -> Result<i32> {
     let script = guest_script::script(config_dir, name)?;
-    let mut ssh = ssh::script_command(vm, &script, args, tty());
+    let mut ssh = guest_script::command(vm, &script, args, tty());
     Ok(ssh::status_code(ssh.status()?))
 }
 
@@ -221,7 +196,10 @@ pub fn image(state: &Path, command: ImageCommand) -> Result<()> {
         }
         ImageCommand::List => {
             let _shared = lock::state(state)?;
-            image::list(state)
+            for name in image::names(state)? {
+                println!("{name}");
+            }
+            Ok(())
         }
         ImageCommand::Delete(target) => {
             let _shared = lock::state(state)?;
@@ -231,12 +209,6 @@ pub fn image(state: &Path, command: ImageCommand) -> Result<()> {
             }
         }
     }
-}
-
-/// Prints the VM's SSH URL for editors such as Zed.
-pub fn url(vm: &Vm) -> Result<()> {
-    println!("ssh://{}", vm.ssh_alias());
-    Ok(())
 }
 
 pub fn delete(state: &Path, name: &str, force: bool) -> Result<()> {
@@ -303,10 +275,11 @@ fn tty() -> bool {
 fn write_table<const N: usize>(rows: &[[String; N]]) -> Result<()> {
     let mut out = io::stdout().lock();
     if !out.is_terminal() {
+        let mut out = io::BufWriter::new(out);
         for row in rows {
             writeln!(out, "{}", row.join("\t"))?;
         }
-        return Ok(());
+        return out.flush().map_err(Into::into);
     }
     let widths: [usize; N] =
         std::array::from_fn(|i| rows.iter().map(|row| row[i].len()).max().unwrap_or(0));
@@ -321,16 +294,14 @@ fn write_table<const N: usize>(rows: &[[String; N]]) -> Result<()> {
     Ok(())
 }
 
-fn disk_size_column(disk: Disk, vm: &Vm) -> String {
-    disk.capacity_gib(&vm.dir)
-        .map_or_else(|_| "?".into(), |size| size.to_string())
-}
-
-fn disk_used_column(disk: Disk, vm: &Vm) -> String {
-    disk.used_bytes(&vm.dir).map_or_else(
-        |_| "?".into(),
-        |bytes| format!("{:.1}", bytes as f64 / f64::from(1 << 30)),
-    )
+fn disk_columns(disk: Disk, vm: &Vm) -> (String, String) {
+    match disk.usage(&vm.dir) {
+        Ok((size, bytes)) => (
+            size.map_or_else(|| "?".into(), |size| size.to_string()),
+            format!("{:.1}", bytes as f64 / f64::from(1 << 30)),
+        ),
+        Err(_) => ("?".into(), "?".into()),
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -409,6 +380,20 @@ mod tests {
             let e = CopyPaths::parse(src, dst).unwrap_err().to_string();
             assert!(e.contains(error), "{src} {dst}: {e}");
         }
+    }
+
+    #[test]
+    fn disk_columns_distinguish_missing_images_from_invalid_capacities() {
+        let state = two_vms("disk-columns");
+        let vm = Vm::load(&state, "a").unwrap();
+        let disk = Disk::Overlay;
+        let columns = |size: &str, used: &str| (size.to_owned(), used.to_owned());
+        assert_eq!(disk_columns(disk, &vm), columns("?", "?"));
+        let file = File::create(disk.path(&vm.dir)).unwrap();
+        assert_eq!(disk_columns(disk, &vm), columns("?", "0.0"));
+        file.set_len(1 << 30).unwrap();
+        assert_eq!(disk_columns(disk, &vm), columns("1", "0.0"));
+        fs::remove_dir_all(&state).unwrap();
     }
 
     #[test]

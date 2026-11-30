@@ -1,4 +1,4 @@
-use crate::{Result, VERSION, err, lock, remove_file_if_exists, ssh, vm::Vm};
+use crate::{Result, VERSION, err, guest_script, lock, remove_file_if_exists, ssh, vm::Vm};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
@@ -140,7 +140,7 @@ pub fn provision(state: &Path, vm: &Vm, init: &str, guard: File) -> Result<()> {
     }
     eprintln!("{}: running init.sh", vm.name());
     // No time limit: init.sh may install a lot. ServerAlive detects a dead guest.
-    let status = ssh::script_command(vm, init, &[], false)
+    let status = guest_script::command(vm, init, &[], false)
         .stdin(Stdio::null())
         .status()?;
     if !status.success() {
@@ -155,16 +155,14 @@ pub fn provision(state: &Path, vm: &Vm, init: &str, guard: File) -> Result<()> {
 }
 
 fn wait_for_ssh(vm: &Vm, progress: &mut Progress) -> Result<()> {
-    let deadline = Instant::now() + START_TIMEOUT;
-    poll_until(deadline, || {
+    poll_until(START_TIMEOUT, "timed out waiting for guest SSH", || {
         progress.echo(vm.name());
         if !vm.running()? {
             return Err(err("VM worker exited during startup"));
         }
         // Readiness checks only the banner; authentication happens on login.
-        Ok(greets(&vm.ssh_socket(), b"SSH-", SSH_PROBE_TIMEOUT).then_some(()))
-    })?
-    .ok_or_else(|| err("timed out waiting for guest SSH"))
+        Ok(greets(&vm.ssh_socket(), b"SSH-", SSH_PROBE_TIMEOUT))
+    })
 }
 
 /// Echoes the guest bootstrap's `omvm-init: ` lines from the console log while
@@ -200,15 +198,18 @@ impl Progress {
         if self.log.read_to_end(&mut self.pending).is_err() {
             return lines;
         }
-        while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=end).collect();
-            if let Some(text) = String::from_utf8_lossy(&line)
+        let Some(end) = self.pending.iter().rposition(|&b| b == b'\n') else {
+            return lines;
+        };
+        for line in self.pending[..=end].split_inclusive(|&b| b == b'\n') {
+            if let Some(text) = String::from_utf8_lossy(line)
                 .trim_end()
                 .strip_prefix("omvm-init: ")
             {
                 lines.push(text.to_owned());
             }
         }
+        self.pending.drain(..=end);
         lines
     }
 }
@@ -216,14 +217,10 @@ impl Progress {
 /// Whether the guest sends `greeting` first. Until it listens, the socket is missing
 /// or the connection closes at once.
 fn greets<const N: usize>(socket: &Path, greeting: &[u8; N], timeout: Duration) -> bool {
-    let mut received = [0; N];
-    UnixStream::connect(socket)
-        .and_then(|mut stream| {
-            stream.set_read_timeout(Some(timeout))?;
-            stream.read_exact(&mut received)
-        })
-        .is_ok()
-        && &received == greeting
+    let Ok(stream) = UnixStream::connect(socket) else {
+        return false;
+    };
+    stream.set_read_timeout(Some(timeout)).is_ok() && receives(stream, greeting)
 }
 
 /// The caller holds the lifecycle lock until shutdown finishes or fails.
@@ -250,22 +247,18 @@ pub fn stop(vm: &Vm, force: bool) -> Result<()> {
 /// It needs neither sshd nor the user's root.
 fn shut_down(vm: &Vm) -> Result<()> {
     let mut progress = Progress::open(vm, false)?;
-    poll_until(Instant::now() + STOP_REQUEST_TIMEOUT, || {
+    let refused = "the guest did not accept the stop request";
+    poll_until(STOP_REQUEST_TIMEOUT, refused, || {
         // The guest may have stopped, or not be listening yet.
         let accepted = greets(&vm.control_socket(), b"ok\n", STOP_REQUEST_TIMEOUT);
-        Ok((accepted || !vm.running()?).then_some(()))
-    })?
-    .ok_or_else(|| err("the guest did not accept the stop request"))?;
-    poll_until(Instant::now() + STOP_TIMEOUT, || {
+        Ok(accepted || !vm.running()?)
+    })?;
+    let secs = STOP_TIMEOUT.as_secs();
+    let still_running = format!("VM is still running {secs}s after the stop request");
+    poll_until(STOP_TIMEOUT, &still_running, || {
         // stop.d hooks that fail.
         progress.echo(vm.name());
-        Ok((!vm.running()?).then_some(()))
-    })?
-    .ok_or_else(|| {
-        err(format!(
-            "VM is still running {}s after the stop request",
-            STOP_TIMEOUT.as_secs()
-        ))
+        Ok(!vm.running()?)
     })
 }
 
@@ -316,21 +309,24 @@ pub fn kill(vm: &Vm) -> Result<()> {
     if vm.running()? && unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
         return Err(io::Error::last_os_error().into());
     }
-    poll_until(Instant::now() + KILL_TIMEOUT, || {
-        Ok((!vm.running()?).then_some(()))
-    })?
-    .ok_or_else(|| err("VM worker did not release its disks after forced stop"))
+    let held = "VM worker did not release its disks after forced stop";
+    poll_until(KILL_TIMEOUT, held, || Ok(!vm.running()?))
 }
 
-fn poll_until<T>(
-    deadline: Instant,
-    mut check: impl FnMut() -> Result<Option<T>>,
-) -> Result<Option<T>> {
+/// Polls until `ready`, failing with `timed_out` after `timeout`.
+fn poll_until(
+    timeout: Duration,
+    timed_out: &str,
+    mut ready: impl FnMut() -> Result<bool>,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
     loop {
-        let ready = check()?;
+        if ready()? {
+            return Ok(());
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if ready.is_some() || remaining.is_zero() {
-            return Ok(ready);
+        if remaining.is_zero() {
+            return Err(err(timed_out));
         }
         thread::sleep(POLL_INTERVAL.min(remaining));
     }
@@ -358,13 +354,15 @@ mod tests {
     #[test]
     fn polling_ends_at_a_result_an_error_or_the_deadline() {
         let mut calls = 0;
-        let ready = poll_until(Instant::now() + LONG, || {
+        poll_until(LONG, "late", || {
             calls += 1;
-            Ok((calls == 3).then_some(calls))
-        });
-        assert_eq!(ready.unwrap(), Some(3));
-        assert!(poll_until(Instant::now() + LONG, || Err::<Option<()>, _>(err("x"))).is_err());
-        assert_eq!(poll_until(Instant::now(), || Ok(None::<()>)).unwrap(), None);
+            Ok(calls == 3)
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert!(poll_until(LONG, "late", || Err(err("x"))).is_err());
+        let late = poll_until(Duration::ZERO, "late", || Ok(false)).unwrap_err();
+        assert_eq!(late.to_string(), "late");
     }
 
     #[test]

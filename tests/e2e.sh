@@ -252,6 +252,9 @@ group_ssh() {
     guest -- sh -ec 'dpkg -s openssh-server >/dev/null && command -v ssh && command -v sftp'
     assert_eq 0:42 "$(guest -- stat -c '%u:%g' /etc/shadow)" 'shadow ownership'
     guest -- sh -ec 'test -L /usr/bin/tee; printf "%s\n" ok | /usr/bin/tee >/dev/null'
+    assert_eq ok "$(printf ok | guest -- cat /dev/stdin)" '/dev/stdin'
+    assert_eq '666 666' "$(guest -- stat -c %a /dev/fuse /dev/net/tun | xargs)" 'fuse and tun modes'
+    guest -- grep -q ' /dev/pts devpts .*gid=5,mode=620' /proc/mounts || fail 'devpts options'
     local status=0 actual
     # shellcheck disable=SC2016 # The guest expands its positional arguments.
     actual=$(guest -- sh -c 'printf "<%s>\n" "$@"; exit 37' _ "${args[@]}") || status=$?
@@ -430,6 +433,25 @@ PY
     omvm image create "$vm" e2e-base
     guest -- touch after-image
     assert_eq e2e-base "$(omvm image list)" 'image list'
+
+    step 'Discard a failed overlay resize without publishing a VM or changing the image'
+    local source_before
+    source_before=$(cksum <"$OMVM_HOME/.images/e2e-base/overlay.img")
+    mkdir "$scratch/image-resize-bin"
+    cat >"$scratch/image-resize-bin/resize2fs" <<'RESIZE'
+#!/bin/sh
+: > "$1"
+exit 42
+RESIZE
+    chmod +x "$scratch/image-resize-bin/resize2fs"
+    if PATH="$scratch/image-resize-bin:$PATH" omvm create "$copy" --image e2e-base \
+        --mem "${shared_mem}M" --disk 1 --overlay 3 >"$scratch/image-resize-error" 2>&1; then
+        fail 'create with a failed overlay resize unexpectedly succeeded'
+    fi
+    grep -q 'resize2fs.*42' "$scratch/image-resize-error" || fail "wrong resize error: $(cat "$scratch/image-resize-error")"
+    [[ ! -e $OMVM_HOME/$copy ]] || fail 'failed resize published a VM'
+
+    step 'Retry creation with a larger overlay'
     if ! omvm create "$copy" --image e2e-base --mem "${shared_mem}M" --disk 1 --overlay 3 2>"$scratch/copy-create"; then
         cat "$scratch/copy-create" >&2
         fail 'create from image'
@@ -445,6 +467,11 @@ PY
     [[ $(on "$copy" -- sudo ssh-keygen -y -f /run/omvm/ssh_host_ed25519_key) != "$host_key" ]] ||
         fail 'image VM reused the source host key'
     omvm delete "$copy" -f
+    omvm create "$copy" --image e2e-base --mem "${shared_mem}M" --disk 1 --overlay 1
+    assert_eq '1/1' "$(omvm list | awk -F '\t' -v vm="$copy" '$1 == vm {print $5}')" 'shrunk image VM disk sizes'
+    assert_eq 'unsynced persisted' "$(on "$copy" -- cat unsynced)" 'data on shrunk overlay'
+    omvm delete "$copy" -f
+    assert_eq "$source_before" "$(cksum <"$OMVM_HOME/.images/e2e-base/overlay.img")" 'image overlay unchanged'
     omvm image delete e2e-base
     assert_eq '' "$(omvm image list)" 'removed image'
     omvm stop "$vm"
@@ -508,11 +535,11 @@ RESIZE
     omvm stop "$vm"
     omvm update "$vm" -p "$http_port:8080" --cpu 2 --mem 1G --disk 2 \
         --remove-port "$http_port" -p "$moved_http_port:8081"
-    resources=$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $3 FS $4 FS $5 FS $7}')
+    resources=$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $3 FS $4 FS $5 FS $8}')
     assert_eq $'2\t1024\t2/2\t'"$http_port:8080,$moved_http_port:8081" "$resources" 'updated resources'
     omvm update "$vm" --remove-port "$http_port" --remove-port "$moved_http_port" -p "$moved_http_port:8080"
     assert_eq "$moved_http_port:8080" \
-        "$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $7}')" 'replaced port mapping'
+        "$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $8}')" 'replaced port mapping'
     omvm start "$vm"
     assert_eq 2 "$(guest -- grep -c '^processor' /proc/cpuinfo)" 'resized vCPU count'
     ram_kib=$(guest -- cat /proc/meminfo | awk '/^MemTotal:/ {print $2}')
@@ -529,6 +556,7 @@ RESIZE
     step 'Turn the SSH agent off and on with update'
     omvm stop "$vm"
     omvm update "$vm" --no-ssh-agent
+    assert_eq off "$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $7}')" 'listed SSH agent setting'
     (unset SSH_AUTH_SOCK; omvm start "$vm")
     if guest -- test -e /run/ssh-agent.sock; then fail 'agent relay exists after --no-ssh-agent'; fi
     omvm stop "$vm"

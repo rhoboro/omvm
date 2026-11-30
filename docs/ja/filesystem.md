@@ -10,24 +10,23 @@
 | `/`（上層） | `<VM>/overlay.img` の `upper/`・`work/` | ext4（ラベル `omvm-ovl`）上の overlayfs | VM と同じ |
 | `/storage` | `<VM>/storage.img` | ext4（ラベル `omvm-data`） | VM と同じ |
 | `/var/lib/docker`、`/var/lib/containerd` | `/storage/docker`、`/storage/containerd` | bind mount（`run docker` 時） | VM と同じ |
-| `/omvm-config` | `<VM>/guest-config/` | virtiofs（読み取り専用）。起動処理の後にアンマウント | 起動中のみ |
 | `/run`、`/tmp` | なし | tmpfs | 起動中のみ |
 
 起動の流れ（`guest/omvm-init`）:
 
-1. libkrun が `<VM>/root/`（Alpine minirootfs の起動用ルート、virtiofs、読み取り専用）をルートとして起動し、`/omvm-init` を実行します。
+1. libkrun が `<VM>/root/`（Alpine minirootfs の起動用ルート、virtiofs、読み取り専用）をルートとして起動し、`/omvm-init` を実行します。`/omvm-init` はワーカーがメモリから提供し、変数に VM の SSH 鍵と、`--actions` の VM ではホストアクションのクライアント、名前、使い方を含みます。
 2. `base.img` を読み取り専用で `/run/omvm/lower` にマウントし、その中の `socat` で停止要求と SSH の中継を始めます。`overlay.img` は `/run/omvm/disk` にマウントします。`/run/omvm/lower` を下層、`/run/omvm/disk/upper` を上層とする overlayfs を `/run/omvm/root` に作ります。
-3. `unshare -m` と `pivot_root` で overlay を新しいルートにして、`/storage` と `/omvm-config` をマウントし、ネットワークを設定します（[network.md](network.md)）。
-4. SSH ホスト鍵と `authorized_keys` は `/omvm-config` から `/run` にコピーし、`/omvm-config` をアンマウントします。`--actions` の VM では、`omvm-action` とホストアクションごとのリンクを `/run/omvm/bin` に、ホストアクションの使い方を `/run/omvm/usage` に置きます。これらの情報は overlay に書き込まれません。
-5. 2 の `socat` が vsock の 22 番を `sshd` に中継します。ホスト側では libkrun が `<VM>/ssh.sock` として公開します。
+3. `unshare -m` と `pivot_root` で overlay を新しいルートにして、`/storage` をマウントし、ネットワークを設定します（[network.md](network.md)）。
+4. SSH ホスト鍵と `authorized_keys` を `/run` に書き込みます。`--actions` の VM では、`omvm-action` とホストアクションごとのそのコピーを `/run/omvm/bin` に、ホストアクションの使い方を `/run/omvm/usage` に書き込みます。これらの情報は overlay に書き込まれません。
+5. 2 の `socat` が vsock の 22 番を `sshd` に中継します。ホスト側では libkrun が `<VM>/ssh.sock` として公開します。`start.d` のフックは `sshd` が待ち受けを始めてから実行します。
 
 起動中の `image create` は `<VM>/freeze.sock`（vsock）を使います。2 の `socat` が `base.img` 内の `fsfreeze` で `overlay.img` を凍結し、ホストが改行を送るか接続を閉じると解除します。`overlay.img` は `base.img` の `/mnt` にもバインドマウントされます。overlayfs は層の中のマウントをたどらないため、ゲストのルートからは見えません。
 
-停止要求は `<VM>/ctl.sock`（vsock）で外側の `omvm-init` に届き、`stop.d` を実行してから全体を止めます。起動用ルートとベースだけを使うので、ゲスト内の sshd・socat・シェルが壊れていても停止できます（シェルが壊れている場合、`stop.d` は実行されません）。
+停止要求は `<VM>/ctl.sock`（vsock）で外側の `omvm-init` に届き、`start.d` のフックの終了を待ってから（最大1秒）`stop.d` を実行し、全体を止めます。起動用ルートとベースだけを使うので、ゲスト内の sshd・socat・シェルが壊れていても停止できます（シェルが壊れている場合、`stop.d` は実行されません）。
 
 `start --rescue` では、`/` の上層を使い捨ての tmpfs にし、VM 本来のルートを `/rescue` にマウントします。`overlay.img` や `storage.img` がマウントできなくても起動を続けます。ただし、両方のイメージファイルがホスト上に必要です。
 
-`base.img` にはゲストから書き込めません。ワーカーが起動のたびに `<VM>/root/` の `omvm-init` を、ネットワークなどの値を埋め込んで上書きします（`src/vmm/mod.rs`）。
+`base.img` にはゲストから書き込めません。ワーカーは起動のたびに、実行中のバイナリからネットワークなどの値を埋め込んだ `omvm-init` を作ります（`src/vmm/mod.rs`）。`<VM>/root/` には書き込みません。
 
 ゲストの apt は、ディスク使用量を抑えるため `/etc/apt/apt.conf.d/90omvm` で既定値を変えています（パッケージリストの圧縮保存、キャッシュをメモリ上に作成、ダウンロードした `.deb` を残さない、接続のタイムアウト）。VM 内でこのファイルを編集するか、後に読まれる `99local` などで上書きできます。
 
@@ -81,7 +80,7 @@ target-dir = "/storage/target"
 
 ### 仕組み
 
-- コピー: `disk::clone_command`。macOS は `cp -a -c`（APFS の clonefile）、Linux は `cp -a --reflink=auto --sparse=always`。クローン可能なファイルシステムではブロックを共有するため、10 GiB の `overlay.img` でもすぐに終わり、容量も増えません。非対応なら通常のコピーです。`base.img` は作成後に書き込まれないため、`base::copy` はハードリンクにします。VM とイメージはそのブロックとホストのページキャッシュを共有します。
+- コピー: `disk::clone`。macOS は `clonefile(2)` でディレクトリツリーを1回でクローンし、Linux とその他のファイルシステムでは `cp -a --reflink=auto --sparse=always`。クローン可能なファイルシステムではブロックを共有するため、10 GiB の `overlay.img` でもすぐに終わり、容量も増えません。非対応なら通常のコピーです。`base.img` は作成後に書き込まれないため、`base::copy` はハードリンクにします。VM とイメージはそのブロックとホストのページキャッシュを共有します。
 - 公開: `.images/.staging-<PID>/` に作ってから `rename` で `.images/<名前>` にします。同名のイメージがあれば失敗します。
 - 排他: `.locks/.state` の `flock` で、保存・削除・`create` のディスク準備を直列化します。保存元 VM はライフサイクルロック（`.locks/<VM名>`）を取ります。
 - 起動中の保存: `runtime::while_frozen` がゲストの `overlay.img` を凍結している間にコピーします。凍結時に dirty page が書き出されるため、未同期のデータも含め、ジャーナルが空の整合した状態で保存されます。凍結中は `/` への書き込みが待たされますが、クローンならすぐ終わります。`omvm` が途中で失敗したり強制終了されたりしても、接続が閉じるので凍結は解除されます。`init.sh` の実行中は保存できません。
@@ -111,7 +110,7 @@ $OMVM_HOME/
     ├── overlay.resize  storage.resize     # update 中断時に残る
     ├── provisioned                        # init.sh の実行済みマーカー
     ├── id_ed25519                         # omvm がログインに使うクライアント鍵
-    ├── guest-config/                      # key.pub, ssh_host_ed25519_key(.pub)。--actions なら omvm-action, actions
+    ├── guest-config/                      # key.pub, ssh_host_ed25519_key(.pub)
     ├── known_hosts                        # VM のホスト鍵（外部 SSH クライアントからも参照）
     ├── ssh_config                         # omvm と外部 SSH クライアントが使う Host 設定
     ├── ssh.sock                           # ゲストの sshd（vsock）につながる Unix ソケット
@@ -119,8 +118,7 @@ $OMVM_HOME/
     ├── freeze.sock                        # image create が overlay.img を凍結する Unix ソケット（vsock）
     ├── action.sock                        # --actions のみ。ゲストからのホストアクションの要求を受ける Unix ソケット（vsock）
     ├── rescue                             # 直近の起動が --rescue なら存在する
-    ├── lease  console.log                 # lease はワーカーが保持し、その PID と omvm のバージョンを記録する
-    └── passt.ready                        # Linux のみ。起動中だけ存在する
+    └── lease  console.log                 # lease はワーカーが保持し、その PID と omvm のバージョンを記録する
 ```
 
 VM ごとの `ssh_config` には `OMVM_HOME`、`omvm` 本体、設定ディレクトリのパスが入るため、これらは UTF-8 で改行、`"`、`\`、`$`、`%`、`` ` `` を含まないパスにしてください。macOS の Unix ソケットの長さ制限のため、`<状態ディレクトリ>/<VM名>/freeze.sock` は 103 バイト以内にします。VM 名は 63 文字以内かつ「90 − 状態ディレクトリの実パスのバイト数」文字以内です。例えば `/Users/alice/.local/share/omvm`（30 バイト）なら 60 文字までです。
