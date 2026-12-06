@@ -22,8 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Add macos-latest back after the billing reset.
-        os: [self-hosted]
+        os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -40,15 +39,18 @@ jobs:
           PATH="$RUNNER_TEMP/omvm-bin:$PATH" cargo +stable test gvproxy_exits_if_worker_dies_before_connecting -- --ignored
 
   e2e:
-    runs-on: self-hosted
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - run: sh tests/guest_action.sh
-      - name: Verify access to /dev/kvm
-        run: test -r /dev/kvm && test -w /dev/kvm
+      - name: Allow access to /dev/kvm
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
       # tests/e2e.sh runs omvm with another HOME, so gvproxy must be on PATH.
       - run: |
           sh tests/setup-linux.sh
