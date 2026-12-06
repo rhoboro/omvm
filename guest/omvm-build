@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs Ubuntu, OpenSSH, and socat on the blank base disk.
-# Runs as the init of a throwaway VM (src/base.rs), with variables set below the
-# shebang by src/vmm/mod.rs; guest root keeps file ownership right.
+# Runs as the init of a throwaway VM (src/base.rs), with variables (src/guest.rs) set
+# below the shebang by src/vmm/mod.rs; guest root keeps file ownership right.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
 # The host shows lines with this prefix while it waits (src/base.rs).

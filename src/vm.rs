@@ -3,10 +3,13 @@ use crate::{
     Result, VERSION, atomic_dir, base,
     config::Config,
     disk::{self, Disk, check_command},
-    err, lock, name,
+    err,
+    lock::{self, LifecycleGuard, StateGuard},
+    name, replace_file,
 };
 use std::fs::{self, File, TryLockError};
 use std::io;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,6 +17,7 @@ use std::time::Duration;
 
 const CONFIG: &str = "config";
 const GUEST_CONFIG: &str = "guest-config";
+const CLIENT_KEY: &str = "id_ed25519";
 const PROVISIONED: &str = "provisioned";
 /// The longest socket name, whose path length `create` checks.
 const FREEZE_SOCKET: &str = "freeze.sock";
@@ -32,11 +36,6 @@ pub enum Base {
 
 fn ssh_alias(name: &str) -> String {
     format!("{name}.omvm")
-}
-
-fn vm_path(state: &Path, name: &str) -> Result<PathBuf> {
-    name::check("VM", name)?;
-    Ok(state.join(name))
 }
 
 pub fn state_dir(home: &Path) -> Result<PathBuf> {
@@ -63,8 +62,10 @@ fn is_vm(dir: &Path) -> bool {
 
 /// Saved VMs by name.
 pub fn list(state: &Path) -> Result<Vec<Vm>> {
+    // name::list keeps only valid names.
     let vm = |name| Vm {
-        dir: state.join(name),
+        state: state.to_owned(),
+        name,
     };
     Ok(name::list(state, is_vm)?.into_iter().map(vm).collect())
 }
@@ -75,113 +76,86 @@ pub fn lease_text(pid: u32) -> String {
     format!("{pid}\n{VERSION}\n")
 }
 
+/// The VM `name` in the state directory `state`. Its directory is `state/name`.
 pub struct Vm {
-    pub dir: PathBuf,
+    state: PathBuf,
+    /// Valid (see `name::check`), so it is a single path component.
+    name: String,
+}
+
+/// A VM that does not exist yet. `create` makes its directory.
+pub struct NewVm {
+    vm: Vm,
+}
+
+/// The exclusive lease held by the launcher before the worker inherits it.
+pub struct WorkerLease(File);
+
+impl WorkerLease {
+    pub fn prepare_worker_fd(&self) -> io::Result<RawFd> {
+        // The previous worker's PID must not be mistaken for the new one's.
+        self.0.set_len(0)?;
+        Ok(self.0.as_raw_fd())
+    }
+
+    #[cfg(test)]
+    pub fn unlock(&self) -> io::Result<()> {
+        self.0.unlock()
+    }
 }
 
 impl Vm {
+    /// Checks only the name: the VM's directory may not exist.
+    fn named(state: &Path, name: &str) -> Result<Self> {
+        name::check("VM", name)?;
+        Ok(Self {
+            state: state.to_owned(),
+            name: name.to_owned(),
+        })
+    }
+
     pub fn load(state: &Path, name: &str) -> Result<Self> {
-        let dir = vm_path(state, name)?;
-        if !is_vm(&dir) {
+        let vm = Self::named(state, name)?;
+        if !is_vm(&vm.dir()) {
             return Err(err(format!("VM {name} not found; see omvm list")));
         }
-        Ok(Self { dir })
+        Ok(vm)
+    }
+
+    /// The VM whose directory is `dir`, as `omvm __worker` receives it.
+    pub fn load_dir(dir: &Path) -> Result<Self> {
+        let not_vm = || err(format!("{} is not a VM directory", dir.display()));
+        let state = dir.parent().ok_or_else(not_vm)?;
+        let name = dir.file_name().and_then(|name| name.to_str());
+        Self::load(state, name.ok_or_else(not_vm)?)
+    }
+
+    pub fn state(&self) -> &Path {
+        &self.state
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn dir(&self) -> PathBuf {
+        self.state.join(&self.name)
     }
 
     /// Read only where needed, so a VM with a broken configuration can still be deleted.
     pub fn config(&self) -> Result<Config> {
-        fs::read_to_string(self.dir.join(CONFIG))
+        fs::read_to_string(self.dir().join(CONFIG))
             .map_err(Into::into)
             .and_then(|text| Config::parse(&text))
             .map_err(|e| err(format!("read configuration of VM {}: {e}", self.name())))
     }
 
-    /// The directory for a new VM `name`, checked before any slow preparation.
-    /// The caller holds the VM's lifecycle lock until `create`.
-    pub fn new_dir(state: &Path, name: &str) -> Result<PathBuf> {
-        let dest = vm_path(state, name)?;
-        if dest.exists() {
-            return Err(err(format!("VM {name} already exists")));
-        }
-        if dest.join(FREEZE_SOCKET).as_os_str().len() > MAX_SOCKET_PATH {
-            return Err(err(
-                "VM path is too long for its sockets; use a shorter name or OMVM_HOME",
-            ));
-        }
-        Ok(dest)
-    }
-
-    /// Creates the VM in `dest` from `new_dir`.
-    pub fn create(dest: PathBuf, config: &Config, storage_gib: u32, base: Base) -> Result<Self> {
-        let vm = Self { dir: dest };
-        let name = vm.name();
-        eprintln!("{name}: preparing guest disks");
-        atomic_dir::publish(&vm.dir, |dir| {
-            let dir = dir.to_owned();
-            Self { dir }.prepare(name, config, storage_gib, base)
-        })?;
-        Ok(vm)
-    }
-
-    fn prepare(&self, name: &str, config: &Config, storage_gib: u32, base: Base) -> Result<()> {
-        let cfg = self.guest_config();
-        fs::DirBuilder::new().mode(0o700).create(&cfg)?;
-        let host_key_path = cfg.join("ssh_host_ed25519_key");
-        let keygen = |key: &Path| {
-            check_command(
-                Command::new("ssh-keygen")
-                    .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-                    .arg(key),
-            )
-        };
-        // Independent processes: running them together takes about a third of the time.
-        let mut jobs: Vec<Job> = vec![
-            // omvm logs in with its own key so the host agent only signs for guest processes.
-            Box::new(|| keygen(&self.client_key())),
-            Box::new(|| keygen(&host_key_path)),
-            Box::new(|| Disk::Storage.create(&self.dir, storage_gib)),
-        ];
-        match base {
-            Base::Fresh(dir, overlay_gib) => {
-                jobs.push(Box::new(move || {
-                    Disk::Overlay.create(&self.dir, overlay_gib)
-                }));
-                jobs.push(Box::new(move || base::copy(&dir, &self.dir)));
-            }
-            Base::Image(image, overlay_gib) => jobs.push(Box::new(move || {
-                copy_system(&image, &self.dir)?;
-                if let Some(size) = overlay_gib {
-                    Disk::Overlay.resize_unpublished(&self.dir, size)?;
-                }
-                Ok(())
-            })),
-        }
-        run_parallel(jobs)?;
-        fs::rename(self.client_key().with_extension("pub"), cfg.join("key.pub"))?;
-        // The host key never changes, so the generated ssh_config can pin it.
-        let host_key = fs::read_to_string(host_key_path.with_extension("pub"))?;
-        fs::write(
-            self.dir.join("known_hosts"),
-            format!("{} {}\n", ssh_alias(name), host_key.trim()),
-        )?;
-        self.save(config)
-    }
-
     pub fn save(&self, config: &Config) -> Result<()> {
-        let tmp = self.dir.join("config.new");
-        fs::write(&tmp, config.text())?;
-        fs::rename(tmp, self.dir.join(CONFIG)).map_err(Into::into)
+        save_config(&self.dir(), config)
     }
 
     pub fn provisioned(&self) -> PathBuf {
-        self.dir.join(PROVISIONED)
-    }
-
-    pub fn name(&self) -> &str {
-        self.dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("validated VM name")
+        self.dir().join(PROVISIONED)
     }
 
     pub fn ssh_alias(&self) -> String {
@@ -189,49 +163,69 @@ impl Vm {
     }
 
     pub fn client_key(&self) -> PathBuf {
-        self.dir.join("id_ed25519")
+        self.dir().join(CLIENT_KEY)
     }
 
     pub fn guest_config(&self) -> PathBuf {
-        self.dir.join(GUEST_CONFIG)
+        self.dir().join(GUEST_CONFIG)
     }
 
     /// Host end of the guest's sshd, created by the worker.
     pub fn ssh_socket(&self) -> PathBuf {
-        self.dir.join("ssh.sock")
+        self.dir().join("ssh.sock")
     }
 
     /// Host end of the guest's stop requests, created by the worker.
     pub fn control_socket(&self) -> PathBuf {
-        self.dir.join("ctl.sock")
+        self.dir().join("ctl.sock")
     }
 
     /// Host end of the guest's overlay disk freezes, created by the worker.
     pub fn freeze_socket(&self) -> PathBuf {
-        self.dir.join(FREEZE_SOCKET)
+        self.dir().join(FREEZE_SOCKET)
     }
 
     /// Where the worker takes the guest's host action requests.
     pub fn action_socket(&self) -> PathBuf {
-        self.dir.join("action.sock")
+        self.dir().join("action.sock")
+    }
+
+    /// Host-only, never mapped into the guest.
+    pub fn action_control_socket(&self) -> PathBuf {
+        self.dir().join("actctl.sock")
+    }
+
+    /// Where the worker takes frames from the workers of VMs on the same networks.
+    pub fn network_socket(&self) -> PathBuf {
+        self.dir().join("net.sock")
+    }
+
+    /// The generation of the private networks whose names the guest got last.
+    pub fn hosts_generation(&self) -> PathBuf {
+        self.dir().join("hosts-generation")
     }
 
     /// Exists if the latest start was a rescue.
     pub fn rescue(&self) -> PathBuf {
-        self.dir.join("rescue")
+        self.dir().join("rescue")
+    }
+
+    /// The omvm that the worker runs, linked or copied at start (see lifecycle::link_executable).
+    pub fn executable(&self) -> PathBuf {
+        self.dir().join("omvm")
     }
 
     /// Locked by the worker for its whole life; holds the worker's PID.
     pub fn lease_path(&self) -> PathBuf {
-        self.dir.join("lease")
+        self.dir().join("lease")
     }
 
-    /// The VM's lease, or None while a worker holds it. The caller holds the lifecycle lock.
-    pub fn lease(&self) -> io::Result<Option<File>> {
+    /// The VM's lease, or None while a worker holds it.
+    pub fn lease(&self, _guard: &LifecycleGuard) -> io::Result<Option<WorkerLease>> {
         let file = lock::open(&self.lease_path())?;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Some(file)),
+                Ok(()) => return Ok(Some(WorkerLease(file))),
                 Err(TryLockError::WouldBlock) if lock::held(&file)? => return Ok(None),
                 // Only a probe was in the way.
                 Err(TryLockError::WouldBlock) => std::thread::sleep(PROBE_INTERVAL),
@@ -251,8 +245,7 @@ impl Vm {
             .ok_or_else(|| err(format!("{} has no worker PID", lease.display())))
     }
 
-    /// Whether the running worker is from this release. Another release's guest
-    /// bootstrap may speak another protocol, except for stop requests.
+    /// Whether the running worker is from this release.
     pub fn worker_is_current(&self) -> Result<bool> {
         Ok(fs::read_to_string(self.lease_path())?.lines().nth(1) == Some(VERSION))
     }
@@ -267,7 +260,7 @@ impl Vm {
 
     /// The VM directory itself, which is locked while init.sh runs.
     pub fn open_dir(&self) -> io::Result<File> {
-        File::open(&self.dir)
+        File::open(self.dir())
     }
 
     pub fn provisioning(&self) -> Result<bool> {
@@ -276,9 +269,92 @@ impl Vm {
 
     /// Whether `dir` is still this VM's, not that of a deleted VM with the same name.
     pub fn is_dir(&self, dir: &File) -> Result<bool> {
-        let (opened, current) = (dir.metadata()?, fs::metadata(&self.dir)?);
+        let (opened, current) = (dir.metadata()?, fs::metadata(self.dir())?);
         Ok((opened.dev(), opened.ino()) == (current.dev(), current.ino()))
     }
+}
+
+impl NewVm {
+    /// The new VM `name`, checked before any slow preparation. Keep holding the
+    /// lifecycle lock until `create`.
+    pub fn new(state: &Path, name: &str, _guard: &LifecycleGuard) -> Result<Self> {
+        let vm = Vm::named(state, name)?;
+        if vm.dir().exists() {
+            return Err(err(format!("VM {name} already exists")));
+        }
+        if vm.freeze_socket().as_os_str().len() > MAX_SOCKET_PATH {
+            return Err(err(
+                "VM path is too long for its sockets; use a shorter name or OMVM_HOME",
+            ));
+        }
+        Ok(Self { vm })
+    }
+
+    pub fn create(
+        self,
+        config: &Config,
+        storage_gib: u32,
+        base: Base,
+        _guard: &LifecycleGuard,
+        shared: &StateGuard,
+    ) -> Result<Vm> {
+        let vm = self.vm;
+        let name = vm.name();
+        eprintln!("{name}: preparing guest disks");
+        atomic_dir::publish(&vm.dir(), shared, |dir| {
+            prepare(dir, name, config, storage_gib, base)
+        })?;
+        Ok(vm)
+    }
+}
+
+/// Fills `dir`, which becomes the directory of the new VM `name`.
+fn prepare(dir: &Path, name: &str, config: &Config, storage_gib: u32, base: Base) -> Result<()> {
+    let cfg = dir.join(GUEST_CONFIG);
+    fs::DirBuilder::new().mode(0o700).create(&cfg)?;
+    let client_key = dir.join(CLIENT_KEY);
+    let host_key_path = cfg.join("ssh_host_ed25519_key");
+    let keygen = |key: &Path| {
+        check_command(
+            Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(key),
+        )
+    };
+    // Independent processes: running them together takes about a third of the time.
+    let mut jobs: Vec<Job> = vec![
+        // omvm logs in with its own key so the host agent only signs for guest processes.
+        Box::new(|| keygen(&client_key)),
+        Box::new(|| keygen(&host_key_path)),
+        Box::new(|| Disk::Storage.create(dir, storage_gib)),
+    ];
+    match base {
+        Base::Fresh(base_dir, overlay_gib) => {
+            jobs.push(Box::new(move || Disk::Overlay.create(dir, overlay_gib)));
+            jobs.push(Box::new(move || base::copy(&base_dir, dir)));
+        }
+        Base::Image(image, overlay_gib) => jobs.push(Box::new(move || {
+            base::copy(&image, dir)?;
+            copy_overlay(&image, dir)?;
+            if let Some(size) = overlay_gib {
+                Disk::Overlay.resize_unpublished(dir, size)?;
+            }
+            Ok(())
+        })),
+    }
+    run_parallel(jobs)?;
+    fs::rename(client_key.with_extension("pub"), cfg.join("key.pub"))?;
+    // The host key never changes, so the generated ssh_config can pin it.
+    let host_key = fs::read_to_string(host_key_path.with_extension("pub"))?;
+    fs::write(
+        dir.join("known_hosts"),
+        format!("{} {}\n", ssh_alias(name), host_key.trim()),
+    )?;
+    save_config(dir, config)
+}
+
+fn save_config(dir: &Path, config: &Config) -> Result<()> {
+    Ok(replace_file(&dir.join(CONFIG), &config.text())?)
 }
 
 type Job<'a> = Box<dyn FnOnce() -> Result<()> + Send + 'a>;
@@ -297,12 +373,6 @@ fn run_parallel(jobs: Vec<Job>) -> Result<()> {
     .map_err(err)
 }
 
-/// Copy the base, its overlay, and the provisioning marker between VM and image directories.
-fn copy_system(from: &Path, to: &Path) -> Result<()> {
-    base::copy(from, to)?;
-    copy_overlay(from, to)
-}
-
 /// Copy the overlay and the provisioning marker.
 pub fn copy_overlay(from: &Path, to: &Path) -> Result<()> {
     disk::clone(&Disk::Overlay.path(from), &Disk::Overlay.path(to))?;
@@ -313,21 +383,30 @@ pub fn copy_overlay(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A VM named `vm` with an empty configuration, in a new scratch state directory that
+/// the test removes.
+#[cfg(test)]
+pub fn scratch(name: &str) -> Vm {
+    let state = crate::scratch(name);
+    fs::create_dir(state.join("vm")).unwrap();
+    fs::write(state.join("vm").join(CONFIG), "").unwrap();
+    Vm::load(&state, "vm").unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scratch;
 
     #[test]
     fn probes_do_not_look_like_a_worker() {
-        let vm = Vm {
-            dir: scratch("lease"),
-        };
+        let vm = scratch("lease");
+        fs::create_dir_all(vm.state().join(crate::lock::DIR)).unwrap();
+        let guard = crate::lock::lifecycle(vm.state(), vm.name()).unwrap();
         assert!(!vm.running().unwrap());
         assert!(!vm.lease_path().exists());
         // Closing is not enough to unlock: a process that another test is spawning
         // may briefly share the descriptor.
-        vm.lease().unwrap().unwrap().unlock().unwrap();
+        vm.lease(&guard).unwrap().unwrap().unlock().unwrap();
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| (0..2000).for_each(|_| assert!(!vm.running().unwrap())));
@@ -337,23 +416,21 @@ mod tests {
         let probe = File::open(vm.lease_path()).unwrap();
         probe.try_lock_shared().unwrap();
         std::thread::scope(|scope| {
-            let lease = scope.spawn(|| vm.lease().unwrap());
+            let lease = scope.spawn(|| vm.lease(&guard).unwrap());
             std::thread::sleep(Duration::from_millis(20));
             probe.unlock().unwrap();
             let lease = lease.join().unwrap().unwrap();
             assert!(vm.running().unwrap());
-            assert!(vm.lease().unwrap().is_none());
+            assert!(vm.lease(&guard).unwrap().is_none());
             lease.unlock().unwrap();
         });
         assert!(!vm.running().unwrap());
-        fs::remove_dir_all(&vm.dir).unwrap();
+        fs::remove_dir_all(vm.state()).unwrap();
     }
 
     #[test]
     fn leases_name_a_killable_worker_and_its_release() {
-        let vm = Vm {
-            dir: scratch("worker"),
-        };
+        let vm = scratch("worker");
         fs::write(vm.lease_path(), lease_text(1234)).unwrap();
         assert_eq!(vm.worker_pid().unwrap(), 1234);
         assert!(vm.worker_is_current().unwrap());
@@ -364,22 +441,45 @@ mod tests {
             fs::write(vm.lease_path(), bad).unwrap();
             assert!(vm.worker_pid().is_err(), "{bad:?}");
         }
-        fs::remove_dir_all(&vm.dir).unwrap();
+        fs::remove_dir_all(vm.state()).unwrap();
+    }
+
+    #[test]
+    fn a_vm_is_found_only_by_a_valid_name_in_its_state_directory() {
+        let vm = scratch("load");
+        let state = vm.state();
+        let loaded = Vm::load_dir(&vm.dir()).unwrap();
+        assert_eq!((loaded.state(), loaded.name()), (state, "vm"));
+        for dir in [Path::new("/"), &state.join("other")] {
+            assert!(Vm::load_dir(dir).is_err(), "{}", dir.display());
+        }
+        // Rejected by its name, though it has a configuration.
+        let invalid = state.join("-vm");
+        fs::create_dir(&invalid).unwrap();
+        fs::write(invalid.join(CONFIG), "").unwrap();
+        let e = Vm::load_dir(&invalid).err().unwrap();
+        assert!(e.to_string().starts_with("invalid VM name"), "{e}");
+        fs::create_dir(state.join(lock::DIR)).unwrap();
+        let guard = lock::lifecycle(state, "vm").unwrap();
+        let e = NewVm::new(state, "vm", &guard).err().unwrap();
+        assert_eq!(e.to_string(), "VM vm already exists");
+        assert!(NewVm::new(state, "../vm", &guard).is_err());
+        let other = lock::lifecycle(state, "other").unwrap();
+        assert!(NewVm::new(state, "other", &other).is_ok());
+        fs::remove_dir_all(state).unwrap();
     }
 
     #[test]
     fn a_recreated_vm_is_not_the_opened_one() {
-        let vm = Vm {
-            dir: scratch("identity"),
-        };
+        let vm = scratch("identity");
         let dir = vm.open_dir().unwrap();
         assert!(vm.is_dir(&dir).unwrap());
         dir.lock().unwrap();
         assert!(vm.provisioning().unwrap());
-        atomic_dir::remove(&vm.dir).unwrap();
-        fs::create_dir(&vm.dir).unwrap();
+        atomic_dir::remove(&vm.dir()).unwrap();
+        fs::create_dir(vm.dir()).unwrap();
         assert!(!vm.is_dir(&dir).unwrap());
         assert!(!vm.provisioning().unwrap());
-        fs::remove_dir_all(&vm.dir).unwrap();
+        fs::remove_dir_all(vm.state()).unwrap();
     }
 }

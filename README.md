@@ -15,9 +15,10 @@ A small VM manager for local development. It runs Ubuntu VMs on Linux (KVM) and 
 - SSH agent forwarding: Git and ssh inside the VM can sign with the host's SSH agent (`SSH_AUTH_SOCK`).
 - SSH over vsock: No SSH port to assign per VM.
 - Auto-start on SSH: A stopped VM starts when Zed or another client connects.
-- Guest scripts: Run steps once when a VM is created or on every boot.
+- Guest scripts: Run your shell scripts in a VM once after it is created, or any time with `omvm run`.
 - Host actions: Keep powerful commands such as `gh` away from AI agents in the VM and let the VM run only the scripts you put on the host.
 - Nested virtualization: With `--nested`, KVM is available inside the VM.
+- Private networks: VMs on the same host reach each other by name, such as `db.omvm`.
 
 ## Setup
 
@@ -43,7 +44,7 @@ mkdir -p ~/.config/omvm
 └── actions    # run on the host from a VM created with --actions
 ```
 
-The basic workflow is shown below. See [docs/usage.md](docs/usage.md) for more.
+The basic workflow is shown below. See [docs/usage.md](docs/usage.md) for more, and [docs/recipes.md](docs/recipes.md) for recipes.
 
 ```bash
 # Create a VM and run a command in it
@@ -64,6 +65,7 @@ omvm delete myvm
 - Distributions other than Ubuntu
 - Mounting host directories
 - Joining the host network
+- Features that need a resident management daemon
 - Complex features that add dependencies
 
 ## Development

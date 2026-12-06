@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    paths:
+      - ".cargo/**"
+      - ".github/workflows/ci.yaml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "config/**"
+      - "guest/**"
+      - "macos-entitlements.plist"
+      - "scripts/**"
+      - "src/**"
+      - "tests/**"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Add macos-latest back after the billing reset.
+        os: [self-hosted]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable 1.89 --profile minimal --component clippy,rustfmt
+      - run: cargo +stable fmt --check
+      - run: cargo +stable clippy --all-targets -- -D warnings
+      - run: cargo +1.89 clippy --all-targets -- -D warnings
+      - run: cargo +stable test
+      - name: Check stock gvproxy startup and early worker exit
+        run: |
+          sh scripts/install-gvproxy.sh "$RUNNER_TEMP/omvm-bin"
+          PATH="$RUNNER_TEMP/omvm-bin:$PATH" cargo +stable test gvproxy_exits_if_worker_dies_before_connecting -- --ignored
+
+  e2e:
+    runs-on: self-hosted
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: sh tests/guest_action.sh
+      - name: Verify access to /dev/kvm
+        run: test -r /dev/kvm && test -w /dev/kvm
+      # tests/e2e.sh runs omvm with another HOME, so gvproxy must be on PATH.
+      - run: |
+          sh tests/setup-linux.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: tests/e2e.sh base ssh net network docker image update scripts lifecycle actions
+        env:
+          OMVM_BIN: ${{ github.workspace }}/target/release/omvm

@@ -72,7 +72,7 @@ mod tests {
 
     #[test]
     fn scripts_come_from_the_user_config() {
-        let config = std::env::temp_dir().join(format!("omvm-guest-script-{}", std::process::id()));
+        let config = crate::scratch("guest-script");
         let dir = config.join("scripts");
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(init(&config).unwrap(), "");

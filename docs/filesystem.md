@@ -14,7 +14,7 @@ English | [日本語](ja/filesystem.md)
 
 Boot sequence (`guest/omvm-init`):
 
-1. libkrun boots with `<VM>/root/` (an Alpine minirootfs boot root, virtiofs, read-only) as the root and runs `/omvm-init`, which the worker serves from memory with the VM's SSH keys and, in `--actions` VMs, the host action client, names, and usage in its variables.
+1. libkrun boots with `<VM>/root/` (an Alpine minirootfs boot root, virtiofs, read-only) as the root and runs `/omvm-init`, which the worker serves from memory with the VM's SSH keys in its variables. The variables also carry the host action client, names, and usage in `--actions` VMs, and the NICs and names in VMs on private networks.
 2. It mounts `base.img` read-only on `/run/omvm/lower` and uses the `socat` inside it to start relaying stop requests and SSH. It mounts `overlay.img` on `/run/omvm/disk`, then creates an overlayfs on `/run/omvm/root` with `/run/omvm/lower` as the lower layer and `/run/omvm/disk/upper` as the upper layer.
 3. It makes the overlay the new root with `unshare -m` and `pivot_root`, mounts `/storage`, and configures the network ([network.md](network.md)).
 4. It writes the SSH host key and `authorized_keys` to `/run`. In `--actions` VMs, it writes `omvm-action` and a copy per host action to `/run/omvm/bin` and the host action usage to `/run/omvm/usage`. None of this is written to the overlay.
@@ -57,7 +57,7 @@ target-dir = "/storage/target"
 
 ### What is saved
 
-`omvm image create` copies these four items with `vm::copy_system`.
+`omvm image create` copies these four items (`base::copy` and `vm::copy_overlay`).
 
 | Item | Contents |
 | --- | --- |
@@ -71,20 +71,18 @@ target-dir = "/storage/target"
 | Item | Reason |
 | --- | --- |
 | `storage.img` (`/storage`: Docker images, containers, and volumes) | Not copied. A new VM gets an empty disk. Docker itself is in the overlay and is saved |
-| `config` (CPU, memory, ports, and whether the SSH agent, host actions, and nested virtualization are used) | Set by `create` and `update` arguments |
+| `config` (CPU, memory, ports, and whether the SSH agent, host actions, and nested virtualization are used) and networks | Set by `create` and `update` arguments |
 | `guest-config/` (SSH host key and the source of `authorized_keys`) | Generated per VM |
-| `known_hosts`, `ssh_config`, `ssh.sock`, `ctl.sock`, `freeze.sock`, `action.sock`, `rescue`, `console.log`, `lease` | Per-VM runtime files |
+| `known_hosts`, `ssh_config`, `ssh.sock`, `ctl.sock`, `freeze.sock`, `action.sock`, `actctl.sock`, `net.sock`, `nat.sock`, `nat.lease`, `hosts-generation`, `rescue`, `omvm`, `console.log`, `lease` | Per-VM runtime files |
 | `/run`, `/tmp` | tmpfs |
-
-Credentials stored under `/home/ubuntu`, such as the login of a CLI installed with `mise`, are included in images.
 
 ### How it works
 
 - Copy: `disk::clone` uses `clonefile(2)` on macOS, which clones a directory tree in one call, and `cp -a --reflink=auto --sparse=always` on Linux and other filesystems. On filesystems that support cloning, blocks are shared, so even a 10 GiB `overlay.img` copies quickly without using more space. Otherwise it is an ordinary copy. `base.img` is never written after it is built, so `base::copy` hard-links it instead, and VMs and images share its blocks and the host's page cache.
 - Publish: the image is built in `.images/.staging-<PID>/` and `rename`d to `.images/<name>`. It fails if an image with that name exists.
 - Locking: an `flock` on `.locks/.state` serializes saving, deletion, and disk preparation in `create`. The source VM's lifecycle lock (`.locks/<VM name>`) is taken.
-- Saving a running VM: `runtime::while_frozen` copies while the guest's `overlay.img` is frozen. Freezing flushes dirty pages, so the image is consistent, with an empty journal, and includes unsynced data. Writes to `/` wait while frozen, but cloning finishes quickly. If `omvm` fails or is killed midway, the connection closes and the filesystem thaws. A VM cannot be saved while `init.sh` is running.
-- `create --image`: `copy_system` copies into the new VM directory, and `storage.img` and `guest-config/` are created fresh. With `--overlay`, `overlay.img` is resized after the copy. Even from an old image, `omvm-init` is replaced at startup with the one in the current binary.
+- Saving a running VM: `lifecycle::while_frozen` copies while the guest's `overlay.img` is frozen. Freezing flushes dirty pages, so the image is consistent, with an empty journal, and includes unsynced data. Writes to `/` wait while frozen, but cloning finishes quickly. If `omvm` fails or is killed midway, the connection closes and the filesystem thaws. A VM cannot be saved while `init.sh` is running.
+- `create --image`: the same four items are copied into the new VM directory, and `storage.img` and `guest-config/` are created fresh. With `--overlay`, `overlay.img` is resized after the copy. Even from an old image, `omvm-init` is replaced at startup with the one in the current binary.
 
 ## Host files
 
@@ -96,6 +94,8 @@ All files that `omvm` creates are here. The location is based on `$HOME` on ever
 $OMVM_HOME/
 ├── .base/{root/,base.img,versions,format} # Base, cloned for each VM
 ├── .staging-<PID>/  .trash-<PID>/         # Left by interrupted create, init, or delete; removed by the next create or init
+├── .previous-.base/                       # Left by an interrupted init; restored or removed by the next command that needs the base
+├── networks.conf                          # Private networks: subnets, VMs and their addresses, addresses held for reuse, generation
 ├── .locks/
 │   ├── .state                            # Lock for the whole state directory
 │   └── <VM name>                         # Per-VM lock; remains after omvm delete
@@ -117,13 +117,19 @@ $OMVM_HOME/
     ├── ctl.sock                           # Unix socket for stop requests (vsock)
     ├── freeze.sock                        # Unix socket for image create to freeze overlay.img (vsock)
     ├── action.sock                        # --actions only; Unix socket for host action requests from the guest (vsock)
+    ├── actctl.sock                        # --actions only; Unix socket the CLI uses to list and cancel running host actions
+    ├── net.sock                           # Unix socket for frames from the workers of VMs on the same networks
+    ├── nat.sock                           # Unix socket for frames from gvproxy
+    ├── hosts-generation                   # Generation of the private networks whose names the guest got last
     ├── rescue                             # Present if the last start used --rescue
+    ├── omvm                               # omvm that the worker runs (hard link or copy)
+    ├── nat.lease                          # Held until gvproxy exits
     └── lease  console.log                 # The worker holds lease and records its PID and omvm version there
 ```
 
-Each VM's `ssh_config` contains the paths of `OMVM_HOME`, the `omvm` binary, and the config directory, so these paths must be UTF-8 without newlines, `"`, `\`, `$`, `%`, or `` ` ``. Because macOS limits the length of Unix socket paths, `<state directory>/<VM name>/freeze.sock` must be at most 103 bytes. A VM name can be at most 63 characters, and at most "90 minus the byte length of the state directory's real path" characters. For example, `/Users/alice/.local/share/omvm` (30 bytes) allows up to 60 characters.
+Each VM's `ssh_config` contains the paths of `OMVM_HOME`, the `omvm` binary as invoked (a link such as Homebrew's is kept, not resolved), and the config directory, so these paths must be UTF-8 without newlines, `"`, `\`, `$`, `%`, or `` ` ``. Because macOS limits the length of Unix socket paths, `<state directory>/<VM name>/freeze.sock` must be at most 103 bytes. A VM name can be at most 63 characters, and at most "90 minus the byte length of the state directory's real path" characters. For example, `/Users/alice/.local/share/omvm` (30 bytes) allows up to 60 characters.
 
-If you change `OMVM_HOME`, `omvm` cannot find the previous location. The E2E tests use `/tmp/omvm-e2e.XXXXXXXX` and delete it on exit. It remains if a test VM could not be deleted.
+The E2E tests use `/tmp/omvm-e2e.XXXXXXXX` and delete it on exit. It remains if a test VM could not be deleted.
 
 ### Outside `OMVM_HOME`
 
@@ -134,11 +140,13 @@ If you change `OMVM_HOME`, `omvm` cannot find the previous location. The E2E tes
 | `Include` line in `~/.ssh/config` | You | Loads each VM's `ssh_config`, for external SSH clients and Zed |
 | Shell configuration files | You | `OMVM_HOME`, `PATH`, and so on |
 | Zed connection history and settings | Zed | Connections opened with `ssh://<VM name>.omvm/...` from `omvm url`. Settings are in `~/.config/zed/`; history is in `~/Library/Application Support/Zed/` on macOS and `~/.local/share/zed/` on Linux |
-| macOS: Homebrew packages (`/opt/homebrew`) | You | omvm from `brew install rhoboro/tap/omvm`, libkrun, libkrunfw, e2fsprogs, libslirp. May be shared with other software |
-| Linux: distribution packages or `make install` | You | libkrun, libkrunfw, e2fsprogs, passt. libkrun built from source installs to `/usr/local` by default |
+| macOS: Homebrew packages (`/opt/homebrew`) | You | omvm from `brew install rhoboro/tap/omvm`, libkrun, libkrunfw, e2fsprogs. May be shared with other software |
+| Linux: distribution packages or `make install` | You | libkrun, libkrunfw, e2fsprogs. libkrun built from source installs to `/usr/local` by default |
 
-`omvm` does not create: `~/.ssh/known_hosts` (it sets `UserKnownHostsFile` to a per-VM file), files in `/tmp`, launchd or systemd services, keychain items, or files in `~/.config`.
+`omvm` creates gvproxy's configuration and socket in `/tmp/omvm-gvproxy.XXXXXXXX` at startup and removes them once connected.
+
+`omvm` does not create: `~/.ssh/known_hosts` (it sets `UserKnownHostsFile` to a per-VM file), launchd or systemd services, keychain items, or files in `~/.config`.
 
 ### Running processes
 
-A VM runs as an `omvm __worker <VM directory> <fd> <config directory>` process, detached with `setsid`. On Linux, a `passt` child process also runs. A VM is considered running while the worker holds the `flock` on `<VM name>/lease`.
+A VM runs as an `omvm __worker <VM directory> <fd> <config directory>` process, detached with `setsid`. A `gvproxy` child process provides NAT on both platforms. Each running host action has an `omvm __action_monitor` helper process. A VM is considered running while the worker holds the `flock` on `<VM name>/lease`.

@@ -1,9 +1,9 @@
 #!/bin/sh
 # Runs the host's actions/NAME in the config directory: omvm-action NAME [ARG...], or NAME [ARG...]
-# through a copy named NAME; without arguments, lists the actions' usage. src/vmm/action/
-# sets ACTION_PORT, REQUEST_VERSION and STATUS_VERSION below the shebang, and its
-# protocol.rs defines what this script sends. The script's stdout and stderr both arrive
-# on stdout, and its exit status becomes this command's.
+# through a copy named NAME; without arguments, lists the actions' usage. src/action/
+# sets ACTION_PORT, REQUEST_VERSION, STATUS_VERSION and CANCEL_VERSION (src/guest.rs)
+# below the shebang, and its protocol.rs defines what this script sends. The script's
+# stdout and stderr both arrive on stdout, and its exit status becomes this command's.
 set -eu
 # connect (below) runs this script again for each connection, with OMVM_ACTION_IO set:
 # stdin and stdout are then the connection, and fd 4 is the caller's stdout.
@@ -16,6 +16,10 @@ send)
 status)
     printf '%s\0%s\0' "$STATUS_VERSION" "$OMVM_ACTION_TOKEN"
     exec cat >&4
+    ;;
+cancel)
+    printf '%s\0%s\0' "$CANCEL_VERSION" "$OMVM_ACTION_TOKEN"
+    exec cat >/dev/null
     ;;
 esac
 name=${0##*/}
@@ -62,17 +66,39 @@ request() {
     field "$(($(wc -c <"$input")))"
 }
 
-# Runs this script as $1 (send or status) on a new connection. With nofork, socat becomes the script, so
+# Runs this script as $1 (send, status or cancel) on a new connection. With nofork, socat becomes the script, so
 # nothing waits for the connection to become writable: once the host resets it with output
 # still unread, Linux never reports it writable, while blocking reads and writes still end.
 # -d0 drops the warning that socat may not read the local CID from /dev/vsock.
 connect() {
-    OMVM_ACTION_IO=$1 OMVM_ACTION_MESSAGE=$message OMVM_ACTION_TOKEN=$token \
-        socat -d0 "VSOCK-CONNECT:2:$ACTION_PORT" EXEC:/run/omvm/bin/omvm-action,nofork 4>&1
+    mode=$1
+    shift
+    OMVM_ACTION_IO=$mode OMVM_ACTION_MESSAGE=$message OMVM_ACTION_TOKEN=$token \
+        exec "$@" socat -d0 "VSOCK-CONNECT:2:$ACTION_PORT" EXEC:/run/omvm/bin/omvm-action,nofork 4>&1
 }
 
 { request "$@"; cat "$input"; } >"$message"
-connect send || :
+# Keep the shell free to handle SIGINT while the transport is blocked on output.
+transport=
+# shellcheck disable=SC2317 # Called through the signal traps below.
+interrupt() {
+    trap '' INT TERM HUP
+    (connect cancel timeout -k 1s 3s) || :
+    if [ -n "$transport" ]; then
+        kill "$transport" 2>/dev/null || :
+        wait "$transport" 2>/dev/null || :
+    fi
+    exit "$1"
+}
+trap 'interrupt 130' INT
+trap 'interrupt 143' TERM
+trap 'interrupt 129' HUP
+connect send &
+transport=$!
+wait "$transport" || :
+# The action has finished. Do not send a cancel or lose its status on Ctrl-C.
+trap '' INT
+trap - HUP TERM
 # Without a status, as when the connection breaks, exit with 255.
 status=$(connect status) || status=
 case $status in

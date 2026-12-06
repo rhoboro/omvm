@@ -1,11 +1,14 @@
 //! The host's SSH access to a guest: the generated client config, the OpenSSH commands
 //! that use it, and the proxy to the VM's socket.
-use crate::{Result, base, err, runtime, vm::Vm};
+use crate::{Result, base, err, lifecycle, sys, vm::Vm};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::num::NonZeroU16;
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -13,7 +16,7 @@ use std::process::{Command, ExitStatus};
 use std::thread;
 
 /// Relays stdio to the guest's sshd.
-pub fn proxy(socket: &Path) -> Result<()> {
+pub fn relay_guest(socket: &Path) -> Result<()> {
     let stream = UnixStream::connect(socket).map_err(|e| {
         err(format!(
             "connect {}: {e}; is the VM running?",
@@ -66,22 +69,11 @@ fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Re
         if !pending.is_empty() {
             // poll(2) skips a negative descriptor.
             let fd = if open { from.as_raw_fd() } else { -1 };
-            let mut fds =
-                [(fd, libc::POLLIN), (to.as_raw_fd(), libc::POLLOUT)].map(|(fd, events)| {
-                    libc::pollfd {
-                        fd,
-                        events,
-                        revents: 0,
-                    }
-                });
-            // SAFETY: fds is a live array of two pollfd.
-            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e);
-            }
+            let mut fds = [
+                sys::pollfd(fd, libc::POLLIN),
+                sys::pollfd(to.as_raw_fd(), libc::POLLOUT),
+            ];
+            sys::poll(&mut fds, None)?;
             (readable, writable) = (fds[0].revents != 0, fds[1].revents != 0);
         }
         if writable {
@@ -149,13 +141,36 @@ fn ssh_path(path: &Path) -> Result<String> {
     Ok(text.to_owned())
 }
 
-/// `ProxyCommand` passes `config_dir` to the VMs it starts.
+/// `ProxyCommand` passes `config_dir` to the VMs it starts. OpenSSH rejects a config
+/// that others can write, so the mode does not follow the umask.
 pub fn write_config(vm: &Vm, config_dir: &Path) -> Result<()> {
-    fs::write(config_path(vm), config(vm, config_dir)?).map_err(Into::into)
+    let path = config_path(vm);
+    fs::write(&path, config(vm, config_dir)?)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(Into::into)
 }
 
 fn config_path(vm: &Vm) -> PathBuf {
-    vm.dir.join("ssh_config")
+    vm.dir().join("ssh_config")
+}
+
+/// This binary by the path it was invoked with. Linux resolves `current_exe` to the
+/// target of a package manager's link, a versioned path that an upgrade removes.
+fn invoked_executable() -> Result<PathBuf> {
+    let arg0 = std::env::args_os().next().unwrap_or_default();
+    match invoked(&arg0, &std::env::var_os("PATH").unwrap_or_default()) {
+        Some(path) => Ok(std::path::absolute(path)?),
+        None => Ok(std::env::current_exe()?),
+    }
+}
+
+/// `arg0` as a shell finds it, without resolving links.
+fn invoked(arg0: &OsStr, path: &OsStr) -> Option<PathBuf> {
+    if arg0.as_bytes().contains(&b'/') {
+        return Some(arg0.into());
+    }
+    std::env::split_paths(path)
+        .map(|dir| dir.join(arg0))
+        .find(|candidate| candidate.is_file())
 }
 
 /// The VM's only SSH client settings: omvm and external clients both use this host block.
@@ -163,15 +178,11 @@ fn config_path(vm: &Vm) -> PathBuf {
 /// AES-GCM comes first: with AES instructions, it moves data faster than ChaCha20.
 fn config(vm: &Vm, config_dir: &Path) -> Result<String> {
     let alias = vm.ssh_alias();
-    let executable = ssh_path(&std::env::current_exe()?)?;
-    let state = ssh_path(
-        vm.dir
-            .parent()
-            .expect("VM directory in the state directory"),
-    )?;
+    let executable = ssh_path(&invoked_executable()?)?;
+    let state = ssh_path(vm.state())?;
     let config_dir = ssh_path(config_dir)?;
     let name = vm.name();
-    let known = ssh_path(&vm.dir.join("known_hosts"))?;
+    let known = ssh_path(&vm.dir().join("known_hosts"))?;
     let key = ssh_path(&vm.client_key())?;
     let user = base::USER;
     Ok(format!(
@@ -197,6 +208,20 @@ pub fn command(vm: &Vm, tty: bool) -> Command {
     cmd.args(["-o", &format!("RequestTTY={tty}")]);
     cmd.arg(vm.ssh_alias());
     cmd
+}
+
+/// `command` that connects only while the VM runs: its `ProxyCommand` starts nothing.
+pub fn command_running(vm: &Vm) -> Result<Command> {
+    let executable = ssh_path(&std::env::current_exe()?)?;
+    let socket = ssh_path(&vm.ssh_socket())?;
+    let mut cmd = client("ssh", vm);
+    // The first value of an option wins, so this overrides the config's ProxyCommand.
+    cmd.args(["-o", "RequestTTY=no", "-o"])
+        .arg(format!(
+            "ProxyCommand=\"{executable}\" __ssh_relay \"{socket}\""
+        ))
+        .arg(vm.ssh_alias());
+    Ok(cmd)
 }
 
 pub fn forward(vm: &Vm, port: NonZeroU16) -> Result<i32> {
@@ -227,7 +252,7 @@ fn client(program: &str, vm: &Vm) -> Command {
     let mut cmd = Command::new(program);
     cmd.arg("-F").arg(config_path(vm));
     // With ProxyCommand, ConnectTimeout lasts until the banner, so it covers starting the VM.
-    let connect_timeout = format!("ConnectTimeout={}", runtime::START_TIMEOUT.as_secs() + 5);
+    let connect_timeout = format!("ConnectTimeout={}", lifecycle::START_TIMEOUT.as_secs() + 5);
     for opt in [
         "BatchMode=yes",
         &connect_timeout,
@@ -255,6 +280,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_invoked_link_is_kept() {
+        let dir = crate::scratch("invoked");
+        let real = dir.join("Cellar/omvm/1.0/bin/omvm");
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::write(&real, "").unwrap();
+        fs::create_dir(dir.join("bin")).unwrap();
+        let link = dir.join("bin/omvm");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let path = std::env::join_paths([&dir.join("empty"), &dir.join("bin")]).unwrap();
+        assert_eq!(invoked(OsStr::new("omvm"), &path), Some(link.clone()));
+        assert_eq!(invoked(link.as_os_str(), OsStr::new("")), Some(link));
+        assert_eq!(invoked(OsStr::new("omvm"), OsStr::new("")), None);
+        assert_eq!(invoked(OsStr::new(""), &path), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_guest_is_read_while_ssh_is_not() {
         let data: Vec<u8> = (0..4 << 20).map(|i| i as u8).collect();
         let (mut guest, host) = UnixStream::pair().unwrap();
@@ -277,32 +320,33 @@ mod tests {
 
     #[test]
     fn ssh_command_reads_only_the_vm_config() {
-        let vm = Vm {
-            dir: "/tmp/omvm home/test".into(),
-        };
+        let vm = crate::vm::scratch("ssh command");
         let cmd = command(&vm, true);
         let args: Vec<_> = cmd.get_args().collect();
-        assert_eq!(args[..2], ["-F", "/tmp/omvm home/test/ssh_config"]);
+        let config = vm.dir().join("ssh_config");
+        assert_eq!(args[..2], ["-F".as_ref(), config.as_os_str()]);
         assert!(args.contains(&"RequestTTY=force".as_ref()));
-        assert_eq!(args.last().unwrap(), &"test.omvm");
+        assert_eq!(args.last().unwrap(), &"vm.omvm");
+        fs::remove_dir_all(vm.state()).unwrap();
     }
 
     #[test]
     fn ssh_config_proxies_to_the_vm_and_pins_its_host_key() {
-        let vm = Vm {
-            dir: "/tmp/omvm home/test".into(),
-        };
+        let vm = crate::vm::scratch("ssh home");
         let config = config(&vm, Path::new("/tmp/omvm config")).unwrap();
+        let dir = vm.dir();
+        let (state, dir) = (vm.state().display(), dir.display());
         for line in [
-            "Host test.omvm\n",
-            " __proxy \"/tmp/omvm home\" \"/tmp/omvm config\" test\n",
-            "    IdentityFile \"/tmp/omvm home/test/id_ed25519\"\n",
-            "    StrictHostKeyChecking yes\n",
-            "    HostKeyAlias test.omvm\n",
-            "    UserKnownHostsFile \"/tmp/omvm home/test/known_hosts\"\n",
+            "Host vm.omvm\n".to_owned(),
+            format!(" __proxy \"{state}\" \"/tmp/omvm config\" vm\n"),
+            format!("    IdentityFile \"{dir}/id_ed25519\"\n"),
+            "    StrictHostKeyChecking yes\n".to_owned(),
+            "    HostKeyAlias vm.omvm\n".to_owned(),
+            format!("    UserKnownHostsFile \"{dir}/known_hosts\"\n"),
         ] {
-            assert!(config.contains(line), "missing {line:?}");
+            assert!(config.contains(&line), "missing {line:?}");
         }
+        fs::remove_dir_all(vm.state()).unwrap();
     }
 
     #[test]

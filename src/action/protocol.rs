@@ -1,4 +1,4 @@
-//! Protocol v4 between the guest's client (`guest/omvm-action`) and the host. Each call
+//! Protocol v4 between the guest's client (`guest/omvm-action`) and the host. A normal call
 //! takes two connections, and every field is NUL-terminated.
 //!
 //! 1. Request: [`REQUEST_VERSION`], TOKEN, NAME, ARGC, ARGC arguments, `KEY=VALUE`
@@ -8,6 +8,8 @@
 //! 2. Status query: [`STATUS_VERSION`] and TOKEN. The host answers with the exit status
 //!    (255 for a refusal) and a newline, or with nothing for an unknown TOKEN, and closes
 //!    the connection.
+//!
+//! Cancellation uses a separate connection with [`CANCEL_VERSION`] and TOKEN.
 //!
 //! The client chooses TOKEN, with ASCII letters, digits, - and _. It never shuts down its
 //! side of a connection, as libkrun may not pass a shutdown on to the host; the host
@@ -19,6 +21,7 @@ use std::os::unix::ffi::OsStringExt;
 
 pub const REQUEST_VERSION: &str = "omvm-action/4";
 pub const STATUS_VERSION: &str = "omvm-action-status/4";
+pub const CANCEL_VERSION: &str = "omvm-action-cancel/4";
 /// The context the guest may set; the rest is dropped. The host sets `OMVM_VM`.
 pub const CONTEXT: [&str; 8] = [
     "OMVM_PWD",
@@ -40,6 +43,8 @@ pub enum Header {
     Action(Request),
     /// A status query.
     Status { token: String },
+    /// An out-of-band request to cancel by token.
+    Cancel { token: String },
 }
 
 #[derive(Debug, PartialEq)]
@@ -57,18 +62,19 @@ pub struct Request {
 
 /// Reads a header, leaving the rest of `input` unread. `budget` limits the request.
 pub fn read_header(input: &mut impl BufRead, budget: &mut usize) -> Result<Header> {
-    let version = read_field(input, budget)?;
-    if version != REQUEST_VERSION.as_bytes() && version != STATUS_VERSION.as_bytes() {
+    let version = String::from_utf8(read_field(input, budget)?).unwrap_or_default();
+    if ![REQUEST_VERSION, STATUS_VERSION, CANCEL_VERSION].contains(&version.as_str()) {
         return Err(err(format!(
             "unsupported request; expected {REQUEST_VERSION}"
         )));
     }
     let token = String::from_utf8(read_field(input, budget)?).unwrap_or_default();
     name::check("token", &token)?;
-    if version == STATUS_VERSION.as_bytes() {
-        return Ok(Header::Status { token });
-    }
-    Ok(Header::Action(read_request(input, budget, token)?))
+    Ok(match version.as_str() {
+        STATUS_VERSION => Header::Status { token },
+        CANCEL_VERSION => Header::Cancel { token },
+        _ => Header::Action(read_request(input, budget, token)?),
+    })
 }
 
 /// Answers a status query.
@@ -152,6 +158,12 @@ mod tests {
         assert_eq!(
             parse(b"omvm-action-status/4\0t-1\0").unwrap(),
             Header::Status {
+                token: "t-1".into()
+            }
+        );
+        assert_eq!(
+            parse(b"omvm-action-cancel/4\0t-1\0").unwrap(),
+            Header::Cancel {
                 token: "t-1".into()
             }
         );

@@ -1,0 +1,29 @@
+#!/bin/sh
+# Replaces omvm's block in /etc/hosts with the lines that follow the generation of the
+# networks on stdin. Runs as root: from /omvm-init at boot, and through sudo when the
+# host changes the networks (src/network/sync.rs). Keeps a newer generation written
+# since this boot.
+set -eu
+stage=/run/omvm
+read -r generation
+exec 9>"$stage/hosts.lock"
+flock 9
+applied=$(cat "$stage/hosts-generation" 2>/dev/null) || applied=-1
+[ "$generation" -gt "$applied" ] || exit 0
+hosts=$(grep . || true)
+tmp=$(mktemp /etc/.hosts.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+if [ -e /etc/hosts ]; then
+    awk '/^# BEGIN omvm networks/ { skip = 1 } !skip { print } /^# END omvm networks/ { skip = 0 }' \
+        /etc/hosts >"$tmp"
+    chown --reference=/etc/hosts "$tmp"
+    chmod --reference=/etc/hosts "$tmp"
+else
+    chmod 644 "$tmp"
+fi
+if [ -n "$hosts" ]; then
+    printf '# BEGIN omvm networks generation=%s\n%s\n# END omvm networks\n' "$generation" "$hosts" >>"$tmp"
+fi
+mv "$tmp" /etc/hosts
+trap - EXIT
+echo "$generation" >"$stage/hosts-generation"

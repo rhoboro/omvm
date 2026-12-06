@@ -8,9 +8,9 @@
 
 VM の作成後に一度だけ実行されるスクリプトです。
 
-- `ca-certificates`、`curl`、`git` を入れる。
-- GitHub の SSH ホスト鍵を `~/.ssh/known_hosts` に追加する。
-- Git のユーザー名とメールアドレスの設定行（コメントアウト済み）がある。
+- `ca-certificates`、`curl`、`git` を入れます。
+- GitHub の SSH ホスト鍵を `~/.ssh/known_hosts` に追加します。
+- Git のユーザー名とメールアドレスの設定行（コメントアウト済み）があります。
 
 ## `scripts/`
 
@@ -23,8 +23,8 @@ VM の作成後に一度だけ実行されるスクリプトです。
 | `rust.sh` | Rust の導入 |
 | `docker.sh` | Docker の導入 |
 
-- `clone.sh`: `org/repo` は `git@github.com:org/repo.git` になる。`DIR` を省略すると `~/apps/` に clone する。
-- `docker.sh`: データは `/storage` に置く。VM の起動時にデーモンも起動する。次回のログインから `sudo` なしで `docker` を使える。
+- `clone.sh`：`org/repo` は `git@github.com:org/repo.git` になります。`DIR` を省略すると `~/apps/` に clone します。
+- `docker.sh`：データは `/storage` に置きます。VM の起動時にデーモンも起動します。次回のログインから `sudo` なしで `docker` を使えます。
 
 ## `actions/`
 
@@ -35,5 +35,5 @@ VM の作成後に一度だけ実行されるスクリプトです。
 | `gopen` | ブラウザで GitHub のリポジトリを開く |
 | `main-pr` | main 向けの PR を作成 |
 
-- `gopen`、`main-pr`: ホストの `gh` を使う。
-- `main-pr`: 引数は `--title`、`--body`、`--body-file -`、`--draft` だけを受け付ける。
+- `gopen`、`main-pr`：ホストの `gh` を使います。
+- `main-pr`：引数は `--title`、`--body`、`--body-file -`、`--draft` だけを受け付けます。

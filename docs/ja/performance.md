@@ -10,7 +10,7 @@ omvm の高速化について、採用した施策とそのトレードオフ、
 - VM ごとに変わらない処理は、ベースの作成時に一度だけ行います。
 - 採用するのは、ばらつきの範囲を超えて一貫して速くなる変更だけです。負荷が高いときに動作が不安定になる変更は採用しません。
 - ゲスト側の各段階は、`guest/omvm-init` に `echo M1 >/dev/kmsg` のような目印を入れ、SSH 経由の `sudo dmesg` で計ります。ホスト側は `console.log` に行が届いた時刻で計ります。
-- 数値は[ベンチマーク](development.md#ベンチマーク)の手順で、1 vCPU・1 GiB の VM で計ります。前半の行は[使い方](usage.md)と同じ構成の VM、後半の行は最小構成の VM です。
+- 数値は[ベンチマーク](development.md#ベンチマーク)の手順で、1 vCPU・1 GiB の VM で計ります。前半の行は[使い方](usage.md)と同じ構成の Docker 入りの VM、後半の行は Docker のない最小構成の VM です。
 - `main` は常に最新に保ちます。リリースするときは `main` をそのリリース名に置き換え、その上に新しい `main` を追加します。リリースの節はその後は更新しません。
 
 ## main
@@ -19,23 +19,58 @@ omvm の高速化について、採用した施策とそのトレードオフ、
 
 | コマンド | 中央値（ms） | 最小（ms） | 最大（ms） |
 | --- | ---: | ---: | ---: |
-| `ssh NAME.omvm` | 39 | 34 | 46 |
-| `omvm ssh` | 45 | 40 | 49 |
-| 停止中の VM への `ssh NAME.omvm`（自動で起動） | 174 | 170 | 180 |
-| `omvm run` | 41 | 36 | 45 |
-| `ssh NAME.omvm omvm-action id`（ホストアクション） | 53 | 52 | 259 |
-| `omvm cp` 256 MiB（ホストから VM） | 696 | 626 | 740 |
-| `omvm cp` 256 MiB（VM からホスト） | 369 | 363 | 446 |
+| `ssh NAME.omvm` | 39 | 33 | 58 |
+| `omvm ssh` | 43 | 37 | 78 |
+| 停止中の VM への `ssh NAME.omvm`（自動で起動） | 190 | 179 | 208 |
+| `omvm run` | 42 | 35 | 83 |
+| `ssh NAME.omvm omvm-action id`（ホストアクション） | 55 | 51 | 268 |
+| `omvm cp` 256 MiB（ホストから VM） | 692 | 624 | 833 |
+| `omvm cp` 256 MiB（VM からホスト） | 376 | 366 | 398 |
 | `omvm list` | 3 | 3 | 3 |
-| `omvm stop` | 89 | 59 | 147 |
-| `omvm start` | 123 | 122 | 124 |
-| `omvm create --image` | 152 | 150 | 177 |
-| `omvm delete -f` | 38 | 32 | 63 |
-| `omvm image create` | 86 | 63 | 109 |
-| `omvm create --no-image` | 135 | 131 | 154 |
-| `omvm stop`（最小構成） | 27 | 16 | 29 |
-| `omvm start`（最小構成） | 114 | 113 | 116 |
-| `omvm image delete` | 27 | 27 | 47 |
+| `omvm stop`（使用後） | 140 | 78 | 148 |
+| `omvm stop`（`omvm start` の 1 秒後） | 74 | 52 | 140 |
+| `omvm start` | 136 | 132 | 184 |
+| `omvm create --image` | 167 | 161 | 257 |
+| `omvm delete -f` | 43 | 30 | 47 |
+| `omvm image create` | 84 | 56 | 107 |
+| `omvm create --no-image` | 165 | 156 | 189 |
+| `omvm stop`（最小構成） | 29 | 26 | 29 |
+| `omvm start`（最小構成） | 127 | 123 | 142 |
+| `omvm image delete` | 27 | 26 | 51 |
+
+## v0.4.0
+
+### 数値
+
+| コマンド | 中央値（ms） | 最小（ms） | 最大（ms） |
+| --- | ---: | ---: | ---: |
+| `ssh NAME.omvm` | 39 | 33 | 58 |
+| `omvm ssh` | 43 | 37 | 78 |
+| 停止中の VM への `ssh NAME.omvm`（自動で起動） | 190 | 179 | 208 |
+| `omvm run` | 42 | 35 | 83 |
+| `ssh NAME.omvm omvm-action id`（ホストアクション） | 55 | 51 | 268 |
+| `omvm cp` 256 MiB（ホストから VM） | 692 | 624 | 833 |
+| `omvm cp` 256 MiB（VM からホスト） | 376 | 366 | 398 |
+| `omvm list` | 3 | 3 | 3 |
+| `omvm stop`（使用後） | 140 | 78 | 148 |
+| `omvm stop`（`omvm start` の 1 秒後） | 74 | 52 | 140 |
+| `omvm start` | 136 | 132 | 184 |
+| `omvm create --image` | 167 | 161 | 257 |
+| `omvm delete -f` | 43 | 30 | 47 |
+| `omvm image create` | 84 | 56 | 107 |
+| `omvm create --no-image` | 165 | 156 | 189 |
+| `omvm stop`（最小構成） | 29 | 26 | 29 |
+| `omvm start`（最小構成） | 127 | 123 | 142 |
+| `omvm image delete` | 27 | 26 | 51 |
+
+### 施策
+
+| 分類 | 施策 | 効果 | トレードオフ |
+| --- | --- | --- | --- |
+| 起動 | VM ディレクトリの `omvm` が同じファイルへのリンクなら作り直さない。macOS は新しいリンクを初めて exec するときに約20 ms かかることがある | `start` が 139 ms → 124 ms、停止中の VM への `ssh NAME.omvm` が 200 ms → 177 ms | なし |
+| プライベートネットワーク | NIC に TSO 用の受信バッファを使い、MTU を 1500 ではなく `eth0` と同じ 65520 にする | 2 vCPU の VM 2台の間の TCP が約 4.2 Gbit/s → 37 Gbit/s（iperf3）。遅延と小さいパケットは変わらない | なし |
+| データ転送 | macOS の libslirp と Linux の passt を、vfkit モードの gvproxy に置き換える。vfkit モードではフレームを Unix データグラムとして libkrun とやりとりする。gvproxy の QEMU モード（Unix ストリーム）はゲストへの方向が遅かった（macOS で約 650〜720 MB/s） | 2 vCPU の VM と TCP で 2 GiB をやりとりしたとき、macOS では、ゲストからホストへが 1,134 → 2,204 MB/s、ホストからゲストへが 1,139 → 1,816 MB/s、`-p` 経由のホストからゲストへが 1,128 → 1,865 MB/s、`-p` 経由のゲストからホストへが 1,382 → 3,718 MB/s。入れ子の KVM 上の Linux では、それぞれ 717 → 1,112、276 → 753、291 → 787、619 → 1,056 MB/s | VM ごとに gvproxy のプロセスが動き、常駐メモリが約 25〜47 MB。macOS では `start` が約 15 ms 遅くなる |
+| SSH | VM ディレクトリの `omvm-ssh-proxy` を exec せず、`omvm __proxy` がそのまま中継する | 接続ごとに exec が1回減った。`ssh NAME.omvm` が 40 ms → 38 ms、`omvm ssh` が 46 ms → 42 ms、`omvm run` が 43 ms → 40 ms | macOS のアクティビティモニタで、実行ファイル名から SSH プロキシと VM 本体を区別できない |
 
 ## v0.3.0
 
@@ -156,7 +191,11 @@ omvm の高速化について、採用した施策とそのトレードオフ、
 
 起動時間のうち、次の部分は omvm からは制御できません。printk の時刻0より前のカーネル初期化に約35 ms（libkrun と libkrunfw）、ゲストメモリ 1 GiB あたり約4 ms かかります。Ubuntu 26.04 の coreutils は 10 MB の uutils マルチコールバイナリで、最初の `mkdir` や `install` に約3 ms かかります。
 
+新しい VM の `create` は VM ディレクトリに `omvm` をリンクし、macOS は最初の exec に約20 ms かかることがあります（`create --no-image` が 135 ms → 155 ms）。
+
 Ubuntu ベースは、以前の Alpine ベースより少し遅くなります（`create` +30 ms、`start` +15 ms、`ssh` +3〜8 ms）。差が大きいのはパッケージのインストールです（`apt-get update` は初回に約6秒）。
+
+プライベートネットワークは、2 vCPU の VM 2台の間で小さいフレームを毎秒約40万個通します。送信側ゲストの vCPU と libkrun の virtio-net ワーカーが埋まっています。`omvm-lan` スレッドの時間の大半は1フレームずつの `recvfrom` と `write` で、macOS には `recvmmsg` がありません。
 
 ## 採用しなかった実験
 
@@ -176,3 +215,4 @@ Ubuntu ベースは、以前の Alpine ベースより少し遅くなります�
 | ゲストのディスクの `read_ahead_kb` を下げる | 約78 ms 遅くなった。書き込み自体が遅い |
 | メモリを 128〜512 MiB にする、vCPU を2にする | 一貫した短縮なし。2 vCPU は遅くなった |
 | `MADV_POPULATE_WRITE` の2スレッド化、`TCP_QUICKACK` | 短縮なし |
+| Linux で passt の代わりに libslirp を使う | 入れ子の KVM 上で TCP で 2 GiB を送ると、ゲストからホストへが 717 → 189 MB/s、`-p` 経由のホストからゲストへが 285 → 195 MB/s、`-p` 経由のゲストからホストへが 728 → 236 MB/s。ソケットバッファを大きくしても変わらなかった |

@@ -14,7 +14,7 @@ case "$(uname -m)" in
     *) echo 'unsupported architecture for libkrunfw' >&2; exit 1 ;;
 esac
 sudo apt-get update
-sudo apt-get install -y --no-install-recommends build-essential curl ca-certificates libclang-dev passt e2fsprogs python3 openssh-client
+sudo apt-get install -y --no-install-recommends build-essential curl ca-certificates libclang-dev e2fsprogs python3 openssh-client
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 # Ubuntu's Rust is older than omvm's rust-version.
@@ -24,6 +24,7 @@ if [ ! -x ~/.cargo/bin/cargo ]; then
 fi
 # shellcheck disable=SC1090 # Created by rustup.
 . ~/.cargo/env
+sh "$src/scripts/install-gvproxy.sh" "$HOME/.local/bin"
 # Downloads $1 to $2 and checks its SHA-256 $3.
 fetch() {
     curl -fsSL --retry 2 "$1" -o "$2"

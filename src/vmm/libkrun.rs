@@ -14,6 +14,10 @@ use std::ptr;
 
 type Str = *const c_char;
 
+/// NET_FEATURE_GUEST_CSUM | NET_FEATURE_GUEST_TSO4 for every NIC: without a TSO feature,
+/// the guest's receive buffers hold only 1500-byte frames, and MTUs above 1500 lose them.
+const NET_FEATURES: u32 = (1 << 1) | (1 << 7);
+
 /// The oldest libkrun release with the API and behavior omvm relies on, such as
 /// `krun_set_balloon_free_page_reporting_mode`. libkrun 2.0 will break the C API.
 const MIN_VERSION: [u32; 3] = [1, 19, 8];
@@ -49,9 +53,6 @@ api! {
     fn krun_fs_add_overlay_file(u32, Str, Str, *const u8, usize, u32, bool);
     fn krun_add_disk(u32, Str, Str, bool);
     fn krun_set_exec(u32, Str, *const Str, *const Str);
-    #[cfg(target_os = "linux")]
-    fn krun_add_net_unixstream(u32, Str, c_int, *const u8, u32, u32);
-    #[cfg(target_os = "macos")]
     fn krun_add_net_unixgram(u32, Str, c_int, *const u8, u32, u32);
     fn krun_add_vsock_port2(u32, u32, Str, bool);
     fn krun_start_enter(u32);
@@ -84,12 +85,11 @@ fn parse_version(version: &str) -> Option<[u32; 3]> {
 }
 
 /// Converts libkrun's negative-errno convention into a Result.
-fn checked(op: &str, rc: i32) -> Result<i32> {
+fn checked(op: &str, rc: i32) -> Result<()> {
     if rc < 0 {
-        Err(err(format!("{op}: {}", io::Error::from_raw_os_error(-rc))))
-    } else {
-        Ok(rc)
+        return Err(err(format!("{op}: {}", io::Error::from_raw_os_error(-rc))));
     }
+    Ok(())
 }
 
 fn cpath(p: &Path) -> Result<CString> {
@@ -115,15 +115,15 @@ impl Context {
         let api = unsafe { Api::load(handle) }?;
         // 2 = warnings and errors, written to the worker's console log.
         checked("log level", unsafe { (api.krun_set_log_level)(2) })?;
-        let id = checked("create libkrun context", unsafe { create_ctx() })? as u32;
-        Ok(Self { api, id })
+        let id = unsafe { create_ctx() };
+        checked("create libkrun context", id)?;
+        Ok(Self { api, id: id as u32 })
     }
 
     pub fn set_resources(&self, cpus: u8, mem_mib: u32) -> Result<()> {
         checked("configure VM", unsafe {
             (self.api.krun_set_vm_config)(self.id, cpus, mem_mib)
-        })?;
-        Ok(())
+        })
     }
 
     /// Gives memory that the guest frees back to the host. macOS otherwise keeps every
@@ -132,8 +132,7 @@ impl Context {
         const REPLACE: u32 = 1;
         checked("enable memory reclaim", unsafe {
             (self.api.krun_set_balloon_free_page_reporting_mode)(self.id, REPLACE)
-        })?;
-        Ok(())
+        })
     }
 
     /// Shares a host directory as a virtio-fs mount tagged `tag`.
@@ -142,8 +141,7 @@ impl Context {
         let cpath = cpath(path)?;
         checked(&format!("share {} as {tag}", path.display()), unsafe {
             (self.api.krun_add_virtiofs3)(self.id, ctag.as_ptr(), cpath.as_ptr(), 0, true)
-        })?;
-        Ok(())
+        })
     }
 
     /// Adds a read-only file `name` with `data` to the root of the virtio-fs mount `tag`,
@@ -161,8 +159,7 @@ impl Context {
                 mode,
                 false,
             )
-        })?;
-        Ok(())
+        })
     }
 
     /// Attaches a raw disk image as a virtio-blk device.
@@ -171,8 +168,7 @@ impl Context {
         let cpath = cpath(path)?;
         checked(&format!("attach {name}"), unsafe {
             (self.api.krun_add_disk)(self.id, cname.as_ptr(), cpath.as_ptr(), read_only)
-        })?;
-        Ok(())
+        })
     }
 
     /// Runs `init` as the guest's first process with an empty environment,
@@ -188,8 +184,7 @@ impl Context {
         }
         checked("set guest init", unsafe {
             (self.api.krun_set_exec)(self.id, init.as_ptr(), ptr::null(), envp.as_ptr())
-        })?;
-        Ok(())
+        })
     }
 
     /// Connects the guest's vsock `port` to a host Unix socket. With `listen`,
@@ -200,28 +195,20 @@ impl Context {
         checked(
             &format!("map vsock port {port} to {}", socket.to_string_lossy()),
             unsafe { (self.api.krun_add_vsock_port2)(self.id, port, socket.as_ptr(), listen) },
-        )?;
-        Ok(())
+        )
     }
 
-    /// Adds a virtio-net device whose frames go through `socket`: a stream
-    /// socket to passt on Linux, a datagram socket to libslirp on macOS.
-    pub fn add_net(&self, socket: OwnedFd) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        let add = self.api.krun_add_net_unixstream;
-        #[cfg(target_os = "macos")]
-        let add = self.api.krun_add_net_unixgram;
-        const MAC: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee];
-        // NET_FEATURE_GUEST_CSUM | NET_FEATURE_GUEST_TSO4: without a TSO feature, the
-        // guest's receive buffers hold only 1500-byte frames.
-        const FEATURES: u32 = (1 << 1) | (1 << 7);
+    /// Adds a virtio-net device with `mac`, whose frames go through `socket`, a datagram
+    /// socket, one frame each. libkrun sends no handshake on a socket it is given
+    /// (`NET_FLAG_VFKIT` applies only to a path).
+    pub fn add_net(&self, socket: OwnedFd, mac: [u8; 6]) -> Result<()> {
         checked("attach virtio-net", unsafe {
-            add(
+            (self.api.krun_add_net_unixgram)(
                 self.id,
                 ptr::null(),
                 socket.as_raw_fd(),
-                MAC.as_ptr(),
-                FEATURES,
+                mac.as_ptr(),
+                NET_FEATURES,
                 0,
             )
         })?;
@@ -234,8 +221,7 @@ impl Context {
     pub fn enable_nested_virt(&self) -> Result<()> {
         checked("enable nested virtualization", unsafe {
             (self.api.krun_set_nested_virt)(self.id, true)
-        })?;
-        Ok(())
+        })
     }
 
     /// Boots the VM. On success libkrun exits the process when the guest powers
@@ -245,7 +231,6 @@ impl Context {
             "enter VM (check libkrunfw v5 and hypervisor access)",
             unsafe { (self.api.krun_start_enter)(self.id) },
         )
-        .map(|_| ())
     }
 }
 
