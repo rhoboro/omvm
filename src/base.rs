@@ -3,7 +3,9 @@
 use crate::{
     FORMAT, Result, atomic_dir,
     disk::{self, check_command, successful},
-    err, runtime,
+    err, guest,
+    lock::StateGuard,
+    vmm,
 };
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -11,30 +13,37 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
+/// A release tarball for this host's architecture.
+struct Download {
+    /// The architecture's name in the URL.
+    arch: &'static str,
+    sha256: &'static str,
+}
+
 /// The boot root, which runs only the bootstrap (`guest/omvm-init`).
 const ALPINE_VERSION: &str = "3.24.4";
 #[cfg(target_arch = "aarch64")]
-const ALPINE: (&str, &str) = (
-    "aarch64",
-    "4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de",
-);
+const ALPINE: Download = Download {
+    arch: "aarch64",
+    sha256: "4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de",
+};
 #[cfg(target_arch = "x86_64")]
-const ALPINE: (&str, &str) = (
-    "x86_64",
-    "cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012",
-);
+const ALPINE: Download = Download {
+    arch: "x86_64",
+    sha256: "cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012",
+};
 /// The system that users work in.
 const UBUNTU_VERSION: &str = "26.04.1";
 #[cfg(target_arch = "aarch64")]
-const UBUNTU: (&str, &str) = (
-    "arm64",
-    "5a1906794ced63a71a8119c3f211ef5f0bbe0a243001b4bbd41fdf80c5b219fd",
-);
+const UBUNTU: Download = Download {
+    arch: "arm64",
+    sha256: "5a1906794ced63a71a8119c3f211ef5f0bbe0a243001b4bbd41fdf80c5b219fd",
+};
 #[cfg(target_arch = "x86_64")]
-const UBUNTU: (&str, &str) = (
-    "amd64",
-    "a496a960472ce474a59590b8987d3a1135d3cbef1991f3b1abe8cacfea8bf85a",
-);
+const UBUNTU: Download = Download {
+    arch: "amd64",
+    sha256: "a496a960472ce474a59590b8987d3a1135d3cbef1991f3b1abe8cacfea8bf85a",
+};
 /// The account that SSH logs in as, created in the base like on Ubuntu's cloud images.
 pub const USER: &str = "ubuntu";
 /// The ext4 label of the base disk.
@@ -86,11 +95,11 @@ pub fn copy(from: &Path, to: &Path) -> Result<()> {
     fs::hard_link(disk(from), disk(to)).map_err(Into::into)
 }
 
-/// The base, built first if there is none. The caller holds the state lock.
-pub fn ensure(state: &Path) -> Result<PathBuf> {
+/// The base, built first if there is none.
+pub fn ensure(state: &Path, shared: &StateGuard) -> Result<PathBuf> {
     let dir = dir(state);
-    if !dir.try_exists()? {
-        build(state)?;
+    if !atomic_dir::restore(&dir, shared)? {
+        build(state, shared)?;
     }
     check_format(&dir, "the base", "rebuild it with omvm init")?;
     let versions = fs::read_to_string(versions(&dir))?;
@@ -99,17 +108,10 @@ pub fn ensure(state: &Path) -> Result<PathBuf> {
 }
 
 /// Builds the base and replaces the current one; VMs keep their own clones.
-/// The caller holds the state lock.
-pub fn build(state: &Path) -> Result<()> {
+pub fn build(state: &Path, shared: &StateGuard) -> Result<()> {
     eprintln!("Building the Ubuntu {UBUNTU_VERSION} base");
-    let dir = dir(state);
-    atomic_dir::publish(&dir, |staged| {
-        build_in(staged)?;
-        if dir.try_exists()? {
-            atomic_dir::remove(&dir)?;
-        }
-        Ok(())
-    })
+    atomic_dir::replace(&dir(state), shared, build_in)
+        .map_err(|e| err(format!("could not build the Ubuntu base: {e}")))
 }
 
 fn dir(state: &Path) -> PathBuf {
@@ -123,7 +125,7 @@ fn build_in(dir: &Path) -> Result<()> {
     fs::create_dir(&inputs)?;
     let tarball = inputs.join("alpine.tar.gz");
     eprintln!("base: downloading the Alpine {ALPINE_VERSION} boot root");
-    download(&tarball, &alpine_url(), ALPINE.1)?;
+    download(&tarball, &alpine_url(), ALPINE.sha256)?;
     check_command(
         Command::new("tar")
             .arg("-xzf")
@@ -133,9 +135,10 @@ fn build_in(dir: &Path) -> Result<()> {
     )?;
     // guest/omvm-build unpacks this onto the base disk.
     eprintln!("base: downloading Ubuntu Base {UBUNTU_VERSION}");
-    download(&inputs.join("ubuntu.tar.gz"), &ubuntu_url(), UBUNTU.1)?;
+    download(&inputs.join("ubuntu.tar.gz"), &ubuntu_url(), UBUNTU.sha256)?;
     disk::format(&disk(dir), DISK_BYTES, LABEL)?;
     let (stdout, log) = run_builder(dir)?;
+    vmm::remove_nat_files(dir)?;
     let stdout = String::from_utf8_lossy(&stdout).into_owned();
     let Some(text) = stdout.trim_end().strip_suffix(DONE) else {
         io::stderr().write_all(stdout.as_bytes())?;
@@ -151,7 +154,7 @@ fn build_in(dir: &Path) -> Result<()> {
 /// `omvm-build: ` progress lines; the rest is only shown if the build fails.
 fn run_builder(dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     // In the foreground process group, so Ctrl-C stops it too.
-    let mut child = runtime::vmm_command("__build", dir)?
+    let mut child = vmm::command(&std::env::current_exe()?, "__build", dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -164,7 +167,7 @@ fn run_builder(dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut log = Vec::new();
     for line in BufReader::new(child.stderr.take().expect("piped stderr")).split(b'\n') {
         let line = line?;
-        if let Some(text) = String::from_utf8_lossy(&line).strip_prefix("omvm-build: ") {
+        if let Some(text) = String::from_utf8_lossy(&line).strip_prefix(guest::BUILD_PROGRESS) {
             eprintln!("base: {}", text.trim_end());
         }
         log.extend_from_slice(&line);
@@ -177,7 +180,7 @@ fn run_builder(dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 fn alpine_url() -> String {
-    let arch = ALPINE.0;
+    let arch = ALPINE.arch;
     let (branch, _) = ALPINE_VERSION.rsplit_once('.').expect("three-part version");
     format!(
         "https://dl-cdn.alpinelinux.org/alpine/v{branch}/releases/{arch}/alpine-minirootfs-{ALPINE_VERSION}-{arch}.tar.gz"
@@ -185,7 +188,7 @@ fn alpine_url() -> String {
 }
 
 fn ubuntu_url() -> String {
-    let arch = UBUNTU.0;
+    let arch = UBUNTU.arch;
     let (release, _) = UBUNTU_VERSION.rsplit_once('.').expect("three-part version");
     format!(
         "https://cdimage.ubuntu.com/ubuntu-base/releases/{release}/release/ubuntu-base-{UBUNTU_VERSION}-base-{arch}.tar.gz"

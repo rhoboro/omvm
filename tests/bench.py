@@ -30,7 +30,8 @@ ORDER = [
     f"cp {COPY_MIB}MiB host->vm",
     f"cp {COPY_MIB}MiB vm->host",
     "list",
-    "stop",
+    "stop (after work)",
+    "stop (after start)",
     "start",
     "create --image",
     "delete -f",
@@ -77,6 +78,7 @@ def main():
     env.update(HOME=f"{scratch}/home", OMVM_HOME=state, OMVM_CONFIG_DIR=config,
                SSH_AUTH_SOCK=f"{scratch}/agent.sock")
     os.makedirs(env["HOME"])
+    os.makedirs(state, mode=0o700)
     os.makedirs(f"{state}/.images", mode=0o700)
     clone_dir(BASE, f"{state}/.base")
     # A VM as in docs/usage.md: Docker, the SSH agent, host actions, a forwarded port.
@@ -142,11 +144,11 @@ def main():
             timed_omvm(f"cp {COPY_MIB}MiB vm->host", "cp", f"{vm}:/home/ubuntu/blob",
                        f"{scratch}/out")
             timed_omvm("list", "list")
-            timed_omvm("stop", "stop", vm)
+            timed_omvm("stop (after work)", "stop", vm)
             timed_omvm("start", "start", vm)
             # Stops come after some work, not while the start hooks bring up Docker.
             time.sleep(SETTLE)
-            timed_omvm("stop", "stop", vm)
+            timed_omvm("stop (after start)", "stop", vm)
             ssh("ssh NAME.omvm (auto-start)", vm)
             timed_omvm("image create", "image", "create", vm, image)
             timed_omvm("delete -f", "delete", vm, "-f")

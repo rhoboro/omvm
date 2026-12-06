@@ -1,6 +1,8 @@
 #!/bin/sh
 # src/vmm/mod.rs sets the uppercase variables below the shebang; RESCUE, AGENT_PORT,
-# and ACTION_* are optional.
+# ACTION_*, and the private networks' NET_* and HOSTS_SCRIPT are optional.
+# src/guest.rs names them and defines what the host reads: the replies on the vsock
+# ports and the console lines that start with omvm-init: or omvm-hosts: generation.
 # Executed as the supervised workload of libkrun's init (not PID 1).
 # shellcheck disable=SC3040 # BusyBox ash (boot root) and dash (Ubuntu) support pipefail.
 set -eu -o pipefail
@@ -117,11 +119,32 @@ if [ "${1:-}" = services ]; then
     # The host's NAT uses fixed addresses, so there is no DHCP round trip.
     ip -batch - <<NET
 link set lo up
-link set eth0 up mtu $MTU
+link set eth0 up mtu "$MTU"
 addr add $ADDRESS dev eth0
 route add default via $GATEWAY
 NET
     echo "nameserver $DNS" > /etc/resolv.conf
+    # Private networks: a NIC per network, known by its MAC, with only its own subnet's route.
+    printf '%s' "${NET_IFACES:-}" | while read -r mac address; do
+        for dev in /sys/class/net/*; do
+            [ "$(cat "$dev/address")" = "$mac" ] || continue
+            ip link set "${dev##*/}" up mtu "$MTU"
+            ip addr add "$address" dev "${dev##*/}"
+        done
+    done
+    # On a network, always, and the host reads from the console which names the guest
+    # has (network::sync::record_boot); otherwise only to remove old names.
+    if [ -n "${NET_IFACES:-}" ] || { [ -n "${NET_GENERATION:-}" ] && grep -qs '^# BEGIN omvm networks' /etc/hosts; }; then
+        if printf '%s\n%s\n' "$NET_GENERATION" "$NET_HOSTS" | sh -c "$HOSTS_SCRIPT"; then
+            echo "omvm-hosts: generation $NET_GENERATION" >&2
+        elif [ -n "${NET_IFACES:-}" ]; then
+            # Old names may point at addresses that other VMs got meanwhile.
+            echo 'omvm-init: could not update /etc/hosts; not starting on the private networks' >&2
+            exit 1
+        else
+            echo 'omvm-init: could not update /etc/hosts' >&2
+        fi
+    fi
 
     umask 022
     printf '%s\n' "$AUTHORIZED_KEY" > "$stage/authorized_keys"
@@ -139,9 +162,12 @@ NET
         session_env="$session_env PATH=$PATH:$stage/bin"
     fi
     ssh_config=$stage/sshd_config
-    # Host connections arrive from socat on loopback. Startup probes close before
-    # authenticating, which would otherwise lock out every host connection.
+    # Host connections arrive from socat on loopback, or through the NAT for -p HOST:22,
+    # but never from the private networks. Startup probes close before authenticating,
+    # which would otherwise lock out every host connection.
     printf '%s\n' 'AddressFamily inet' \
+        'ListenAddress 127.0.0.1' \
+        "ListenAddress ${ADDRESS%/*}" \
         "HostKey $stage/ssh_host_ed25519_key" \
         "AuthorizedKeysFile $stage/authorized_keys" \
         'PermitRootLogin no' \

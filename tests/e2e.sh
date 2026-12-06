@@ -9,6 +9,7 @@ if [[ -n ${OMVM_E2E_DYLD_LIBRARY_PATH:-} ]]; then
     export DYLD_LIBRARY_PATH="$OMVM_E2E_DYLD_LIBRARY_PATH"
 fi
 unset SSH_AUTH_SOCK SSH_AGENT_PID OMVM_SSH_AGENT OMVM_ACTIONS OMVM_DEFAULT_CPU OMVM_DEFAULT_MEM
+unset OMVM_NAT_SUBNET
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 steps=0
@@ -54,7 +55,7 @@ assert_eq() {
 }
 
 # In the order they run. base needs an empty state directory, so it runs first.
-groups=(base ssh net docker image update scripts lifecycle)
+groups=(base ssh net network docker image update scripts lifecycle actions)
 selected=("$@")
 if (( $# == 0 )); then
     for group in "${groups[@]}"; do [[ $group == docker ]] || selected+=("$group"); done
@@ -68,6 +69,8 @@ bin=${OMVM_BIN:-omvm}
 omvm() { HOME="$scratch/home" command "$bin" "$@"; }
 vm=e2e
 copy=e2e-copy
+# The network group's VMs.
+lan_vms=(e2e-n1 e2e-n2 e2e-n3 e2e-n4)
 # Keep Unix socket paths short and resolve the /tmp symlink on macOS.
 scratch=$(mktemp -d /tmp/omvm-e2e.XXXXXXXX)
 scratch=$(cd "$scratch" && pwd -P)
@@ -99,18 +102,37 @@ printf '#!/bin/sh\necho started\nsleep 3\necho done\n' >"$actions/stream"
 printf '#!/bin/sh\nprintf "exit %%s" "$1"\nexit "$1"\n' >"$actions/exit-status"
 chmod +x "$actions"/*
 printf 'Include "%s/*/ssh_config"\n' "$OMVM_HOME" >"$scratch/ssh_config"
+action_pids="$scratch/home/action-pids"
+action_process_alive() {
+    local file=$1 pid stat
+    [[ -s $file ]] || return 1
+    pid=$(<"$file")
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && ((pid > 1)) || return 1
+    stat=$(ps -ww -p "$pid" -o stat= -o command=) || return 1
+    # A zombie is already dead, and a recycled PID need not belong to the fixture.
+    if [[ $file == *.monitor.pid && $stat != *' __action_monitor '* ]]; then return 1; fi
+    [[ $stat != Z* && $stat == *"$actions/lifecycle-job"* ]]
+}
 cleanup() {
-    local status=0 name
+    local status=0 name file
     if [[ -n ${watchdog_pid:-} ]]; then kill "$watchdog_pid" 2>/dev/null || true; fi
     if [[ -n ${forward_pid:-} ]]; then
         kill "$forward_pid" 2>/dev/null || true
         wait "$forward_pid" 2>/dev/null || true
     fi
-    for name in "$vm" "$copy"; do
+    if [[ -n ${crash_ssh_job:-} ]]; then
+        kill_below "$crash_ssh_job" "$$"
+        kill "$crash_ssh_job" 2>/dev/null || true
+        wait "$crash_ssh_job" 2>/dev/null || true
+    fi
+    for name in "$vm" "$copy" "${lan_vms[@]}"; do
         if [[ -d $OMVM_HOME/$name ]] && ! omvm delete "$name" -f; then
             printf 'Could not remove test VM %s; state kept at %s\n' "$name" "$scratch" >&2
             status=1
         fi
+    done
+    for file in "$action_pids"/*.pid; do
+        if action_process_alive "$file"; then kill -KILL "$(<"$file")" 2>/dev/null || true; fi
     done
     [[ $status != 0 ]] || rm -rf -- "$scratch"
     if [[ -n ${SSH_AGENT_PID:-} ]]; then ssh-agent -k >/dev/null; fi
@@ -160,7 +182,30 @@ guest_apt() {
 free_port() {
     python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
 }
-http_port=${OMVM_E2E_HTTP_PORT:-$(free_port)}
+free_udp_port() {
+    python3 - <<'PY'
+import socket
+
+for _ in range(10):
+    with socket.socket() as tcp:
+        tcp.bind(("127.0.0.1", 0))
+        addr = tcp.getsockname()
+        if addr[1] == 65535:
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp, \
+             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as adjacent:
+            try:
+                udp.bind(addr)
+                adjacent.bind((addr[0], addr[1] + 1))
+            except OSError:
+                continue
+        print(addr[1])
+        break
+else:
+    raise SystemExit("no free UDP test port pair")
+PY
+}
+http_port=${OMVM_E2E_HTTP_PORT:-$(free_udp_port)}
 moved_http_port=${OMVM_E2E_MOVED_HTTP_PORT:-$(free_port)}
 [[ $moved_http_port != "$http_port" ]] || fail 'HTTP test ports must differ'
 serve_http() {
@@ -190,13 +235,14 @@ if [[ " ${selected[*]} " == *' docker '* ]]; then shared_mem=1536; fi
 need_vm() {
     [[ ! -d $OMVM_HOME/$vm ]] || return 0
     step 'Create the shared VM'
-    local image=()
+    local image=() udp=()
     if [[ -n ${OMVM_E2E_IMAGE:-} ]]; then
         mkdir -p "$OMVM_HOME/.images"
         clone_dir "$OMVM_E2E_IMAGE" "$OMVM_HOME/.images/e2e-tools"
         image=(--image e2e-tools)
     fi
-    omvm create "$vm" ${image[@]+"${image[@]}"} --ssh-agent --actions --mem "${shared_mem}M" --disk 1 --overlay 2 -p "$http_port:8080"
+    if [[ " ${selected[*]} " == *' net '* ]]; then udp=(-p "$http_port-$((http_port + 1)):5353-5354/udp"); fi
+    omvm create "$vm" ${image[@]+"${image[@]}"} --ssh-agent --actions --mem "${shared_mem}M" --disk 1 --overlay 2 -p "$http_port:8080" ${udp[@]+"${udp[@]}"}
     # The image group expects no other images.
     if [[ -n ${OMVM_E2E_IMAGE:-} ]]; then omvm image delete e2e-tools; fi
     guest -- sh -c 'printf "project persisted\n" > persist; printf "root persisted\n" | sudo tee /etc/omvm-e2e >/dev/null'
@@ -215,6 +261,7 @@ group_base() {
     [[ ! -e $base_img ]] || fail 'base exists before omvm init'
     omvm init
     [[ -f $base_img && -z $(find "$OMVM_HOME" -maxdepth 1 -name '.staging-*') ]] || fail 'omvm init'
+    [[ -z $(find "$OMVM_HOME/.base" -maxdepth 1 -name 'nat.*') ]] || fail 'omvm init left NAT files in the base'
     if ! omvm create "$copy" "${small_vm[@]}" 2>"$scratch/create"; then
         fail "$(cat "$scratch/create")"
     fi
@@ -285,6 +332,17 @@ group_ssh() {
     assert_eq "$(ssh-add -L)" "$response" 'fixed agent socket after reboot without session forwarding'
     assert_eq host "$(guest -- omvm-action id </dev/null)" 'actions after a reboot from ProxyCommand'
 
+    step 'Write the invoked link, not its versioned target, to ssh_config'
+    local linked_bin
+    linked_bin=$(command -v "$bin")
+    [[ $linked_bin == /* ]] || linked_bin="$PWD/$linked_bin"
+    mkdir "$scratch/linked-bin"
+    ln -s "$linked_bin" "$scratch/linked-bin/omvm"
+    omvm stop "$vm"
+    PATH="$scratch/linked-bin:$PATH" HOME="$scratch/home" command omvm start "$vm"
+    grep -qF "ProxyCommand \"$scratch/linked-bin/omvm\" __proxy" "$OMVM_HOME/$vm/ssh_config" ||
+        fail "ssh_config does not run $scratch/linked-bin/omvm: $(grep ProxyCommand "$OMVM_HOME/$vm/ssh_config")"
+
     step 'Copy files and directories between the host and the guest'
     mkdir -p "$scratch/up/sub"
     printf 'uploaded\n' >"$scratch/up/sub/a b.txt"
@@ -302,8 +360,50 @@ group_ssh() {
 group_net() {
     need_vm
     step 'Serve HTTP over the mapped port'
+    guest -- ip -4 addr show dev eth0 | grep -F 'inet 10.0.2.15/24 '
     serve_http
     assert_eq 'project persisted' "$(get_http "$http_port")" 'forwarded HTTP'
+
+    step 'Exchange UDP datagrams on both ports in a range'
+    # Each guest port returns a distinct reply to detect incorrect pairing. socat exits
+    # without replying if echo exits before socat writes the datagram to it, so restart it.
+    guest -- sh -c '
+        nohup sh -c "while :; do socat UDP4-RECVFROM:5353,reuseaddr \"SYSTEM:echo first\"; done" </dev/null >/tmp/omvm-e2e-udp-first.log 2>&1 &
+        nohup sh -c "while :; do socat UDP4-RECVFROM:5354,reuseaddr \"SYSTEM:echo second\"; done" </dev/null >/tmp/omvm-e2e-udp-second.log 2>&1 &
+    '
+    python3 - "$http_port" <<'PY'
+import socket
+import sys
+
+for offset, expected in enumerate((b"first\n", b"second\n")):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(1)
+        client.connect(("127.0.0.1", int(sys.argv[1]) + offset))
+        for _ in range(10):
+            try:
+                client.send(b"omvm UDP")
+                reply = client.recv(65535)
+            except (ConnectionRefusedError, TimeoutError):
+                continue
+            if reply != expected:
+                raise SystemExit(f"unexpected UDP reply: {reply!r}")
+            break
+        else:
+            raise SystemExit("forwarded UDP port did not answer")
+PY
+    assert_eq 'project persisted' "$(get_http "$http_port")" 'TCP still forwarded alongside UDP'
+
+    step 'Reject a second VM with the same TCP or UDP host port'
+    local mapping
+    for mapping in "$http_port:8080" "$http_port:5353/udp"; do
+        if omvm create "$copy" --no-image "${small_vm[@]}" -p "$mapping" >"$scratch/port-error" 2>&1; then
+            fail "create accepted a host port in use: $mapping"
+        fi
+        grep -Fi 'address already in use' "$OMVM_HOME/$copy/console.log" ||
+            fail "missing port conflict: $(cat "$scratch/port-error")"
+        omvm delete "$copy" -f
+    done
+    assert_eq 'project persisted' "$(get_http "$http_port")" 'existing port after collision'
 
     step 'Temporarily forward a guest loopback-only OAuth callback'
     local bad_port callback_port
@@ -332,6 +432,211 @@ group_net() {
     if curl --noproxy '*' -fs --max-time 3 "http://127.0.0.1:$callback_port/persist"; then
         fail 'temporary forwarding survived command exit'
     fi
+
+    step 'Boot with a different NAT subnet and forward HTTP'
+    omvm stop "$vm"
+    OMVM_NAT_SUBNET=192.168.240.0/24 omvm start "$vm"
+    guest -- ip -4 addr show dev eth0 | grep -F 'inet 192.168.240.15/24 '
+    guest -- ip -4 route show default | grep -F 'default via 192.168.240.2 dev eth0'
+    guest -- grep -Fx 'nameserver 192.168.240.2' /etc/resolv.conf
+    guest -- timeout 10 getent ahostsv4 archive.ubuntu.com
+    guest -- sh -ec 'printf "GET /services/forwarder/all HTTP/1.0\r\n\r\n" |
+        socat -T5 - TCP4:192.168.240.2:80' | grep -F 'HTTP/1.0 401 Unauthorized'
+    serve_http
+    assert_eq 'project persisted' "$(get_http "$http_port")" 'forwarded HTTP with custom subnet'
+    omvm stop "$vm"
+    omvm start "$vm"
+    guest -- ip -4 addr show dev eth0 | grep -F 'inet 10.0.2.15/24 '
+
+    step 'Release gvproxy and its forwarded port after a killed worker'
+    local worker nat attempt
+    worker=$(head -1 "$OMVM_HOME/$vm/lease")
+    nat=$(pgrep -P "$worker" -x gvproxy)
+    kill -KILL "$worker"
+    for attempt in {1..100}; do
+        [[ $(lan_state "$vm") == stopped ]] && break
+        [[ $attempt != 100 ]] || fail 'worker did not release its lease after SIGKILL'
+        sleep 0.05
+    done
+    omvm start "$vm" || { tail -30 "$OMVM_HOME/$vm/console.log"; fail 'restart after SIGKILL'; }
+    for attempt in {1..100}; do
+        [[ $(ps -o stat= -p "$nat") =~ ^[[:space:]]*[^Z[:space:]] ]] || break
+        [[ $attempt != 100 ]] || fail 'gvproxy outlived the worker'
+        sleep 0.05
+    done
+    serve_http
+    assert_eq 'project persisted' "$(get_http "$http_port")" 'forwarded port after SIGKILL'
+
+    step 'Remove the UDP range without removing TCP'
+    omvm stop "$vm"
+    omvm update "$vm" --remove-port "$http_port-$((http_port + 1))/udp"
+    omvm start "$vm"
+    python3 -c 'import socket, sys
+for port in range(int(sys.argv[1]), int(sys.argv[1]) + 2):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", port))' "$http_port"
+    serve_http
+    assert_eq 'project persisted' "$(get_http "$http_port")" 'TCP after removing UDP'
+}
+
+# Serves the VM's name over TCP port 7000 and UDP port 7001 in VM $1.
+# shellcheck disable=SC2016 # The guest expands its positional argument.
+lan_serve() {
+    on "$1" -- sh -c '
+        nohup socat TCP4-LISTEN:7000,reuseaddr,fork "SYSTEM:echo $0" </dev/null >/dev/null 2>&1 &
+        # Without fork: forked children keep reading the socket and swallow datagrams.
+        nohup sh -c "while :; do socat UDP4-RECVFROM:7001,reuseaddr \"SYSTEM:echo $0\"; done" </dev/null >/dev/null 2>&1 &
+        sleep 0.2' "$1"
+}
+# Checks that VM $1 reaches VM $3 over TCP and UDP as $2.
+# shellcheck disable=SC2016 # The guest expands its positional argument.
+lan_reach() {
+    assert_eq "$3" "$(on "$1" -- socat -T3 - "TCP4:$2:7000" </dev/null)" "TCP from $1 to $2"
+    # One datagram per try: a socat client also sends an empty one at EOF. The server
+    # restarts after each datagram, so a try can still meet a closed port.
+    assert_eq "$3" "$(on "$1" -- bash -c '
+        for _ in 1 2 3; do
+            exec 3<>"/dev/udp/$0/7001" && echo x >&3 && timeout 2 head -n1 <&3 && break
+        done' "$2")" "UDP from $1 to $2"
+}
+# The names VM $1 has for address $2 in /etc/hosts.
+# shellcheck disable=SC2016 # For awk.
+lan_names() { on "$1" -- awk -v ip="$2" '$1 == ip { $1 = ""; print substr($0, 2) }' /etc/hosts; }
+lan_ip() { omvm network inspect "$1" | awk -v vm="$2" '$1 == vm { print $2 }'; }
+lan_state() { omvm list | awk -v vm="$1" '$1 == vm { print $2 }'; }
+
+group_network() {
+    local n1=${lan_vms[0]} n2=${lan_vms[1]} n3=${lan_vms[2]} n4=${lan_vms[3]} ssh_port mtu old new status=0
+    step 'Create networks and reject invalid ones'
+    assert_eq 'lan-a: 172.16.0.0/24' "$(omvm network create lan-a)" 'automatic subnet'
+    assert_eq 'lan-b: 192.168.77.0/24' "$(omvm network create lan-b --subnet 192.168.77.0/24)" 'given subnet'
+    for bad in 'bad_name' 'LAN-A' 'x --subnet 10.0.2.0/24' 'x --subnet 192.168.77.128/25' 'x --subnet 8.8.8.0/24'; do
+        # shellcheck disable=SC2086 # One argument per word.
+        if omvm network create $bad 2>/dev/null; then fail "network create accepted $bad"; fi
+    done
+    assert_eq "$(printf 'NAME\tSUBNET\nlan-a\t172.16.0.0/24\nlan-b\t192.168.77.0/24')" "$(omvm network list)" 'network list'
+    if omvm create "$n1" --network nope "${small_vm[@]}" 2>/dev/null; then fail 'create accepted a missing network'; fi
+    [[ ! -e $OMVM_HOME/$n1 ]] || fail 'create saved a VM for a missing network'
+
+    step 'Connect three VMs on one network by name over TCP and UDP'
+    ssh_port=$(free_port)
+    omvm create "$n1" --no-image "${small_vm[@]}" --network lan-a --network lan-b -p "$ssh_port:22"
+    omvm create "$n2" --no-image "${small_vm[@]}" --network lan-a
+    omvm create "$n3" --no-image "${small_vm[@]}" --network lan-a
+    assert_eq lan-a,lan-b "$(omvm list | awk -v vm="$n1" '$1 == vm { print $NF }')" 'NETWORKS column'
+    assert_eq "$n1.lan-a.omvm $n1.omvm" "$(lan_names "$n2" "$(lan_ip lan-a "$n1")")" "names of $n1 in $n2"
+    assert_eq "$n3.lan-a.omvm $n3.omvm" "$(lan_names "$n1" "$(lan_ip lan-a "$n3")")" "names of $n3 in $n1"
+    for name in "$n1" "$n2" "$n3"; do lan_serve "$name"; done
+    lan_reach "$n2" "$n1.omvm" "$n1"
+    lan_reach "$n3" "$n2.lan-a.omvm" "$n2"
+    lan_reach "$n1" "$n3.omvm" "$n3"
+
+    step 'Carry IPv4 datagrams of the full MTU unfragmented'
+    mtu=$(on "$n1" -- cat /sys/class/net/eth0/mtu)
+    assert_eq "$mtu $mtu" "$(on "$n1" -- cat /sys/class/net/eth1/mtu /sys/class/net/eth2/mtu | paste -sd' ' -)" 'MTU of the private NICs'
+    on "$n1" -- sh -c 'nohup socat -u -b 65536 UDP4-RECV:7002 OPEN:/tmp/big,creat,trunc </dev/null >/dev/null 2>&1 & sleep 0.2'
+    # With path MTU discovery on, a datagram larger than the MTU fails instead of fragmenting.
+    # shellcheck disable=SC2016 # The guest expands its positional arguments.
+    on "$n2" -- sh -c 'head -c "$1" /dev/zero >/tmp/big && socat -u -b 65536 OPEN:/tmp/big "UDP4-SENDTO:$0:7002,ip-mtu-discover=2"' \
+        "$n1.omvm" $((mtu - 28))
+    # shellcheck disable=SC2016 # The guest expands its positional argument.
+    assert_eq $((mtu - 28)) "$(on "$n1" -- sh -c 'for _ in 1 2 3 4 5 6 7 8 9 10; do [ "$(wc -c </tmp/big)" = "$0" ] && break; sleep 0.2; done; wc -c </tmp/big' $((mtu - 28)))" \
+        'an IPv4 datagram of the full MTU'
+    on "$n1" -- ip -4 route show default | grep -F 'default via 10.0.2.2 dev eth0' || fail 'default route'
+    assert_eq 'nameserver 10.0.2.2' "$(on "$n1" -- cat /etc/resolv.conf)" 'resolv.conf'
+
+    step 'Serve SSH on the NAT and vsock, not on the private networks'
+    if on "$n2" -- socat -T3 /dev/null "TCP4:$n1.omvm:22" 2>/dev/null; then fail 'sshd answered on a private network'; fi
+    ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o IdentityFile="$OMVM_HOME/$n1/id_ed25519" -o IdentitiesOnly=yes \
+        -p "$ssh_port" ubuntu@127.0.0.1 true 2>/dev/null || fail 'sshd did not answer through -p HOST:22'
+
+    step 'Add a VM on another network to running guests, keeping other lines'
+    on "$n1" -- sh -c 'echo "10.9.9.9 keep.example" | sudo tee -a /etc/hosts >/dev/null'
+    omvm create "$n4" --no-image "${small_vm[@]}" --network lan-b
+    assert_eq "$n4.lan-b.omvm $n4.omvm" "$(lan_names "$n1" "$(lan_ip lan-b "$n4")")" "names of $n4 in $n1"
+    assert_eq 'keep.example' "$(lan_names "$n1" 10.9.9.9)" 'unmanaged line'
+    if on "$n2" -- getent hosts "$n4.omvm"; then fail "$n2 got a name on a network it is not on"; fi
+    lan_serve "$n4"
+    lan_reach "$n4" "$n1.omvm" "$n1"
+    if on "$n2" -- socat -T3 /dev/null "TCP4:$(lan_ip lan-b "$n4"):7000,connect-timeout=3" 2>/dev/null; then
+        fail "$n2 reached a network it is not on"
+    fi
+
+    step 'Move a stopped VM to two networks without starting it'
+    omvm stop "$n3"
+    if omvm update "$n3" --network lan-b -p 7100:80 -p 7100:81 2>/dev/null; then fail 'update accepted a duplicate port'; fi
+    assert_eq lan-a "$(omvm list | awk -v vm="$n3" '$1 == vm { print $NF }')" "networks of $n3 after a failed update"
+    omvm update "$n3" --network lan-a --network lan-b | grep -F 'networks lan-a,lan-b'
+    assert_eq stopped "$(lan_state "$n3")" "$n3 after update"
+    assert_eq "$n3.lan-a.omvm" "$(lan_names "$n1" "$(lan_ip lan-a "$n3")")" "ambiguous names of $n3 in $n1"
+    assert_eq "$n3.lan-b.omvm" "$(lan_names "$n1" "$(lan_ip lan-b "$n3")")" "second names of $n3 in $n1"
+    assert_eq "$n3.lan-b.omvm $n3.omvm" "$(lan_names "$n4" "$(lan_ip lan-b "$n3")")" "names of $n3 in $n4"
+    omvm start "$n3"
+    assert_eq "$n4.lan-b.omvm $n4.omvm" "$(lan_names "$n3" "$(lan_ip lan-b "$n4")")" "names of $n4 in $n3 after start"
+    lan_serve "$n3"
+    lan_reach "$n4" "$n3.omvm" "$n3"
+    lan_reach "$n1" "$n3.lan-b.omvm" "$n3"
+
+    step 'Follow restarts and survive a killed worker'
+    omvm stop "$n1"
+    omvm start "$n1"
+    lan_serve "$n1"
+    lan_reach "$n2" "$n1.omvm" "$n1"
+    kill -KILL "$(head -1 "$OMVM_HOME/$n4/lease")"
+    lan_reach "$n1" "$n3.lan-b.omvm" "$n3"
+    omvm start "$n4"
+    lan_serve "$n4"
+    lan_reach "$n1" "$n4.omvm" "$n4"
+
+    step 'Report guests whose names could not be updated, and hold the addresses they name'
+    on "$n2" -- sudo rm /etc/sudoers.d/90-ubuntu
+    old=$(lan_ip lan-a "$n3")
+    omvm stop "$n3"
+    omvm update "$n3" --no-network >/dev/null 2>"$scratch/lan-update" || status=$?
+    [[ $status != 0 ]] || fail 'update succeeded without updating a guest'
+    grep -q "not updated in: $n2 " "$scratch/lan-update" || fail "update did not name $n2: $(cat "$scratch/lan-update")"
+    assert_eq '' "$(lan_names "$n1" "$old")" "names of $n3 left in $n1"
+    # Fails for the same reason.
+    omvm update "$n3" --network lan-a >/dev/null 2>&1 || true
+    new=$(lan_ip lan-a "$n3")
+    [[ -n $new && $new != "$old" ]] || fail "$n3 got $old back while $n2 still named it"
+    omvm stop "$n2"
+    # ProxyCommand starts it and records the names it wrote at boot.
+    omvm ssh "$n2" </dev/null
+    assert_eq '' "$(lan_names "$n2" "$old")" "names left in $n2 after a restart"
+    assert_eq "$n3.lan-a.omvm $n3.omvm" "$(lan_names "$n2" "$new")" "names of $n3 in $n2 after a restart"
+    # Both fail for the same reason, but $n2 no longer names $old.
+    omvm update "$n3" --no-network >/dev/null 2>&1 || true
+    omvm update "$n3" --network lan-a >/dev/null 2>&1 || true
+    assert_eq "$old" "$(lan_ip lan-a "$n3")" "address of $n3 once no guest named it"
+
+    step 'Refuse to start a VM on a network whose names cannot be written'
+    # The hosts script locks with flock.
+    on "$n4" -- sudo mv /usr/bin/flock /usr/bin/flock.off
+    omvm stop "$n4"
+    if omvm start "$n4" 2>"$scratch/lan-start"; then fail "$n4 started without its names"; fi
+    grep -q 'could not update /etc/hosts' "$scratch/lan-start" || fail "start did not say why: $(cat "$scratch/lan-start")"
+    assert_eq stopped "$(lan_state "$n4")" "$n4 after a failed start"
+
+    step 'Delete VMs and networks'
+    omvm delete "$n4" -f
+    if on "$n1" -- getent hosts "$n4.omvm"; then fail "$n1 kept the names of a deleted VM"; fi
+    if omvm network delete lan-b 2>/dev/null; then fail 'deleted a network with VMs'; fi
+    # First the guest without sudo, which no update can reach.
+    omvm delete "$n2" -f
+
+    step 'Save no VM when its network is full'
+    omvm network create lan-c --subnet 192.168.78.0/30 >/dev/null
+    omvm stop "$n1"
+    omvm update "$n1" --network lan-a --network lan-b --network lan-c >/dev/null
+    omvm update "$n3" --network lan-a --network lan-c >/dev/null
+    if omvm create "$n4" --no-image "${small_vm[@]}" --network lan-c 2>"$scratch/lan-full"; then fail 'create joined a full network'; fi
+    grep -q 'network lan-c has no free address' "$scratch/lan-full" || fail "create did not say why: $(cat "$scratch/lan-full")"
+    [[ ! -e $OMVM_HOME/$n4 ]] || fail 'create saved a VM off its network'
+    for name in "$n1" "$n3"; do omvm delete "$name" -f; done
+    for net in lan-a lan-b lan-c; do omvm network delete "$net"; done
+    assert_eq NAME$'\t'SUBNET "$(omvm network list)" 'networks after delete'
 }
 
 # The start hook launches dockerd in the background.
@@ -466,11 +771,14 @@ RESIZE
     on "$copy" -- test ! -e after-image
     [[ $(on "$copy" -- sudo ssh-keygen -y -f /run/omvm/ssh_host_ed25519_key) != "$host_key" ]] ||
         fail 'image VM reused the source host key'
+    # Shrink from a 3 GiB image: OMVM_E2E_IMAGE fills more than 1 GiB.
+    omvm image create "$copy" e2e-large
     omvm delete "$copy" -f
-    omvm create "$copy" --image e2e-base --mem "${shared_mem}M" --disk 1 --overlay 1
-    assert_eq '1/1' "$(omvm list | awk -F '\t' -v vm="$copy" '$1 == vm {print $5}')" 'shrunk image VM disk sizes'
+    omvm create "$copy" --image e2e-large --mem "${shared_mem}M" --disk 1 --overlay 2
+    assert_eq '1/2' "$(omvm list | awk -F '\t' -v vm="$copy" '$1 == vm {print $5}')" 'shrunk image VM disk sizes'
     assert_eq 'unsynced persisted' "$(on "$copy" -- cat unsynced)" 'data on shrunk overlay'
     omvm delete "$copy" -f
+    omvm image delete e2e-large
     assert_eq "$source_before" "$(cksum <"$OMVM_HOME/.images/e2e-base/overlay.img")" 'image overlay unchanged'
     omvm image delete e2e-base
     assert_eq '' "$(omvm image list)" 'removed image'
@@ -535,11 +843,11 @@ RESIZE
     omvm stop "$vm"
     omvm update "$vm" -p "$http_port:8080" --cpu 2 --mem 1G --disk 2 \
         --remove-port "$http_port" -p "$moved_http_port:8081"
-    resources=$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $3 FS $4 FS $5 FS $8}')
+    resources=$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $3 FS $4 FS $5 FS $9}')
     assert_eq $'2\t1024\t2/2\t'"$http_port:8080,$moved_http_port:8081" "$resources" 'updated resources'
     omvm update "$vm" --remove-port "$http_port" --remove-port "$moved_http_port" -p "$moved_http_port:8080"
     assert_eq "$moved_http_port:8080" \
-        "$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $8}')" 'replaced port mapping'
+        "$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $9}')" 'replaced port mapping'
     omvm start "$vm"
     assert_eq 2 "$(guest -- grep -c '^processor' /proc/cpuinfo)" 'resized vCPU count'
     ram_kib=$(guest -- cat /proc/meminfo | awk '/^MemTotal:/ {print $2}')
@@ -553,24 +861,42 @@ RESIZE
         fail 'old HTTP port is still forwarded'
     fi
 
-    step 'Turn the SSH agent off and on with update'
+    step 'Turn the SSH agent and host actions off and on with update'
     omvm stop "$vm"
-    omvm update "$vm" --no-ssh-agent
-    assert_eq off "$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $7}')" 'listed SSH agent setting'
+    omvm update "$vm" --no-ssh-agent --no-actions
+    assert_eq $'off\toff' "$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $7 FS $8}')" 'listed settings'
     (unset SSH_AUTH_SOCK; omvm start "$vm")
-    if guest -- test -e /run/ssh-agent.sock; then fail 'agent relay exists after --no-ssh-agent'; fi
+    guest -- sh -ec 'test ! -e /run/ssh-agent.sock; test ! -e /run/omvm/bin'
+    [[ ! -e $OMVM_HOME/$vm/action.sock ]] || fail 'host action socket exists after --no-actions'
     omvm stop "$vm"
-    omvm update "$vm" --ssh-agent
+    omvm update "$vm" --ssh-agent --actions
+    assert_eq $'on\ton' "$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $7 FS $8}')" 'listed settings'
     if (unset SSH_AUTH_SOCK; omvm start "$vm" 2>"$scratch/agent-start"); then fail 'start accepted a missing agent'; fi
     grep -q 'SSH agent has no usable keys' "$scratch/agent-start"
     omvm start "$vm"
     assert_eq "$(ssh-add -L)" "$(guest -- ssh-add -L)" 'agent keys after update --ssh-agent'
+    assert_eq restored "$(guest -- sh -c 'printf restored | omvm-action host-cat')" 'host action after update --actions'
 
     step 'Shrink storage, grow the overlay, and read the existing files'
     assert_eq "$vm" "$(omvm stop --all)" 'stopped all running VMs'
     assert_eq stopped "$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $2}')" 'stopped VM'
     config=$(cat "$OMVM_HOME/$vm/config")
-    omvm update "$vm" --disk 1 --overlay 3
+    # Make the second resize fail after the first one commits.
+    mv "$OMVM_HOME/$vm/storage.img" "$OMVM_HOME/$vm/storage.saved"
+    if omvm update "$vm" --overlay 3 --disk 1 --mem 768M >"$scratch/partial-update" 2>&1; then
+        fail 'update unexpectedly succeeded with no storage image'
+    fi
+    grep -q '^Applied before failure: overlay=3 GiB$' "$scratch/partial-update" ||
+        fail "missing partial update report: $(cat "$scratch/partial-update")"
+    assert_eq "$config" "$(cat "$OMVM_HOME/$vm/config")" 'partial update kept the original config'
+    if omvm update "$vm" --overlay 3 --disk 1 >"$scratch/noop-update" 2>&1; then
+        fail 'retry unexpectedly succeeded with no storage image'
+    fi
+    if grep -q '^Applied before failure:' "$scratch/noop-update"; then
+        fail 'retry reported an unchanged overlay as resized'
+    fi
+    mv "$OMVM_HOME/$vm/storage.saved" "$OMVM_HOME/$vm/storage.img"
+    omvm update "$vm" --disk 1
     assert_eq '1/3' "$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm {print $5}')" 'resized disk sizes'
     assert_eq "$config" "$(cat "$OMVM_HOME/$vm/config")" 'disk-only update kept CPU and RAM config'
     omvm start "$vm"
@@ -713,6 +1039,10 @@ group_lifecycle() {
         on "$copy" -- sh -c 'for _ in $(seq 1 50); do test -e /tmp/init-started && exit; sleep 0.1; done; exit 1'
         if omvm stop "$copy" 2>"$scratch/stop-error"; then fail 'stop interrupted init.sh without -f'; fi
         grep -q 'init.sh is running' "$scratch/stop-error"
+        if omvm image create "$copy" during-init 2>"$scratch/image-error"; then
+            fail 'image create saved a VM while init.sh was running'
+        fi
+        grep -q 'init.sh is running' "$scratch/image-error"
         SECONDS=0
         omvm "$action" "$copy" -f
         (( SECONDS < 15 )) || fail "$action -f took ${SECONDS}s during init.sh"
@@ -731,7 +1061,7 @@ group_lifecycle() {
     rm -- "$init"
 
     step 'Stop and rescue a VM whose root is broken'
-    omvm create "$copy" --no-image "${small_vm[@]}"
+    omvm create "$copy" --no-image --actions "${small_vm[@]}"
     on "$copy" -- sh -ec 'echo kept > /home/ubuntu/kept
         sudo mkdir -p /etc/omvm/stop.d
         printf "#!/bin/sh\nexit 1\n" | sudo tee /etc/omvm/stop.d/fails >/dev/null
@@ -746,6 +1076,9 @@ group_lifecycle() {
     (( SECONDS < 10 )) || fail "stopping a broken VM took ${SECONDS}s"
     if omvm start "$copy" 2>/dev/null; then fail 'a VM without sshd started'; fi
     omvm start "$copy" --rescue
+    [[ ! -e $OMVM_HOME/$copy/action.sock ]] || fail 'host action socket exists in rescue mode'
+    on "$copy" -- test ! -e /run/omvm/bin
+    assert_eq on "$(omvm list | awk -F '\t' -v vm="$copy" '$1 == vm {print $8}')" 'saved action setting in rescue mode'
     if omvm start "$copy" 2>"$scratch/rescue-error"; then fail 'start accepted a VM in rescue mode'; fi
     grep -q 'in rescue mode' "$scratch/rescue-error"
     assert_eq kept "$(on "$copy" -- cat /rescue/home/ubuntu/kept)" 'file in the rescued system'
@@ -757,6 +1090,7 @@ group_lifecycle() {
     omvm start "$copy"
     if omvm start "$copy" --rescue 2>/dev/null; then fail 'rescue accepted a running VM'; fi
     on "$copy" -- sh -ec 'test -f /home/ubuntu/kept; test ! -e /home/ubuntu/discarded; test ! -e /rescue'
+    assert_eq restored "$(on "$copy" -- sh -c 'printf restored | omvm-action host-cat')" 'host action after rescue'
     omvm stop "$copy"
     # A damaged overlay still boots for a rescue.
     dd if=/dev/zero of="$OMVM_HOME/$copy/overlay.img" bs=1024 count=8 conv=notrunc 2>/dev/null
@@ -765,6 +1099,238 @@ group_lifecycle() {
     on "$copy" -- true
     omvm stop "$copy"
     omvm delete "$copy"
+}
+
+wait_for_action_check() {
+    local why=$1 attempt
+    shift
+    for attempt in {1..100}; do
+        if "$@"; then return; fi
+        sleep 0.1
+    done
+    fail "$why"
+}
+action_process_gone() { ! action_process_alive "$1"; }
+assert_action_gone() {
+    local tag=$1 role
+    for role in leader child monitor; do
+        [[ -s $action_pids/$tag.$role.pid ]] || fail "host action process did not report a PID: $tag.$role"
+        wait_for_action_check "host action process survived: $tag.$role" action_process_gone "$action_pids/$tag.$role.pid"
+    done
+}
+wait_for_action_job() {
+    local tag=$1 role
+    shift
+    for role in leader child monitor "$@"; do
+        wait_for_action_check "host action process did not start: $tag.$role" action_process_alive "$action_pids/$tag.$role.pid"
+    done
+}
+start_action_for_shutdown() {
+    # The guest is about to be destroyed: do not wait for its action via SSH.
+    # shellcheck disable=SC2016 # The guest expands the tag.
+    on "$copy" -- sh -c 'nohup omvm-action lifecycle-job escape "$1" </dev/null >/tmp/omvm-action-shutdown.log 2>&1 &' _ "$1" </dev/null
+    wait_for_action_job "$1" daemon
+}
+
+group_actions() {
+    # Keep fixtures out of the exact guest action list checked by group_scripts.
+    step 'Create a base-only VM with action lifecycle fixtures'
+    mkdir "$action_pids"
+    cat >"$actions/lifecycle-job" <<'PYTHON'
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+mode, tag = sys.argv[1:]
+root = Path.home() / "action-pids"
+
+
+def publish(role, pid):
+    path = root / (tag + "." + role + ".pid")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(str(pid) + "\n")
+    tmp.replace(path)
+
+
+# Exercise the escalation to SIGKILL rather than cooperating with SIGTERM.
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+for role in (("child", "daemon") if mode == "escape" else ("child",)):
+    if os.fork() == 0:
+        if role == "daemon":
+            os.setsid()
+            with open(os.devnull, "r+b", buffering=0) as devnull:
+                for fd in (0, 1, 2):
+                    os.dup2(devnull.fileno(), fd)
+        publish(role, os.getpid())
+        time.sleep(90)
+        os._exit(0)
+publish("monitor", os.getppid())
+publish("leader", os.getpid())
+if mode == "finish":
+    # Report the child before the leader exits; leave the child's output FDs open.
+    deadline = time.monotonic() + 5
+    while not (root / (tag + ".child.pid")).exists():
+        if time.monotonic() >= deadline:
+            sys.exit(99)
+        time.sleep(0.01)
+    sys.stdout.buffer.write(sys.stdin.buffer.read())
+    sys.stdout.flush()
+    print("host stderr", file=sys.stderr)
+    sys.exit(37)
+time.sleep(90)
+PYTHON
+    chmod +x "$actions/lifecycle-job"
+    ln -s lifecycle-job "$actions/lifecycle-job-alt"
+    local running_bin="$scratch/action-omvm" original_bin
+    original_bin=$(command -v "$bin")
+    [[ $original_bin == /* ]] || original_bin="$PWD/$original_bin"
+    cp "$original_bin" "$running_bin"
+    HOME="$scratch/home" "$running_bin" create "$copy" --no-image --actions "${small_vm[@]}"
+    step 'Keep host actions working after the binary that started the VM is replaced'
+    {
+        printf '%s\n' '#!/bin/bash' "[[ \$1 != __action_monitor ]] || exit 71"
+        printf 'exec %q "$@"\n' "$original_bin"
+    } >"$running_bin.new"
+    chmod +x "$running_bin.new"
+    mv "$running_bin.new" "$running_bin"
+    assert_eq host "$(on "$copy" -- omvm-action id </dev/null)" 'action after binary replacement'
+
+    step 'List four occupied action slots, refuse a fifth, and cancel by ID'
+    local i name rows id job status actual worker monitor fd jobs=()
+    assert_eq '' "$(omvm action list "$copy")" 'initial active actions'
+    if omvm action cancel "$copy" missing >"$scratch/action-missing" 2>&1; then
+        fail 'action cancel succeeded for a missing ID'
+    fi
+    for i in 1 2 3 4; do
+        name=lifecycle-job
+        if [[ $i == 1 ]]; then name=lifecycle-job-alt; fi
+        on "$copy" -- timeout --preserve-status 20 omvm-action "$name" hold "slot-$i" </dev/null &
+        jobs+=("$!")
+    done
+    for i in 1 2 3 4; do wait_for_action_job "slot-$i"; done
+    rows=$(omvm action list "$copy")
+    awk -F '\t' '
+        NF != 2 || $1 !~ /^[^[:space:]]+$/ || seen[$1]++ { exit 1 }
+        $2 == "lifecycle-job" { jobs++ }
+        $2 == "lifecycle-job-alt" { alt++ }
+        END { if (NR != 4 || jobs != 3 || alt != 1) exit 1 }
+    ' <<<"$rows" || fail "expected four distinct ID<TAB>ACTION rows, got: $rows"
+    status=0
+    actual=$(on "$copy" -- timeout --preserve-status 20 omvm-action id </dev/null) || status=$?
+    assert_eq 255 "$status" 'fifth action exit status'
+    assert_eq 'omvm-action: too many actions running' "$actual" 'fifth action refusal'
+    id=$(awk -F '\t' '$2 == "lifecycle-job-alt" { print $1 }' <<<"$rows")
+    omvm action cancel "$copy" "$id"
+    status=0
+    wait "${jobs[0]}" || status=$?
+    assert_eq 130 "$status" 'host cancellation exit status'
+    assert_action_gone slot-1
+    if omvm action cancel "$copy" "$id" >"$scratch/action-missing" 2>&1; then
+        fail 'completed action ID was still cancellable'
+    fi
+
+    step 'Use the reopened slot and preserve stdin, stderr, and normal exit status'
+    status=0
+    actual=$(printf 'first line\n  second line\n' |
+        on "$copy" -- timeout --preserve-status 20 omvm-action lifecycle-job finish normal) || status=$?
+    assert_eq 37 "$status" 'normal action exit status'
+    assert_eq $'first line\n  second line\nhost stderr' "$actual" 'action stdin and merged stderr'
+    assert_action_gone normal
+    rows=$(omvm action list "$copy")
+    assert_eq 3 "$(awk -F '\t' '$2 == "lifecycle-job" { n++ } END { print n+0 }' <<<"$rows")" 'unrelated active actions'
+    while IFS=$'\t' read -r id name; do omvm action cancel "$copy" "$id"; done <<<"$rows"
+    for i in 2 3 4; do
+        status=0
+        wait "${jobs[i-1]}" || status=$?
+        assert_eq 130 "$status" "action slot $i cancellation exit status"
+        assert_action_gone "slot-$i"
+    done
+    assert_eq '' "$(omvm action list "$copy")" 'active actions after host cancellation'
+
+    step 'Cancel an action with the guest Ctrl-C signal'
+    # shellcheck disable=SC2016 # The guest publishes the PID before exec.
+    on "$copy" -- timeout --preserve-status 20 sh -ec '
+        printf "%s\n" "$$" >/tmp/omvm-action-test.pid
+        exec omvm-action lifecycle-job hold interrupt
+    ' </dev/null &
+    job=$!
+    wait_for_action_job interrupt
+    # shellcheck disable=SC2016 # The guest reads its own PID file.
+    on "$copy" -- sh -ec 'kill -INT "$(cat /tmp/omvm-action-test.pid)"'
+    status=0
+    wait "$job" || status=$?
+    assert_eq 130 "$status" 'guest Ctrl-C exit status'
+    assert_action_gone interrupt
+    assert_eq '' "$(omvm action list "$copy")" 'active actions after guest Ctrl-C'
+
+    step 'Time out an action using the saved VM setting'
+    omvm stop "$copy"
+    omvm update "$copy" --action-timeout 3
+    omvm start "$copy"
+    status=0
+    # --preserve-status prevents the test watchdog from supplying a synthetic 124.
+    on "$copy" -- timeout --preserve-status 20 omvm-action lifecycle-job hold deadline </dev/null || status=$?
+    assert_eq 124 "$status" 'action timeout exit status'
+    assert_action_gone deadline
+    assert_eq '' "$(omvm action list "$copy")" 'active actions after timeout'
+
+    step 'Kill the worker externally and verify EOF cleanup and daemon survival'
+    omvm stop "$copy"
+    omvm update "$copy" --action-timeout 0
+    omvm start "$copy"
+    (
+        status=0
+        on "$copy" -- omvm-action lifecycle-job escape crash </dev/null || status=$?
+        printf '%s\n' "$status" >"$scratch/crash-ssh-status"
+    ) &
+    crash_ssh_job=$!
+    wait_for_action_job crash daemon
+    if [[ $(uname -s) == Linux ]]; then
+        # The daemon forks from the action and only replaces FDs 0–2. Any other
+        # inherited FD could keep the VM's disks or libkrun sockets alive.
+        for fd in /proc/"$(<"$action_pids/crash.daemon.pid")"/fd/*; do
+            case ${fd##*/} in
+                0|1|2) ;;
+                *) fail "unexpected escaped-daemon FD $fd: $(readlink "$fd")" ;;
+            esac
+        done
+    fi
+    read -r worker <"$OMVM_HOME/$copy/lease"
+    if ! [[ $worker =~ ^[1-9][0-9]*$ ]] || ((worker <= 1)); then fail "invalid worker PID: $worker"; fi
+    kill -KILL "$worker"
+    # Check before deleting the VM so only the lost worker can trigger cleanup.
+    wait_for_action_check 'SSH did not disconnect promptly after worker SIGKILL' test -s "$scratch/crash-ssh-status"
+    wait "$crash_ssh_job"
+    unset crash_ssh_job
+    assert_eq 255 "$(<"$scratch/crash-ssh-status")" 'SSH status after worker SIGKILL'
+    assert_action_gone crash
+    omvm delete "$copy" -f
+    [[ ! -e $OMVM_HOME/$copy ]] || fail 'VM state survived delete -f'
+    action_process_alive "$action_pids/crash.daemon.pid" || fail 'escaped daemon died after worker SIGKILL and delete -f'
+
+    step 'Force-delete a running VM without waiting for the action monitor'
+    omvm create "$copy" --no-image --actions "${small_vm[@]}"
+    start_action_for_shutdown delete
+    monitor=$(<"$action_pids/delete.monitor.pid")
+    # Pause cleanup so the test does not need to race the monitor's grace period.
+    kill -STOP "$monitor"
+    HOME="$scratch/home" python3 - "$bin" "$copy" <<'PYTHON'
+import subprocess
+import sys
+
+try:
+    subprocess.run([sys.argv[1], "delete", sys.argv[2], "-f"], check=True, timeout=15)
+except subprocess.TimeoutExpired:
+    sys.exit("FAIL: delete -f waited for the paused action monitor")
+PYTHON
+    [[ ! -e $OMVM_HOME/$copy ]] || fail 'running VM state survived delete -f'
+    action_process_alive "$action_pids/delete.monitor.pid" || fail 'delete -f terminated the paused monitor'
+    kill -CONT "$monitor"
+    assert_action_gone delete
+    action_process_alive "$action_pids/delete.daemon.pid" || fail 'escaped daemon died after deleting a running VM'
 }
 
 for group in "${groups[@]}"; do

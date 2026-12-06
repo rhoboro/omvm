@@ -1,4 +1,4 @@
-use crate::{HOMEBREW, Result, err, remove_file_if_exists};
+use crate::{HOMEBREW, Result, err, lock::LifecycleGuard, remove_file_if_exists};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -46,11 +46,12 @@ impl Disk {
         Ok((capacity_gib(meta.len()), meta.blocks() * 512))
     }
 
-    /// Replace the image with a resized copy; nothing to do at the same size.
-    /// The caller must hold the stopped VM's lifecycle lock through the replacement.
-    pub fn resize(self, dir: &Path, size_gib: u32) -> Result<()> {
+    /// Replace the image of the stopped VM in `dir` with a resized copy; returns false
+    /// at the same size. Syncing the directory after a successful rename is the
+    /// caller's responsibility.
+    pub fn resize(self, dir: &Path, size_gib: u32, _guard: &LifecycleGuard) -> Result<bool> {
         if !self.needs_resize(dir, size_gib)? {
-            return Ok(());
+            return Ok(false);
         }
         let path = self.path(dir);
         let staged = dir.join(format!("{}.resize", self.name()));
@@ -65,22 +66,16 @@ impl Disk {
             return Err(e);
         }
 
-        #[cfg(target_os = "linux")]
-        File::open(dir)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|e| {
-                err(format!(
-                    "{} image was replaced, but syncing the VM directory failed: {e}",
-                    self.name()
-                ))
-            })?;
-        Ok(())
+        Ok(true)
     }
 
     /// Resize the private copy in a VM's creation directory. Failure discards
     /// that directory, so it needs no separate rollback copy.
     pub fn resize_unpublished(self, dir: &Path, size_gib: u32) -> Result<()> {
-        if !self.needs_resize(dir, size_gib)? {
+        if !self
+            .needs_resize(dir, size_gib)
+            .map_err(|e| err(format!("resize {}: {e}", self.name())))?
+        {
             return Ok(());
         }
         resize_in_place(&self.path(dir), size_gib)
@@ -90,7 +85,7 @@ impl Disk {
     fn needs_resize(self, dir: &Path, size_gib: u32) -> Result<bool> {
         let meta = fs::symlink_metadata(self.path(dir))?;
         if !meta.is_file() {
-            return Err(err(format!("{} image must be a regular file", self.name())));
+            return Err(err("image must be a regular file"));
         }
         Ok(capacity_gib(meta.len()) != Some(size_gib))
     }

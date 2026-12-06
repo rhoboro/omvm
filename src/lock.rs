@@ -7,16 +7,30 @@ use std::path::Path;
 /// The directory of the lock files, which the state directory holds.
 pub const DIR: &str = ".locks";
 
+/// Proof that the state lock is held. Functions that need it take a reference.
+pub struct StateGuard {
+    _file: File,
+}
+
 /// Serializes state that VMs share: the base and images.
-pub fn state(state: &Path) -> Result<File> {
-    lock(&state.join(DIR).join(".state"))
+pub fn state(state: &Path) -> Result<StateGuard> {
+    Ok(StateGuard {
+        _file: lock(&state.join(DIR).join(".state"))?,
+    })
+}
+
+/// Proof that a VM's lifecycle lock is held. Functions that need it take a reference.
+pub struct LifecycleGuard {
+    _file: File,
 }
 
 /// Serializes changes to the VM `name`.
-pub fn lifecycle(state: &Path, name: &str) -> Result<File> {
+pub fn lifecycle(state: &Path, name: &str) -> Result<LifecycleGuard> {
     name::check("VM", name)?;
     // Kept apart from the VM directory, so the lock outlives deletion and re-creation.
-    lock(&state.join(DIR).join(name))
+    Ok(LifecycleGuard {
+        _file: lock(&state.join(DIR).join(name))?,
+    })
 }
 
 /// An exclusive flock on `path`, held until the returned file is closed.

@@ -1,6 +1,18 @@
 name: CI
 
-on: push
+on:
+  push:
+    paths:
+      - ".cargo/**"
+      - ".github/workflows/ci.yaml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "config/**"
+      - "guest/**"
+      - "macos-entitlements.plist"
+      - "scripts/**"
+      - "src/**"
+      - "tests/**"
 
 permissions:
   contents: read
@@ -21,6 +33,10 @@ jobs:
       - run: cargo +stable clippy --all-targets -- -D warnings
       - run: cargo +1.89 clippy --all-targets -- -D warnings
       - run: cargo +stable test
+      - name: Check stock gvproxy startup and early worker exit
+        run: |
+          sh scripts/install-gvproxy.sh "$RUNNER_TEMP/omvm-bin"
+          PATH="$RUNNER_TEMP/omvm-bin:$PATH" cargo +stable test gvproxy_exits_if_worker_dies_before_connecting -- --ignored
 
   e2e:
     runs-on: ubuntu-24.04
@@ -29,12 +45,16 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - run: sh tests/guest_action.sh
       - name: Allow access to /dev/kvm
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - run: sh tests/setup-linux.sh
-      - run: tests/e2e.sh base ssh net docker image update scripts lifecycle
+      # tests/e2e.sh runs omvm with another HOME, so gvproxy must be on PATH.
+      - run: |
+          sh tests/setup-linux.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: tests/e2e.sh base ssh net network docker image update scripts lifecycle actions
         env:
           OMVM_BIN: ${{ github.workspace }}/target/release/omvm

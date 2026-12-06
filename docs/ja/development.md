@@ -27,12 +27,14 @@ OMVM_BIN=$PWD/target/release/omvm tests/e2e.sh [グループ...]
 | --- | --- |
 | `base` | `omvm init` でのベース構築（外部ネットワークを使用） |
 | `ssh` | SSH、エージェント転送、`cp`、`url` |
-| `net` | ポートマッピング、`forward` |
+| `net` | TCP と UDP のポートマッピング（範囲指定を含む）、`forward` |
+| `network` | プライベートネットワーク：名前、VM 間の TCP・UDP、起動中のゲストへの反映 |
 | `docker` | Docker Compose（`OMVM_E2E_IMAGE` がなければ外部ネットワークを使用） |
 | `image` | イメージ、`default` イメージ |
 | `update` | リソースとポートの変更 |
 | `scripts` | `run`、ホストアクション（`OMVM_E2E_IMAGE` がなければ外部ネットワークを使用） |
 | `lifecycle` | `init.sh`、フック、壊れた VM の削除、レスキュー |
+| `actions` | ホストアクションの取消、実行期限、VM 終了後の後片付け |
 
 | 環境変数 | 用途 |
 | --- | --- |
@@ -53,7 +55,7 @@ omvm image create e2e-tools e2e-tools
 omvm delete e2e-tools -f
 ```
 
-macOS からは、`--nested` の VM の中で Linux（passt）版の E2E テストを実行できます。`tests/setup-linux.sh` が libkrun などを導入し、ソースから `omvm` をビルドします。
+macOS からは、`--nested` の VM の中で Linux 版の E2E テストを実行できます。`tests/setup-linux.sh` が libkrun や gvproxy などを導入し、ソースから `omvm` をビルドします。
 
 ```sh
 omvm create linux --nested
@@ -61,7 +63,7 @@ git archive -o /tmp/omvm.tar --prefix=omvm/ HEAD
 omvm cp /tmp/omvm.tar linux:/home/ubuntu/omvm.tar
 echo 'tar xf omvm.tar' | omvm ssh linux
 echo 'sh omvm/tests/setup-linux.sh' | omvm ssh linux
-echo 'cd omvm && OMVM_BIN=$PWD/target/release/omvm tests/e2e.sh' | omvm ssh linux
+echo 'cd omvm && PATH="$HOME/.local/bin:$PATH" OMVM_BIN=$PWD/target/release/omvm tests/e2e.sh' | omvm ssh linux
 ```
 
 ## ベンチマーク
@@ -75,7 +77,7 @@ OMVM_BIN=$PWD/target/release/omvm tests/bench.py [回数]
 
 回数の既定値は 20 です。ベースは `OMVM_BENCH_BASE`（既定値: `~/.local/share/omvm/.base`）から、イメージは `OMVM_BENCH_IMAGE`（既定値: `~/.local/share/omvm/.images/e2e-tools`。作り方は [E2E テスト](#e2e-テスト)）から複製します。
 
-[performance.md](performance.md) の数値は、計測するバージョンで新しい状態ディレクトリにベースとイメージを作り、10回実行して計ります。採用した施策と採用しなかった施策も、ここに記録します。
+[performance.md](performance.md) の数値は、計測するバージョンで新しい状態ディレクトリにベースとイメージを作り、30回実行して計ります。採用した施策と採用しなかった施策も、ここに記録します。
 
 ```sh
 cargo build --release
@@ -83,13 +85,12 @@ export PATH=$PWD/target/release:$PATH OMVM_HOME=$(mktemp -d)
 omvm init
 # E2E テストと同じ手順で e2e-tools イメージを作ってから:
 OMVM_BIN=$PWD/target/release/omvm OMVM_BENCH_BASE=$OMVM_HOME/.base \
-    OMVM_BENCH_IMAGE=$OMVM_HOME/.images/e2e-tools tests/bench.py 10
+    OMVM_BENCH_IMAGE=$OMVM_HOME/.images/e2e-tools tests/bench.py 30
 ```
 
 ## 方針
 
-- 1.0 になるまでは、既存 VM や旧版からの移行・互換性は考慮しません。
-- 状態ディレクトリのファイルを互換性なく変えるときは、`src/main.rs` の `FORMAT` を上げます。
-- `omvm __proxy STATE CONFIG NAME`、`ctl.sock` での停止要求、`lease` の1行目の PID は変えません。停止中の VM には起動したリリースの `ssh_config` が残り、起動中の VM はワーカーとゲストのブートストラップが起動したリリースのまま動くためです。
+- 新しいバージョンは以前のバージョンが書いたディスク上の状態を読めなければなりません。追加項目の既定値は従来の挙動に合わせます。他に互換性を保つ方法がない場合に限り `src/main.rs` の `FORMAT` を上げ、その場合は以前の形式を拒否します。1.0 になるまでは、移行処理を書きません。
+- `omvm __proxy STATE CONFIG NAME`、`ctl.sock` での停止要求、`freeze.sock` での凍結のやり取り、`actctl.sock` の `list` と `cancel ID`、`lease` の1行目の PID は変えません。停止中の VM には起動したリリースの `ssh_config` が残り、起動中の VM はワーカーとゲストのブートストラップが起動したリリースのまま動くためです。
 - `config/` は一例です。スクリプトが暗黙に頼る独自関数や環境変数を `omvm` 側で用意しません。
 - ドキュメントは英語版が基本です。変更するときは日本語版（`README.ja.md`、`docs/ja/`）も合わせて直します。

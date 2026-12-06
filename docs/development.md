@@ -27,12 +27,14 @@ Without a group, all groups except `docker` run. A step that takes more than 5 m
 | --- | --- |
 | `base` | Building the base with `omvm init` (uses the external network) |
 | `ssh` | SSH, agent forwarding, `cp`, `url` |
-| `net` | Port mapping, `forward` |
+| `net` | TCP and UDP port mapping, including ranges, `forward` |
+| `network` | Private networks: names, TCP and UDP between VMs, updates to running guests |
 | `docker` | Docker Compose (uses the external network without `OMVM_E2E_IMAGE`) |
 | `image` | Images, the `default` image |
 | `update` | Changing resources and ports |
 | `scripts` | `run`, host actions (uses the external network without `OMVM_E2E_IMAGE`) |
 | `lifecycle` | `init.sh`, hooks, deleting broken VMs, rescue |
+| `actions` | Host action cancellation, timeouts, and cleanup after VM exit |
 
 | Environment variable | Purpose |
 | --- | --- |
@@ -53,7 +55,7 @@ omvm image create e2e-tools e2e-tools
 omvm delete e2e-tools -f
 ```
 
-From macOS, you can run the Linux (passt) E2E tests inside a `--nested` VM. `tests/setup-linux.sh` installs libkrun and the other tools, and builds `omvm` from source.
+From macOS, you can run the Linux E2E tests inside a `--nested` VM. `tests/setup-linux.sh` installs libkrun, gvproxy, and the other tools, and builds `omvm` from source.
 
 ```sh
 omvm create linux --nested
@@ -61,7 +63,7 @@ git archive -o /tmp/omvm.tar --prefix=omvm/ HEAD
 omvm cp /tmp/omvm.tar linux:/home/ubuntu/omvm.tar
 echo 'tar xf omvm.tar' | omvm ssh linux
 echo 'sh omvm/tests/setup-linux.sh' | omvm ssh linux
-echo 'cd omvm && OMVM_BIN=$PWD/target/release/omvm tests/e2e.sh' | omvm ssh linux
+echo 'cd omvm && PATH="$HOME/.local/bin:$PATH" OMVM_BIN=$PWD/target/release/omvm tests/e2e.sh' | omvm ssh linux
 ```
 
 ## Benchmarks
@@ -75,7 +77,7 @@ OMVM_BIN=$PWD/target/release/omvm tests/bench.py [RUNS]
 
 `RUNS` defaults to 20. It clones the base from `OMVM_BENCH_BASE` (default: `~/.local/share/omvm/.base`) and the image from `OMVM_BENCH_IMAGE` (default: `~/.local/share/omvm/.images/e2e-tools`, created as described in [E2E tests](#e2e-tests)).
 
-The figures in [performance.md](performance.md) come from a base and an image that the measured version builds in a new state directory, and 10 runs. Record adopted and rejected measures there too.
+The figures in [performance.md](performance.md) come from a base and an image that the measured version builds in a new state directory, and 30 runs. Record adopted and rejected measures there too.
 
 ```sh
 cargo build --release
@@ -83,13 +85,12 @@ export PATH=$PWD/target/release:$PATH OMVM_HOME=$(mktemp -d)
 omvm init
 # Create the e2e-tools image as in E2E tests, then:
 OMVM_BIN=$PWD/target/release/omvm OMVM_BENCH_BASE=$OMVM_HOME/.base \
-    OMVM_BENCH_IMAGE=$OMVM_HOME/.images/e2e-tools tests/bench.py 10
+    OMVM_BENCH_IMAGE=$OMVM_HOME/.images/e2e-tools tests/bench.py 30
 ```
 
 ## Policies
 
-- Until 1.0, migration from existing VMs or older versions is not supported.
-- Bump `FORMAT` in `src/main.rs` when the files in the state directory change incompatibly.
-- Keep `omvm __proxy STATE CONFIG NAME`, the stop request over `ctl.sock`, and the PID on the first line of `lease` unchanged. Stopped VMs keep the `ssh_config` of the release that started them, and running VMs keep their worker and guest bootstrap.
+- New versions must read the on-disk state written by previous versions. Make additions default to previous behavior. Bump `FORMAT` in `src/main.rs` only when compatibility cannot otherwise be preserved; older formats are then refused. Until 1.0, do not implement migration.
+- Keep `omvm __proxy STATE CONFIG NAME`, the stop request over `ctl.sock`, the freeze exchange over `freeze.sock`, the `list` and `cancel ID` commands over `actctl.sock`, and the PID on the first line of `lease` unchanged. Stopped VMs keep the `ssh_config` of the release that started them, and running VMs keep their worker and guest bootstrap.
 - `config/` is an example. `omvm` provides no extra functions or environment variables for scripts to rely on.
 - The English docs are primary. When you change them, update the Japanese translations (`README.ja.md`, `docs/ja/`) too.

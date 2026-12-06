@@ -10,7 +10,7 @@ This page records how omvm was made fast: what was adopted, its trade-offs, and 
 - Work that is the same for every VM is done once, when the base is built.
 - A change is adopted only if it is consistently faster, beyond the variance. It is not adopted if it makes behavior fragile under load.
 - Guest steps are timed with `echo M1 >/dev/kmsg` markers in `guest/omvm-init`, read with `sudo dmesg` over SSH. Host-side steps are timed by when lines arrive in `console.log`.
-- The figures are measured as in [Benchmarks](development.md#benchmarks), on VMs with 1 vCPU and 1 GiB. The first group of rows is for a VM set up as in [usage](usage.md), the second for a minimal VM.
+- The figures are measured as in [Benchmarks](development.md#benchmarks), on VMs with 1 vCPU and 1 GiB. The first group of rows is for a VM with Docker, set up as in [usage](usage.md), the second for a minimal VM without Docker.
 - Keep `main` up to date. When releasing, rename `main` to the release and add a new `main` above it. Release sections are not updated afterwards.
 
 ## main
@@ -19,23 +19,58 @@ This page records how omvm was made fast: what was adopted, its trade-offs, and 
 
 | Command | Median (ms) | Min (ms) | Max (ms) |
 | --- | ---: | ---: | ---: |
-| `ssh NAME.omvm` | 39 | 34 | 46 |
-| `omvm ssh` | 45 | 40 | 49 |
-| `ssh NAME.omvm` to a stopped VM (starts it) | 174 | 170 | 180 |
-| `omvm run` | 41 | 36 | 45 |
-| `ssh NAME.omvm omvm-action id` (a host action) | 53 | 52 | 259 |
-| `omvm cp` 256 MiB host to VM | 696 | 626 | 740 |
-| `omvm cp` 256 MiB VM to host | 369 | 363 | 446 |
+| `ssh NAME.omvm` | 39 | 33 | 58 |
+| `omvm ssh` | 43 | 37 | 78 |
+| `ssh NAME.omvm` to a stopped VM (starts it) | 190 | 179 | 208 |
+| `omvm run` | 42 | 35 | 83 |
+| `ssh NAME.omvm omvm-action id` (a host action) | 55 | 51 | 268 |
+| `omvm cp` 256 MiB host to VM | 692 | 624 | 833 |
+| `omvm cp` 256 MiB VM to host | 376 | 366 | 398 |
 | `omvm list` | 3 | 3 | 3 |
-| `omvm stop` | 89 | 59 | 147 |
-| `omvm start` | 123 | 122 | 124 |
-| `omvm create --image` | 152 | 150 | 177 |
-| `omvm delete -f` | 38 | 32 | 63 |
-| `omvm image create` | 86 | 63 | 109 |
-| `omvm create --no-image` | 135 | 131 | 154 |
-| `omvm stop` (minimal) | 27 | 16 | 29 |
-| `omvm start` (minimal) | 114 | 113 | 116 |
-| `omvm image delete` | 27 | 27 | 47 |
+| `omvm stop` after use | 140 | 78 | 148 |
+| `omvm stop` 1 s after `omvm start` | 74 | 52 | 140 |
+| `omvm start` | 136 | 132 | 184 |
+| `omvm create --image` | 167 | 161 | 257 |
+| `omvm delete -f` | 43 | 30 | 47 |
+| `omvm image create` | 84 | 56 | 107 |
+| `omvm create --no-image` | 165 | 156 | 189 |
+| `omvm stop` (minimal) | 29 | 26 | 29 |
+| `omvm start` (minimal) | 127 | 123 | 142 |
+| `omvm image delete` | 27 | 26 | 51 |
+
+## v0.4.0
+
+### Figures
+
+| Command | Median (ms) | Min (ms) | Max (ms) |
+| --- | ---: | ---: | ---: |
+| `ssh NAME.omvm` | 39 | 33 | 58 |
+| `omvm ssh` | 43 | 37 | 78 |
+| `ssh NAME.omvm` to a stopped VM (starts it) | 190 | 179 | 208 |
+| `omvm run` | 42 | 35 | 83 |
+| `ssh NAME.omvm omvm-action id` (a host action) | 55 | 51 | 268 |
+| `omvm cp` 256 MiB host to VM | 692 | 624 | 833 |
+| `omvm cp` 256 MiB VM to host | 376 | 366 | 398 |
+| `omvm list` | 3 | 3 | 3 |
+| `omvm stop` after use | 140 | 78 | 148 |
+| `omvm stop` 1 s after `omvm start` | 74 | 52 | 140 |
+| `omvm start` | 136 | 132 | 184 |
+| `omvm create --image` | 167 | 161 | 257 |
+| `omvm delete -f` | 43 | 30 | 47 |
+| `omvm image create` | 84 | 56 | 107 |
+| `omvm create --no-image` | 165 | 156 | 189 |
+| `omvm stop` (minimal) | 29 | 26 | 29 |
+| `omvm start` (minimal) | 127 | 123 | 142 |
+| `omvm image delete` | 27 | 26 | 51 |
+
+### Measures
+
+| Area | Measure | Effect | Trade-off |
+| --- | --- | --- | --- |
+| Start | Keep the VM directory's `omvm` when it already links to the same file. macOS can take about 20 ms on the first exec through a new link | `start` 139 ms to 124 ms. `ssh NAME.omvm` to a stopped VM 200 ms to 177 ms | None |
+| Private networks | Give their NICs the receive buffers for TSO and the same MTU as `eth0` (65520) instead of 1500 | TCP between two VMs with 2 vCPUs went from about 4.2 Gbit/s to 37 Gbit/s (iperf3). Latency and small packets unchanged | None |
+| Data transfer | Replace libslirp (macOS) and passt (Linux) with gvproxy in vfkit mode, which exchanges frames with libkrun as Unix datagrams. gvproxy's QEMU mode over a Unix stream was slower into the guest: about 650 to 720 MB/s on macOS | 2 GiB over TCP with 2 vCPUs. macOS: guest to host 1,134 to 2,204 MB/s, host to guest 1,139 to 1,816 MB/s, through `-p` host to guest 1,128 to 1,865 MB/s and guest to host 1,382 to 3,718 MB/s. Linux in nested KVM: 717 to 1,112, 276 to 753, 291 to 787, and 619 to 1,056 MB/s | One gvproxy process per VM, about 25 to 47 MB resident. `start` about 15 ms slower on macOS |
+| SSH | Relay in `omvm __proxy` itself instead of exec'ing the VM directory's `omvm-ssh-proxy` | One exec fewer per connection. `ssh NAME.omvm` 40 ms to 38 ms, `omvm ssh` 46 ms to 42 ms, `omvm run` 43 ms to 40 ms | macOS Activity Monitor no longer tells the SSH relay from the VM by executable name |
 
 ## v0.3.0
 
@@ -156,7 +191,11 @@ This page records how omvm was made fast: what was adopted, its trade-offs, and 
 
 Part of the boot time is outside omvm's control: about 35 ms of early kernel boot before printk time 0 (libkrun and libkrunfw), and about 4 ms per GiB of guest memory. Ubuntu 26.04's coreutils are a 10 MB uutils multicall binary, so the first `mkdir` or `install` costs about 3 ms.
 
+A new VM's `create` links `omvm` into the VM directory, and macOS can take about 20 ms on its first exec (`create --no-image` 135 ms to 155 ms).
+
 The Ubuntu base costs a little more than the Alpine base it replaced: `create` +30 ms, `start` +15 ms, `ssh` +3 to 8 ms. Package installs are where they differ most (`apt-get update` takes about 6 s the first time).
+
+Private networks pass about 400,000 small frames a second between two VMs with 2 vCPUs. The sending guest's vCPU and libkrun's virtio-net worker are busy; the `omvm-lan` thread spends most of its time in `recvfrom` and `write`, one frame each, and macOS has no `recvmmsg`.
 
 ## Experiments not adopted
 
@@ -176,3 +215,4 @@ The Ubuntu base costs a little more than the Alpine base it replaced: `create` +
 | Lowering `read_ahead_kb` on the guest disks | About 78 ms slower; the write itself is slow |
 | 128 to 512 MiB of memory, or 2 vCPUs | No consistent gain; 2 vCPUs was slower |
 | Two threads for `MADV_POPULATE_WRITE`, `TCP_QUICKACK` | No gain |
+| libslirp instead of passt on Linux | In nested KVM, 2 GiB over TCP: guest to host 717 to 189 MB/s, host to guest through `-p` 285 to 195 MB/s, guest to host through `-p` 728 to 236 MB/s. Larger socket buffers made no difference |

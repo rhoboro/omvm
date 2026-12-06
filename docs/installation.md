@@ -4,12 +4,18 @@ English | [日本語](ja/installation.md)
 
 ## Platforms
 
-On both Linux and macOS, libkrun 1.19.8 or a later 1.x is supported.
+On both Linux and macOS, libkrun 1.19.8 or a later 1.x is supported, and gvproxy 0.9.1 is required. Install gvproxy into `~/.local/bin` from a clone of this repository. Root is not needed.
+
+```sh
+sh scripts/install-gvproxy.sh
+```
+
+omvm looks for gvproxy in `~/.local/bin`, then on `PATH`. The Homebrew formula does not install gvproxy.
 
 ### Linux
 
 ```sh
-sudo apt install e2fsprogs passt
+sudo apt install e2fsprogs
 ```
 
 If you lack permission for `/dev/kvm`, run `sudo usermod -aG kvm "$USER"` and log in again.
@@ -20,7 +26,7 @@ For an example that installs libkrun and libkrunfw on Ubuntu and builds from sou
 
 ### macOS
 
-Homebrew installs `omvm` and its dependencies, so you can skip [Build](#build).
+Requires macOS 14.2 or later on Apple silicon. Homebrew installs `omvm` and its dependencies, so you can skip [Build](#build).
 
 ```sh
 brew install rhoboro/tap/omvm
@@ -29,7 +35,7 @@ brew install rhoboro/tap/omvm
 To build from source, install only the dependencies.
 
 ```sh
-brew install libkrun libkrunfw e2fsprogs libslirp
+brew install libkrun libkrunfw e2fsprogs
 ```
 
 ## Build

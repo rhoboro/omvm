@@ -1,6 +1,9 @@
 //! Parses command-line arguments into typed options; has no other effects.
-use crate::config::{Config, cpus, gib, memory, port, port_number};
+use crate::config::{
+    Config, HostPort, PortMapping, action_timeout, cpus, gib, host_ports, memory, port_mappings,
+};
 use crate::disk::Disk;
+use crate::network::Subnet;
 use crate::{Result, err};
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -21,54 +24,42 @@ pub struct CreateOptions {
     pub storage_gib: u32,
     pub overlay_gib: Option<u32>,
     pub image: ImageChoice,
+    pub networks: Vec<String>,
 }
 
 impl CreateOptions {
-    /// `env` looks up an environment variable.
+    /// `env` looks up an environment variable, consulted only for what the flags leave out.
     pub fn parse(args: &mut Args, env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
-        let mut config = Config::default();
-        let (mut cpu, mut mem) = (None, None);
-        let (mut storage_gib, mut overlay_gib) = (DEFAULT_STORAGE_GIB, None);
-        let (mut image, mut no_image) = (None, false);
-        let (mut ssh_agent, mut no_ssh_agent) = (false, false);
-        let (mut actions, mut no_actions) = (false, false);
-        while let Some(flag) = args.next() {
-            let (opt, inline) = split_option(&flag);
-            let mut value = |label| args.option_value(inline, label);
-            match opt {
-                "-p" | "--port" => config.add_port(port(&value("HOST:GUEST")?)?)?,
-                "--cpu" => cpu = Some(cpus(&value("COUNT")?)?),
-                "--mem" => mem = Some(memory(&value("SIZE")?)?),
-                "--disk" => storage_gib = gib(&value("GiB")?)?,
-                "--overlay" => overlay_gib = Some(gib(&value("GiB")?)?),
-                "--image" => image = Some(value("IMAGE")?),
-                "--no-image" if inline.is_none() => no_image = true,
-                "--ssh-agent" if inline.is_none() => ssh_agent = true,
-                "--no-ssh-agent" if inline.is_none() => no_ssh_agent = true,
-                "--nested" if inline.is_none() => config.nested = true,
-                "--actions" if inline.is_none() => actions = true,
-                "--no-actions" if inline.is_none() => no_actions = true,
-                _ => return Err(err(format!("unknown create option {flag:?}"))),
-            }
-        }
-        let image = match (image, no_image) {
-            (Some(_), true) => {
-                return Err(err("--image and --no-image cannot be used together"));
-            }
+        let mut flags = Flags::parse(args, true)?;
+        let image = match (flags.image.take(), flags.no_image) {
+            (Some(_), true) => return Err(err("--image and --no-image cannot be used together")),
             (Some(name), false) => ImageChoice::Named(name),
             (None, true) => ImageChoice::None,
             (None, false) => ImageChoice::Default,
         };
-        config.cpu = cpu.map_or_else(|| env_or("OMVM_DEFAULT_CPU", &env, cpus, config.cpu), Ok)?;
-        config.mem =
-            mem.map_or_else(|| env_or("OMVM_DEFAULT_MEM", &env, memory, config.mem), Ok)?;
-        config.ssh_agent = switch("ssh-agent", ssh_agent, no_ssh_agent, &env)?;
-        config.actions = switch("actions", actions, no_actions, &env)?;
+        let mut config = Config {
+            nested: flags.nested,
+            ..Config::default()
+        };
+        if flags.cpu.is_none() {
+            config.cpu = env_or("OMVM_DEFAULT_CPU", &env, cpus, config.cpu)?;
+        }
+        if flags.mem.is_none() {
+            config.mem = env_or("OMVM_DEFAULT_MEM", &env, memory, config.mem)?;
+        }
+        if flags.ssh_agent.is_none() {
+            config.ssh_agent = env_switch("OMVM_SSH_AGENT", &env)?;
+        }
+        if flags.actions.is_none() {
+            config.actions = env_switch("OMVM_ACTIONS", &env)?;
+        }
+        flags.apply(&mut config)?;
         Ok(Self {
             config,
-            storage_gib,
-            overlay_gib,
+            storage_gib: flags.storage_gib.unwrap_or(DEFAULT_STORAGE_GIB),
+            overlay_gib: flags.overlay_gib,
             image,
+            networks: flags.networks,
         })
     }
 }
@@ -85,63 +76,97 @@ fn env_or<T>(
     })
 }
 
-/// The `--NAME` / `--no-NAME` pair, otherwise `OMVM_NAME` (1 or 0, off when unset).
-fn switch(name: &str, on: bool, off: bool, env: impl Fn(&str) -> Option<OsString>) -> Result<bool> {
-    let key = format!("OMVM_{}", name.to_uppercase().replace('-', "_"));
-    match (on, off) {
-        (true, true) => Err(err(format!(
-            "--{name} and --no-{name} cannot be used together"
-        ))),
-        (true, false) => Ok(true),
-        (false, true) => Ok(false),
-        (false, false) => match env(&key).as_deref().map(|v| v.to_str()) {
-            None | Some(Some("" | "0")) => Ok(false),
-            Some(Some("1")) => Ok(true),
-            _ => Err(err(format!("{key} must be 1 or 0"))),
-        },
+/// `OMVM_...` as a switch: 1 or 0, off when unset or empty.
+fn env_switch(key: &str, env: impl Fn(&str) -> Option<OsString>) -> Result<bool> {
+    match env(key).as_deref().map(|v| v.to_str()) {
+        None | Some(Some("" | "0")) => Ok(false),
+        Some(Some("1")) => Ok(true),
+        _ => Err(err(format!("{key} must be 1 or 0"))),
     }
 }
 
-/// Changes to a VM; None or empty keeps the current value.
+/// The flags of `update`, and of `create`, which adds `--nested` and the image.
+/// None or empty keeps the current value.
 #[derive(Default)]
-pub struct UpdateOptions {
+pub struct Flags {
     cpu: Option<u8>,
     mem: Option<u32>,
     storage_gib: Option<u32>,
     overlay_gib: Option<u32>,
-    added_ports: Vec<(u16, u16)>,
-    removed_ports: Vec<u16>,
+    added_ports: Vec<PortMapping>,
+    removed_ports: Vec<HostPort>,
     ssh_agent: Option<bool>,
+    actions: Option<bool>,
+    action_timeout: Option<u32>,
+    nested: bool,
+    image: Option<String>,
+    no_image: bool,
+    networks: Vec<String>,
+    no_network: bool,
 }
 
-impl UpdateOptions {
-    pub fn parse(args: &mut Args) -> Result<Self> {
+impl Flags {
+    pub fn parse_update(args: &mut Args) -> Result<Self> {
         if args.peek().is_none() {
             return Err(err(
-                "update requires --cpu, --mem, --disk, --overlay, -p, --remove-port, --ssh-agent, or --no-ssh-agent",
+                "update requires --cpu, --mem, --disk, --overlay, -p, --remove-port, --ssh-agent, --no-ssh-agent, --actions, --no-actions, --action-timeout, --network, or --no-network",
             ));
         }
-        let mut options = Self::default();
-        let (mut ssh_agent, mut no_ssh_agent) = (false, false);
+        Self::parse(args, false)
+    }
+
+    fn parse(args: &mut Args, create: bool) -> Result<Self> {
+        let mut flags = Self::default();
         while let Some(flag) = args.next() {
             let (opt, inline) = split_option(&flag);
+            let switch = inline.is_none();
             let mut value = |label| args.option_value(inline, label);
             match opt {
-                "--cpu" => options.cpu = Some(cpus(&value("COUNT")?)?),
-                "--mem" => options.mem = Some(memory(&value("SIZE")?)?),
-                "--overlay" => options.overlay_gib = Some(gib(&value("GiB")?)?),
-                "--disk" => options.storage_gib = Some(gib(&value("GiB")?)?),
-                "-p" | "--port" => options.added_ports.push(port(&value("HOST:GUEST")?)?),
-                "--remove-port" => options.removed_ports.push(port_number(&value("HOST")?)?),
-                "--ssh-agent" if inline.is_none() => ssh_agent = true,
-                "--no-ssh-agent" if inline.is_none() => no_ssh_agent = true,
-                _ => return Err(err(format!("unknown update option {flag:?}"))),
+                "--cpu" => flags.cpu = Some(cpus(&value("COUNT")?)?),
+                "--mem" => flags.mem = Some(memory(&value("SIZE")?)?),
+                "--disk" => flags.storage_gib = Some(gib(&value("GiB")?)?),
+                "--overlay" => flags.overlay_gib = Some(gib(&value("GiB")?)?),
+                "-p" | "--port" => flags
+                    .added_ports
+                    .extend(port_mappings(&value("HOST[-END]:GUEST[-END][/tcp|/udp]")?)?),
+                "--action-timeout" => {
+                    flags.action_timeout = Some(action_timeout(&value("SECONDS")?)?);
+                }
+                "--ssh-agent" if switch => set(&mut flags.ssh_agent, true, "ssh-agent")?,
+                "--no-ssh-agent" if switch => set(&mut flags.ssh_agent, false, "ssh-agent")?,
+                "--actions" if switch => set(&mut flags.actions, true, "actions")?,
+                "--no-actions" if switch => set(&mut flags.actions, false, "actions")?,
+                "--network" => {
+                    let net = value("NETWORK")?;
+                    if flags.networks.contains(&net) {
+                        return Err(err(format!("network {net} is given twice")));
+                    }
+                    flags.networks.push(net);
+                }
+                "--no-network" if !create && switch => flags.no_network = true,
+                "--remove-port" if !create => {
+                    flags
+                        .removed_ports
+                        .extend(host_ports(&value("HOST[-END][/tcp|/udp]")?)?);
+                }
+                "--nested" if create && switch => flags.nested = true,
+                "--image" if create => flags.image = Some(value("IMAGE")?),
+                "--no-image" if create && switch => flags.no_image = true,
+                _ => {
+                    let command = if create { "create" } else { "update" };
+                    return Err(err(format!("unknown {command} option {flag:?}")));
+                }
             }
         }
-        if ssh_agent || no_ssh_agent {
-            options.ssh_agent = Some(switch("ssh-agent", ssh_agent, no_ssh_agent, |_| None)?);
+        if flags.no_network && !flags.networks.is_empty() {
+            return Err(err("--network and --no-network cannot be used together"));
         }
-        Ok(options)
+        Ok(flags)
+    }
+
+    /// The networks the VM is to be on, or None to keep them.
+    pub fn networks(&self) -> Option<&[String]> {
+        (self.no_network || !self.networks.is_empty()).then_some(&self.networks)
     }
 
     /// The disks to resize and their new sizes in GiB.
@@ -159,15 +184,21 @@ impl UpdateOptions {
         config.cpu = self.cpu.unwrap_or(config.cpu);
         config.mem = self.mem.unwrap_or(config.mem);
         config.ssh_agent = self.ssh_agent.unwrap_or(config.ssh_agent);
-        // Removals first, so a mapping can be replaced in one command.
-        for &host in &self.removed_ports {
-            config.remove_port(host)?;
-        }
-        for &port in &self.added_ports {
-            config.add_port(port)?;
-        }
-        Ok(())
+        config.actions = self.actions.unwrap_or(config.actions);
+        config.action_timeout = self.action_timeout.unwrap_or(config.action_timeout);
+        config.change_ports(&self.removed_ports, &self.added_ports)
     }
+}
+
+/// Sets the `--NAME` / `--no-NAME` pair, which cannot be used together.
+fn set(switch: &mut Option<bool>, on: bool, name: &str) -> Result<()> {
+    if *switch == Some(!on) {
+        return Err(err(format!(
+            "--{name} and --no-{name} cannot be used together"
+        )));
+    }
+    *switch = Some(on);
+    Ok(())
 }
 
 #[derive(Debug, PartialEq)]
@@ -193,6 +224,45 @@ impl ImageCommand {
             other => {
                 return Err(err(format!(
                     "unknown image command {other:?}; see omvm --help"
+                )));
+            }
+        };
+        args.end()?;
+        Ok(command)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum NetworkCommand {
+    Create {
+        name: String,
+        subnet: Option<Subnet>,
+    },
+    List,
+    Inspect(String),
+    Delete(String),
+}
+
+impl NetworkCommand {
+    pub fn parse(args: &mut Args) -> Result<Self> {
+        let command = match args.required("network command")?.as_str() {
+            "create" => {
+                let name = args.required("NAME")?;
+                let subnet = match args.next() {
+                    None => None,
+                    Some(flag) => match split_option(&flag) {
+                        ("--subnet", inline) => Some(args.option_value(inline, "CIDR")?.parse()?),
+                        _ => return Err(err(format!("unknown network create option {flag:?}"))),
+                    },
+                };
+                Self::Create { name, subnet }
+            }
+            "list" => Self::List,
+            "inspect" => Self::Inspect(args.required("NAME")?),
+            "delete" => Self::Delete(args.required("NAME")?),
+            other => {
+                return Err(err(format!(
+                    "unknown network command {other:?}; see omvm --help"
                 )));
             }
         };
@@ -281,8 +351,13 @@ mod tests {
         })
     }
 
-    fn update(line: &str) -> Result<UpdateOptions> {
-        UpdateOptions::parse(&mut args(line))
+    fn update(line: &str) -> Result<Flags> {
+        Flags::parse_update(&mut args(line))
+    }
+
+    /// Applies the `update` flags in `line` to `config`.
+    fn apply(line: &str, config: &mut Config) -> Result<()> {
+        update(line)?.apply(config)
     }
 
     #[test]
@@ -292,15 +367,17 @@ mod tests {
         assert_eq!((options.storage_gib, options.overlay_gib), (10, None));
         assert_eq!(options.image, ImageChoice::Default);
 
-        let line = "--cpu=2 --mem 1G --disk 3 --overlay=4 -p 80:81 --port 82:83 --image dev --nested --actions";
+        let line = "--cpu=2 --mem 1G --disk 3 --overlay=4 -p 80:81 --port 80:83/udp --image dev --nested --actions";
         let options = create(line, &[]).unwrap();
         assert_eq!((options.config.cpu, options.config.mem), (2, 1024));
-        assert_eq!(options.config.ports, [(80, 81), (82, 83)]);
+        assert_eq!(options.config.ports_text(), "80:81,80:83/udp");
         assert!(options.config.nested);
         assert!(options.config.actions);
         assert_eq!((options.storage_gib, options.overlay_gib), (3, Some(4)));
         assert_eq!(options.image, ImageChoice::Named("dev".into()));
         assert_eq!(create("--no-image", &[]).unwrap().image, ImageChoice::None);
+        let options = create("--network a --network=b", &[]).unwrap();
+        assert_eq!(options.networks, ["a", "b"]);
 
         for bad in [
             "--cpu",
@@ -311,6 +388,9 @@ mod tests {
             "--nested=on",
             "--actions=on",
             "--image dev --no-image",
+            "--network",
+            "--network a --network a",
+            "--no-network",
             "--bogus",
         ] {
             assert!(create(bad, &[]).is_err(), "{bad}");
@@ -354,30 +434,51 @@ mod tests {
     }
 
     #[test]
+    fn action_timeout_is_opt_in_and_can_be_cleared() {
+        let mut config = create("--actions", &[]).unwrap().config;
+        assert_eq!(config.action_timeout, 0);
+        let configured = create("--actions --action-timeout=90", &[]).unwrap().config;
+        assert_eq!(
+            Config::parse(&configured.text()).unwrap().action_timeout,
+            90
+        );
+        apply("--action-timeout 90", &mut config).unwrap();
+        assert_eq!(config.action_timeout, 90);
+        apply("--action-timeout 0", &mut config).unwrap();
+        assert!(!config.text().contains("action-timeout"));
+        for flags in [
+            "--action-timeout",
+            "--action-timeout=abc",
+            "--action-timeout=-1",
+            "--action-timeout=4294967296",
+        ] {
+            assert!(create(flags, &[]).is_err());
+            assert!(update(flags).is_err());
+        }
+    }
+
+    #[test]
     fn update_changes_only_what_is_given() {
-        let mut config = Config::default();
-        config.add_port((80, 1)).unwrap();
+        let mut config = create("-p 80:1", &[]).unwrap().config;
         let options = update("-p 80:2 --remove-port 80 --cpu 2 --disk 5").unwrap();
         options.apply(&mut config).unwrap();
         assert_eq!((config.cpu, config.mem), (2, Config::default().mem));
-        assert_eq!(config.ports, [(80, 2)]);
+        assert_eq!(config.ports_text(), "80:2");
         assert_eq!((options.storage_gib, options.overlay_gib), (Some(5), None));
-        assert!(
-            update("--remove-port 81")
-                .unwrap()
-                .apply(&mut config)
-                .is_err()
-        );
-        assert!(update("-p 80:3").unwrap().apply(&mut config).is_err());
-        update("--ssh-agent").unwrap().apply(&mut config).unwrap();
+        assert!(apply("--remove-port 81", &mut config).is_err());
+        assert!(apply("-p 80:3", &mut config).is_err());
+        apply("--ssh-agent", &mut config).unwrap();
         assert!(config.ssh_agent);
-        update("--cpu 1").unwrap().apply(&mut config).unwrap();
+        apply("--cpu 1", &mut config).unwrap();
         assert!(config.ssh_agent);
-        update("--no-ssh-agent")
-            .unwrap()
-            .apply(&mut config)
-            .unwrap();
+        apply("--no-ssh-agent", &mut config).unwrap();
         assert!(!config.ssh_agent);
+        apply("--actions", &mut config).unwrap();
+        assert!(config.actions && !config.ssh_agent);
+        apply("--ssh-agent", &mut config).unwrap();
+        assert!(config.actions);
+        apply("--no-actions", &mut config).unwrap();
+        assert!(!config.actions && config.ssh_agent);
         for bad in [
             "",
             "--cpu 0",
@@ -385,8 +486,137 @@ mod tests {
             "--remove-port x",
             "--ssh-agent=on",
             "--ssh-agent --no-ssh-agent",
+            "--actions=on",
+            "--no-actions=off",
+            "--actions --no-actions",
         ] {
             assert!(update(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn update_removes_only_the_selected_protocol() {
+        let mut config = create("-p 80:81/tcp -p 80:82/udp", &[]).unwrap().config;
+        apply("--remove-port=80/udp -p 80:83/udp", &mut config).unwrap();
+        assert_eq!(config.ports_text(), "80:81,80:83/udp");
+        apply("--remove-port 80", &mut config).unwrap();
+        assert_eq!(config.ports_text(), "80:83/udp");
+        assert!(apply("--remove-port 80/tcp", &mut config).is_err());
+        assert!(update("--remove-port 80/sctp").is_err());
+    }
+
+    #[test]
+    fn create_port_ranges() {
+        let config = create("-p 5000:80 -p 5000-5002:6000-6002/udp", &[])
+            .unwrap()
+            .config;
+        let before = config.text();
+        assert_eq!(
+            config.ports_text(),
+            "5000:80,5000:6000/udp,5001:6001/udp,5002:6002/udp"
+        );
+        assert_eq!(Config::parse(&before).unwrap().text(), before);
+    }
+
+    #[test]
+    fn update_port_ranges_are_atomic_on_error() {
+        let mut config = create("-p 5000:80 -p 5000-5002:6000-6002/udp", &[])
+            .unwrap()
+            .config;
+        let before = config.text();
+        assert!(apply("--remove-port 5000-5003/udp", &mut config).is_err());
+        assert!(
+            apply(
+                "--remove-port 5000/udp -p 4999-5001:6099-6101/udp",
+                &mut config
+            )
+            .is_err()
+        );
+        assert_eq!(config.text(), before);
+    }
+
+    #[test]
+    fn update_port_ranges_can_be_replaced() {
+        let mut config = create("-p 5000:80 -p 5000-5002:6000-6002/udp", &[])
+            .unwrap()
+            .config;
+        apply(
+            "--remove-port 5000-5002/udp -p 5010-5012:6010-6012/udp",
+            &mut config,
+        )
+        .unwrap();
+        assert_eq!(
+            config.ports_text(),
+            "5000:80,5010:6010/udp,5011:6011/udp,5012:6012/udp"
+        );
+    }
+
+    #[test]
+    fn create_accepts_inline_port_ranges() {
+        assert_eq!(
+            create("--port=5000-5001:8000-8001", &[])
+                .unwrap()
+                .config
+                .ports_text(),
+            "5000:8000,5001:8001"
+        );
+    }
+
+    #[test]
+    fn network_changes_replace_the_list_or_keep_it() {
+        assert_eq!(update("--cpu 2").unwrap().networks(), None);
+        let names = ["a".to_owned(), "b".to_owned()];
+        assert_eq!(
+            update("--network a --network b").unwrap().networks(),
+            Some(&names[..])
+        );
+        assert_eq!(update("--no-network").unwrap().networks(), Some(&[][..]));
+        for bad in [
+            "--network a --no-network",
+            "--network a --network a",
+            "--no-network=x",
+        ] {
+            assert!(update(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn network_commands() {
+        let parse = |line| NetworkCommand::parse(&mut args(line));
+        let create = |name: &str, subnet: Option<&str>| NetworkCommand::Create {
+            name: name.into(),
+            subnet: subnet.map(|s| s.parse().unwrap()),
+        };
+        assert_eq!(parse("create n").unwrap(), create("n", None));
+        let subnet = Some("192.168.5.0/24");
+        assert_eq!(
+            parse("create n --subnet 192.168.5.0/24").unwrap(),
+            create("n", subnet)
+        );
+        assert_eq!(
+            parse("create n --subnet=192.168.5.0/24").unwrap(),
+            create("n", subnet)
+        );
+        assert_eq!(parse("list").unwrap(), NetworkCommand::List);
+        assert_eq!(
+            parse("inspect n").unwrap(),
+            NetworkCommand::Inspect("n".into())
+        );
+        assert_eq!(
+            parse("delete n").unwrap(),
+            NetworkCommand::Delete("n".into())
+        );
+        for bad in [
+            "",
+            "create",
+            "create n --subnet",
+            "create n --subnet x",
+            "create n --bogus",
+            "list x",
+            "delete",
+            "bogus",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 

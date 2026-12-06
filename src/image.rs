@@ -1,5 +1,9 @@
 //! Saved VM systems (root and overlay) that new VMs can start from.
-use crate::{Result, atomic_dir, base, err, name, runtime, vm};
+use crate::{
+    Result, atomic_dir, base, err, lifecycle,
+    lock::{LifecycleGuard, StateGuard},
+    name, vm,
+};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -24,12 +28,12 @@ fn existing(state: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// An existing image to create a VM from.
-pub fn find(state: &Path, name: &str) -> Result<PathBuf> {
+pub fn find(state: &Path, name: &str, _shared: &StateGuard) -> Result<PathBuf> {
     compatible(existing(state, name)?, name)
 }
 
 /// The image `create` uses unless told otherwise, if it exists.
-pub fn find_default(state: &Path) -> Result<Option<PathBuf>> {
+pub fn find_default(state: &Path, _shared: &StateGuard) -> Result<Option<PathBuf>> {
     let path = path(state, DEFAULT)?;
     if !path.is_dir() {
         return Ok(None);
@@ -49,12 +53,19 @@ fn compatible(path: PathBuf, name: &str) -> Result<PathBuf> {
 }
 
 /// Copy a VM's system, freezing its overlay disk if it is running.
-/// The caller holds the VM's lifecycle lock.
-pub fn save(state: &Path, vm: &vm::Vm, name: &str) -> Result<()> {
+pub fn save(
+    state: &Path,
+    vm: &vm::Vm,
+    name: &str,
+    guard: &LifecycleGuard,
+    shared: &StateGuard,
+) -> Result<()> {
     let dest = path(state, name)?;
     if dest.exists() {
         return Err(err(format!("image {name} already exists")));
     }
+    // The image records the current format, so its VM must have it too.
+    vm.config()?;
     let running = vm.running()?;
     // The image would lack the provisioned marker and hold a half-provisioned system.
     if running && vm.provisioning()? {
@@ -64,12 +75,12 @@ pub fn save(state: &Path, vm: &vm::Vm, name: &str) -> Result<()> {
         .mode(0o700)
         .recursive(true)
         .create(dir(state))?;
-    atomic_dir::publish(&dest, |staged| {
+    atomic_dir::publish(&dest, shared, |staged| {
         // The lifecycle lock keeps the base unchanged; only the overlay needs a freeze.
-        base::copy(&vm.dir, staged)?;
-        let copy = || vm::copy_overlay(&vm.dir, staged);
+        base::copy(&vm.dir(), staged)?;
+        let copy = || vm::copy_overlay(&vm.dir(), staged);
         if running {
-            runtime::while_frozen(vm, copy)?;
+            lifecycle::while_frozen(vm, guard, copy)?;
         } else {
             copy()?;
         }
@@ -77,19 +88,19 @@ pub fn save(state: &Path, vm: &vm::Vm, name: &str) -> Result<()> {
     })
 }
 
-/// Saved image names; the caller holds the state lock.
-pub fn names(state: &Path) -> Result<Vec<String>> {
+/// Saved image names.
+pub fn names(state: &Path, _shared: &StateGuard) -> Result<Vec<String>> {
     name::list(&dir(state), |_| true)
 }
 
 /// Also removes images of other formats, which `find` rejects.
-pub fn remove(state: &Path, name: &str) -> Result<()> {
+pub fn remove(state: &Path, name: &str, _shared: &StateGuard) -> Result<()> {
     atomic_dir::remove(&existing(state, name)?)
 }
 
-pub fn remove_all(state: &Path) -> Result<()> {
-    for name in names(state)? {
-        remove(state, &name)?;
+pub fn remove_all(state: &Path, shared: &StateGuard) -> Result<()> {
+    for name in names(state, shared)? {
+        remove(state, &name, shared)?;
         println!("{name}");
     }
     Ok(())
@@ -98,16 +109,36 @@ pub fn remove_all(state: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lock;
+
+    #[test]
+    fn vms_in_other_formats_are_not_saved() {
+        let vm = vm::scratch("image-format");
+        let state = vm.state();
+        fs::create_dir(state.join(lock::DIR)).unwrap();
+        fs::write(vm.dir().join("config"), "omvm-0\n").unwrap();
+        let guard = lock::lifecycle(state, vm.name()).unwrap();
+        let shared = lock::state(state).unwrap();
+        let e = save(state, &vm, "img", &guard, &shared).err().unwrap();
+        assert!(
+            e.to_string().contains("unsupported VM configuration"),
+            "{e}"
+        );
+        assert!(!dir(state).exists());
+        fs::remove_dir_all(state).unwrap();
+    }
 
     #[test]
     fn incompatible_images_can_be_removed() {
         let state = crate::scratch("image-remove");
+        fs::create_dir(state.join(lock::DIR)).unwrap();
         fs::create_dir_all(dir(&state).join("old")).unwrap();
         fs::write(dir(&state).join("old/format"), "omvm-0").unwrap();
-        assert!(find(&state, "old").is_err());
-        remove_all(&state).unwrap();
-        assert!(names(&state).unwrap().is_empty());
-        assert!(remove(&state, "old").is_err());
+        let shared = lock::state(&state).unwrap();
+        assert!(find(&state, "old", &shared).is_err());
+        remove_all(&state, &shared).unwrap();
+        assert!(names(&state, &shared).unwrap().is_empty());
+        assert!(remove(&state, "old", &shared).is_err());
         fs::remove_dir_all(&state).unwrap();
     }
 }
