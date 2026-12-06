@@ -125,12 +125,7 @@ fn spawn(
     fs::write(&config, configuration(ports, subnet))?;
     write_token(&token)?;
 
-    // SSH ProxyCommand can be invoked by a GUI with no user-local bin directory
-    // on PATH. Prefer the pinned copy from omvm's installer when it exists.
-    let installed = env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local/bin/gvproxy"))
-        .filter(|path| path.is_file());
-    let mut command = Command::new(installed.unwrap_or_else(|| PathBuf::from("gvproxy")));
+    let mut command = Command::new(program());
     command
         .arg("-config")
         .arg(config)
@@ -159,6 +154,20 @@ fn spawn(
             "start gvproxy (install with scripts/install-gvproxy.sh or put gvproxy on PATH): {e}"
         ))
     })?))
+}
+
+/// SSH ProxyCommand can be invoked by a GUI with no user-local bin directory
+/// on PATH. Prefer the pinned copy from omvm's installer, then the one the
+/// Homebrew formula installs, when they exist.
+fn program() -> PathBuf {
+    let installed = env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/gvproxy"));
+    let homebrew =
+        cfg!(target_os = "macos").then(|| Path::new(crate::HOMEBREW).join("omvm/libexec/gvproxy"));
+    installed
+        .into_iter()
+        .chain(homebrew)
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("gvproxy"))
 }
 
 fn write_token(path: &Path) -> io::Result<()> {
