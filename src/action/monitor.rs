@@ -1,12 +1,12 @@
 //! Short-lived owner of one action. No VM or libkrun state lives here.
-use crate::{Result, err, ssh, sys};
+use crate::{Result, err, sys};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,13 @@ pub(super) fn reset_sigchld() -> io::Result<()> {
 /// libkrun can leave non-CLOEXEC VM disks and sockets in the worker. Close any
 /// inherited descriptors here, before starting threads or launching the script.
 fn close_inherited_fds() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: closes only descriptors >= 3 in this single-threaded helper before spawning.
+        if unsafe { libc::syscall(libc::SYS_close_range, 3usize, u32::MAX as usize, 0usize) } == 0 {
+            return Ok(());
+        }
+    }
     #[cfg(target_os = "linux")]
     let directory = "/proc/self/fd";
     #[cfg(target_os = "macos")]
@@ -56,8 +63,8 @@ pub fn run(input_len: usize, timeout: u32, path: &Path, args: Vec<OsString>) -> 
         return Err(err("invalid action input length"));
     }
     close_inherited_fds()?;
-    // SAFETY: this internal command owns fd 0, the inherited control socket.
-    let mut control = unsafe { UnixStream::from_raw_fd(0) };
+    // A copy of stdin, the control socket: taking over fd 0 itself would need unsafe.
+    let mut control = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let mut input = vec![0; input_len];
     match control.read_exact(&mut input) {
         Ok(()) => (),
@@ -76,7 +83,11 @@ pub fn run(input_len: usize, timeout: u32, path: &Path, args: Vec<OsString>) -> 
     let mut command = Command::new(path);
     command
         .args(args)
-        .stdin(Stdio::piped())
+        .stdin(if input.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     // The main script leads its own group. It and its descendants can still leave
@@ -96,17 +107,9 @@ pub fn run(input_len: usize, timeout: u32, path: &Path, args: Vec<OsString>) -> 
         result
     });
     let end = match &observed {
-        Ok(_) => {
-            let mut stdin = child.stdin.take().expect("piped stdin");
-            // The script can exit early or leave stdin open in a daemon. Do not
-            // wait for the writer; this helper's exit closes it in either case.
-            let writer = thread::Builder::new().spawn(move || stdin.write_all(&input));
-            match writer {
-                Ok(_) => wait_for_end(control.as_fd(), finished.as_fd(), deadline),
-                Err(e) => Err(e),
-            }
-        }
-        Err(e) => Err(io::Error::from(e.kind())),
+        Ok(_) => feed(child.stdin.take(), input)
+            .and_then(|()| wait_for_end(control.as_fd(), finished.as_fd(), deadline)),
+        Err(e) => Err(e.kind().into()),
     };
     if !matches!(end, Ok(End::Exited)) {
         signal_group(pid, libc::SIGTERM);
@@ -123,14 +126,21 @@ pub fn run(input_len: usize, timeout: u32, path: &Path, args: Vec<OsString>) -> 
     };
     let status = child.wait();
     observation?;
-    let end = end?;
-    let status = status?;
-    let code = match end {
-        End::Exited => ssh::status_code(status),
+    let (end, status) = (end?, status?);
+    Ok(match end {
+        End::Exited => sys::status_code(status),
         End::Cancelled => CANCELLED,
         End::TimedOut => TIMED_OUT,
-    };
-    Ok(code)
+    })
+}
+
+/// The script can exit early or leave stdin open in a daemon. Do not wait for the
+/// writer; this helper's exit closes it in either case.
+fn feed(stdin: Option<ChildStdin>, input: Vec<u8>) -> io::Result<()> {
+    if let Some(mut stdin) = stdin {
+        thread::Builder::new().spawn(move || stdin.write_all(&input))?;
+    }
+    Ok(())
 }
 
 /// Returns once the script exits, leaving it unreaped. Orphans the script leaves
@@ -150,7 +160,7 @@ fn observe_exit(pid: libc::pid_t) -> io::Result<()> {
     }
 }
 
-fn signal_group(pid: libc::pid_t, signal: libc::c_int) {
+pub(super) fn signal_group(pid: libc::pid_t, signal: libc::c_int) {
     // The script can move itself to another group in this session, so it is also
     // signalled by its ID, which stays reserved while it is unreaped.
     // SAFETY: kill has no memory preconditions; pid is our unreaped child.

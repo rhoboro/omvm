@@ -1,4 +1,6 @@
 use crate::{FORMAT, Result, err};
+use omvm_nat::Protocol;
+pub use omvm_nat::{HostPort, PortMapping};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::ops::RangeInclusive;
@@ -6,56 +8,12 @@ use std::ops::RangeInclusive;
 const MIN_MEMORY_MIB: u32 = 256;
 const MAX_PORT_RANGE: usize = 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Protocol {
-    Tcp,
-    Udp,
-}
-
-impl Protocol {
-    fn suffix(self) -> &'static str {
-        match self {
-            Self::Tcp => "",
-            Self::Udp => "/udp",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct HostPort {
-    pub number: u16,
-    pub protocol: Protocol,
-}
-
-impl std::fmt::Display for HostPort {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}{}", self.number, self.protocol.suffix())
-    }
-}
-
-/// A port on host 127.0.0.1 that forwards to a port in the guest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PortMapping {
-    pub host: HostPort,
-    pub guest: u16,
-}
-
-impl std::fmt::Display for PortMapping {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}:{}{}",
-            self.host.number,
-            self.guest,
-            self.host.protocol.suffix()
-        )
-    }
-}
-
+#[derive(Clone, PartialEq)]
 pub struct Config {
     pub cpu: u8,
     pub mem: u32,
     pub ports: Vec<PortMapping>,
+    pub nat: bool,
     pub ssh_agent: bool,
     /// Lets the guest run the user's host actions (see `action`).
     pub actions: bool,
@@ -71,6 +29,7 @@ impl Default for Config {
             cpu: 1,
             mem: 1024,
             ports: vec![],
+            nat: true,
             ssh_agent: false,
             actions: false,
             action_timeout: 0,
@@ -80,7 +39,12 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn change_ports(&mut self, removed: &[HostPort], added: &[PortMapping]) -> Result<()> {
+    pub fn change_nat(
+        &mut self,
+        nat: bool,
+        removed: &[HostPort],
+        added: &[PortMapping],
+    ) -> Result<()> {
         let mut mapped: HashSet<_> = self.ports.iter().map(|p| p.host).collect();
         for host in removed {
             if !mapped.remove(host) {
@@ -99,6 +63,10 @@ impl Config {
             }
             ports.push(*port);
         }
+        if !nat && !ports.is_empty() {
+            return Err(err("port mappings require NAT"));
+        }
+        self.nat = nat;
         self.ports = ports;
         Ok(())
     }
@@ -118,6 +86,7 @@ impl Config {
                 "cpu" => c.cpu = cpus(v)?,
                 "mem" => c.mem = memory_mib(v.parse()?)?,
                 "port" => ports.extend(port_mappings(v)?),
+                "nat" if v == "off" => c.nat = false,
                 "ssh-agent" if v == "on" => c.ssh_agent = true,
                 "actions" if v == "on" => c.actions = true,
                 "action-timeout" => c.action_timeout = action_timeout(v)?,
@@ -125,7 +94,7 @@ impl Config {
                 _ => return Err(err("unknown VM configuration field")),
             }
         }
-        c.change_ports(&[], &ports)?;
+        c.change_nat(c.nat, &[], &ports)?;
         Ok(c)
     }
 
@@ -136,6 +105,9 @@ impl Config {
 
     pub fn text(&self) -> String {
         let mut text = format!("{FORMAT}\ncpu\t{}\nmem\t{}\n", self.cpu, self.mem);
+        if !self.nat {
+            text.push_str("nat\toff\n");
+        }
         if self.ssh_agent {
             text.push_str("ssh-agent\ton\n");
         }
@@ -268,13 +240,14 @@ mod tests {
         let mut c = Config::default();
         let minimal = Config::parse("omvm-1\nmem\t768\n").unwrap();
         assert_eq!(minimal.cpu, 1);
+        assert!(minimal.nat);
         assert!(!minimal.ssh_agent && !minimal.nested && !minimal.actions);
         assert_eq!(minimal.text(), "omvm-1\ncpu\t1\nmem\t768\n");
         c.cpu = 2;
         c.ssh_agent = true;
         c.nested = true;
         c.actions = true;
-        c.change_ports(&[], &[mapping("2222:22"), mapping("2222:53/udp")])
+        c.change_nat(true, &[], &[mapping("2222:22"), mapping("2222:53/udp")])
             .unwrap();
         let text = c.text();
         let parsed = Config::parse(&text).unwrap();
@@ -282,6 +255,21 @@ mod tests {
         assert_eq!(parsed.cpu, 2);
         assert_eq!(parsed.ports, c.ports);
         assert_eq!(parsed.text(), text);
+    }
+
+    #[test]
+    fn nat_off_round_trip() {
+        let c = Config {
+            nat: false,
+            ..Config::default()
+        };
+        let text = c.text();
+        assert!(text.contains("\nnat\toff\n"));
+        let loaded = Config::parse(&text).unwrap();
+        assert!(!loaded.nat);
+        assert_eq!(loaded.text(), text);
+        assert!(Config::parse(&format!("{text}port\t2222:22\n")).is_err());
+        assert!(Config::parse("omvm-1\nnat\tbogus\n").is_err());
     }
 
     #[test]
@@ -355,10 +343,10 @@ mod tests {
             assert!(host_ports(bad).is_err(), "{bad}");
         }
         let mut c = Config::default();
-        c.change_ports(&[], &[mapping("12345:80"), mapping("12345:53/udp")])
+        c.change_nat(true, &[], &[mapping("12345:80"), mapping("12345:53/udp")])
             .unwrap();
-        assert!(c.change_ports(&[], &[mapping("12345:54/udp")]).is_err());
-        assert!(c.change_ports(&[], &[mapping("12345:81/tcp")]).is_err());
+        assert!(c.change_nat(true, &[], &[mapping("12345:54/udp")]).is_err());
+        assert!(c.change_nat(true, &[], &[mapping("12345:81/tcp")]).is_err());
     }
 
     #[test]

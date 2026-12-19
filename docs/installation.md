@@ -4,13 +4,7 @@ English | [日本語](ja/installation.md)
 
 ## Platforms
 
-On both Linux and macOS, libkrun 1.19.8 or a later 1.x is supported, and gvproxy 0.9.1 is required. The Homebrew formula installs gvproxy. Otherwise, install it into `~/.local/bin` from a clone of this repository. Root is not needed.
-
-```sh
-sh scripts/install-gvproxy.sh
-```
-
-omvm looks for gvproxy in `~/.local/bin`, then in `/opt/homebrew/opt/omvm/libexec` on macOS, then on `PATH`.
+On both Linux and macOS, libkrun 1.19.8 or a later 1.x is supported. NAT is provided by omvm; no separate NAT executable is required.
 
 ### Linux
 

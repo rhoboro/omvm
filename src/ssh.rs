@@ -1,28 +1,75 @@
 //! The host's SSH access to a guest: the generated client config, the OpenSSH commands
 //! that use it, and the proxy to the VM's socket.
-use crate::{Result, base, err, lifecycle, sys, vm::Vm};
+use crate::vm::{self, Vm};
+use crate::{Result, base, err, file, lock, sys};
+use std::convert::Infallible;
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::num::NonZeroU16;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::Command;
 use std::thread;
+use std::time::Duration;
+
+/// A connection to the guest's sshd and the first data it sent.
+pub struct Ready {
+    stream: UnixStream,
+    first: Vec<u8>,
+}
+
+/// Connects to `socket` and waits for the guest's sshd to send something. None if the
+/// socket refuses or the connection ends first: the VM is stopped or still booting.
+/// Waits for as long as the guest's relay retries sshd.
+pub fn connect_ready(socket: &Path) -> Option<Ready> {
+    let mut stream = UnixStream::connect(socket).ok()?;
+    let mut first = vec![0; RELAY_CHUNK];
+    let n = stream.read(&mut first).ok().filter(|&n| n > 0)?;
+    first.truncate(n);
+    Some(Ready { stream, first })
+}
 
 /// Relays stdio to the guest's sshd.
 pub fn relay_guest(socket: &Path) -> Result<()> {
+    relay_ready(connect(socket)?)
+}
+
+/// `relay_guest` that connects only while `worker` runs the VM.
+pub fn relay_worker(socket: &Path, worker: libc::pid_t) -> Result<()> {
+    let dir = socket.parent().ok_or_else(|| err("missing VM directory"))?;
+    let vm = Vm::load_dir(dir)?;
+    // Check and connect under the same lock, so a different boot cannot take over the socket.
+    let guard = lock::lifecycle(vm.state(), vm.name())?;
+    if !vm.running()? || vm.worker_pid()? != worker {
+        return Err(err("VM stopped or restarted during guest setup"));
+    }
+    let ready = connect(socket)?;
+    drop(guard);
+    relay_ready(ready)
+}
+
+fn connect(socket: &Path) -> Result<Ready> {
     let stream = UnixStream::connect(socket).map_err(|e| {
         err(format!(
             "connect {}: {e}; is the VM running?",
             socket.display()
         ))
     })?;
+    Ok(Ready {
+        stream,
+        first: Vec::new(),
+    })
+}
+
+/// Relays stdio over `ready`, starting with what the guest sent first.
+pub fn relay_ready(ready: Ready) -> Result<()> {
+    let Ready { stream, first } = ready;
+    sys::set_stream_buffers(&stream);
     // libkrun stalls every vsock connection of the VM while one host socket is full.
     // Out of SSH's process group, a stopped SSH (Ctrl-Z) does not stop this relay.
     // SAFETY: setpgid takes plain integers and has no memory-safety preconditions.
@@ -34,20 +81,23 @@ pub fn relay_guest(socket: &Path) -> Result<()> {
         let _ = relay(stdin, &upstream);
         let _ = upstream.shutdown(Shutdown::Write);
     });
-    let stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-    match relay_buffered(&stream, stdout) {
+    let mut stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let result = stdout
+        .write_all(&first)
+        .and_then(|()| relay_buffered(&stream, stdout));
+    match result {
         // SSH closes the pipe once its session ends.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         result => Ok(result?),
     }
 }
 
-const RELAY_CHUNK: usize = 64 * 1024;
+const RELAY_CHUNK: usize = 256 * 1024;
 
 /// A plain read/write loop. On Linux, io::copy splices between pipes and sockets,
 /// which stalled SSH's handshake through this proxy.
 fn relay(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
-    let mut buf = [0; RELAY_CHUNK];
+    let mut buf = vec![0; RELAY_CHUNK];
     loop {
         match from.read(&mut buf)? {
             0 => return Ok(()),
@@ -61,12 +111,13 @@ fn relay(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
 /// makes the same calls as `relay`; a reader thread instead slowed bulk transfers.
 fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Result<()> {
     set_nonblocking(&to)?;
-    let mut buf = [0; RELAY_CHUNK];
+    let mut buf = vec![0; RELAY_CHUNK];
     let mut pending = Vec::new();
+    let mut sent = 0;
     let mut open = true;
-    while open || !pending.is_empty() {
+    while open || sent < pending.len() {
         let (mut readable, mut writable) = (true, false);
-        if !pending.is_empty() {
+        if sent < pending.len() {
             // poll(2) skips a negative descriptor.
             let fd = if open { from.as_raw_fd() } else { -1 };
             let mut fds = [
@@ -77,18 +128,26 @@ fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Re
             (readable, writable) = (fds[0].revents != 0, fds[1].revents != 0);
         }
         if writable {
-            let n = write_some(&mut to, &pending)?;
-            pending.drain(..n);
+            sent += write_some(&mut to, &pending[sent..])?;
+            if sent == pending.len() {
+                pending.clear();
+                sent = 0;
+            } else if sent >= RELAY_CHUNK && sent * 2 >= pending.len() {
+                pending.drain(..sent);
+                sent = 0;
+            }
         }
         if readable {
             let n = from.read(&mut buf)?;
             open = n > 0;
-            let written = if pending.is_empty() && open {
+            let written = if sent == pending.len() && open {
                 write_some(&mut to, &buf[..n])?
             } else {
                 0
             };
-            pending.extend_from_slice(&buf[written..n]);
+            if written < n {
+                pending.extend_from_slice(&buf[written..n]);
+            }
         }
     }
     Ok(())
@@ -114,15 +173,36 @@ fn set_nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
 
 /// Guest processes using the host agent need a loaded key.
 pub fn require_agent_keys() -> Result<()> {
-    let keys = Command::new("ssh-add")
-        .arg("-L")
-        .output()
-        .map_err(|e| err(format!("run ssh-add -L: {e}")))?;
-    if !keys.status.success() || keys.stdout.is_empty() {
-        return Err(err(format!(
-            "SSH agent has no usable keys; check SSH_AUTH_SOCK and load a key with ssh-add ({}), or disable the agent with --no-ssh-agent on create or update",
-            String::from_utf8_lossy(&keys.stderr).trim()
-        )));
+    let fail = |detail: &str| {
+        err(format!(
+            "SSH agent has no usable keys; check SSH_AUTH_SOCK and load a key with ssh-add ({detail}), or disable the agent with --no-ssh-agent on create or update"
+        ))
+    };
+    let socket = std::env::var_os("SSH_AUTH_SOCK")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| fail("SSH_AUTH_SOCK is not set"))?;
+    agent_has_keys(Path::new(&socket)).map_err(|e| fail(&e.to_string()))
+}
+
+/// Queries an SSH agent socket directly with `SSH_AGENTC_REQUEST_IDENTITIES`.
+fn agent_has_keys(socket: &Path) -> Result<()> {
+    const REQUEST_IDENTITIES: [u8; 5] = [0, 0, 0, 1, 11];
+    const IDENTITIES_ANSWER: u8 = 12;
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let mut stream = UnixStream::connect(socket)?;
+    let _ = sys::set_read_timeout(&stream, TIMEOUT);
+    let _ = sys::set_write_timeout(&stream, Some(TIMEOUT));
+    stream.write_all(&REQUEST_IDENTITIES)?;
+    let mut prefix = [0u8; 5];
+    stream.read_exact(&mut prefix)?;
+    let len = u32::from_be_bytes(prefix[0..4].try_into().unwrap());
+    if prefix[4] != IDENTITIES_ANSWER || len < 5 {
+        return Err(err("the agent has no identities"));
+    }
+    let mut count = [0u8; 4];
+    stream.read_exact(&mut count)?;
+    if u32::from_be_bytes(count) == 0 {
+        return Err(err("the agent has no identities"));
     }
     Ok(())
 }
@@ -141,12 +221,9 @@ fn ssh_path(path: &Path) -> Result<String> {
     Ok(text.to_owned())
 }
 
-/// `ProxyCommand` passes `config_dir` to the VMs it starts. OpenSSH rejects a config
-/// that others can write, so the mode does not follow the umask.
+/// `ProxyCommand` passes `config_dir` to the VMs it starts.
 pub fn write_config(vm: &Vm, config_dir: &Path) -> Result<()> {
-    let path = config_path(vm);
-    fs::write(&path, config(vm, config_dir)?)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(Into::into)
+    Ok(file::replace(&config_path(vm), &config(vm, config_dir)?)?)
 }
 
 fn config_path(vm: &Vm) -> PathBuf {
@@ -203,35 +280,51 @@ fn config(vm: &Vm, config_dir: &Path) -> Result<String> {
 }
 
 pub fn command(vm: &Vm, tty: bool) -> Command {
-    let mut cmd = client("ssh", vm);
-    let tty = if tty { "force" } else { "no" };
-    cmd.args(["-o", &format!("RequestTTY={tty}")]);
+    let mut cmd = session(vm, tty);
     cmd.arg(vm.ssh_alias());
     cmd
 }
 
-/// `command` that connects only while the VM runs: its `ProxyCommand` starts nothing.
-pub fn command_running(vm: &Vm) -> Result<Command> {
-    let executable = ssh_path(&std::env::current_exe()?)?;
-    let socket = ssh_path(&vm.ssh_socket())?;
+fn session(vm: &Vm, tty: bool) -> Command {
     let mut cmd = client("ssh", vm);
+    if tty {
+        // Keeps "Connection to ... closed." out of stderr after a TTY session.
+        cmd.args(["-o", "RequestTTY=force", "-o", "LogLevel=error"]);
+    } else {
+        cmd.args(["-o", "RequestTTY=no"]);
+    }
+    cmd
+}
+
+/// `command` that connects only while the VM runs: its `ProxyCommand` starts nothing.
+pub fn command_running(vm: &Vm, worker: Option<libc::pid_t>, tty: bool) -> Result<Command> {
+    let executable = ssh_path(&invoked_executable()?)?;
+    let socket = ssh_path(&vm.ssh_socket())?;
+    let mut cmd = session(vm, tty);
+    let worker = worker.map_or(String::new(), |pid| format!(" {pid}"));
+    let proxy = format!("ProxyCommand=\"{executable}\" __ssh_relay \"{socket}\"{worker}");
     // The first value of an option wins, so this overrides the config's ProxyCommand.
-    cmd.args(["-o", "RequestTTY=no", "-o"])
-        .arg(format!(
-            "ProxyCommand=\"{executable}\" __ssh_relay \"{socket}\""
-        ))
-        .arg(vm.ssh_alias());
+    cmd.arg("-o").arg(proxy).arg(vm.ssh_alias());
     Ok(cmd)
 }
 
-pub fn forward(vm: &Vm, port: NonZeroU16) -> Result<i32> {
+pub fn forward(vm: &Vm, port: NonZeroU16) -> Result<Infallible> {
     // Replace omvm so the SSH listener shares the foreground command's lifetime.
-    let error = client("ssh", vm)
-        .args(["-nNT", "-o", "ExitOnForwardFailure=yes", "-L"])
-        .arg(format!("127.0.0.1:{port}:127.0.0.1:{port}"))
-        .arg(vm.ssh_alias())
-        .exec();
-    Err(err(format!("could not run ssh: {error}")))
+    exec(
+        client("ssh", vm)
+            .args(["-nNT", "-o", "ExitOnForwardFailure=yes", "-L"])
+            .arg(format!("127.0.0.1:{port}:127.0.0.1:{port}"))
+            .arg(vm.ssh_alias()),
+    )
+}
+
+/// Replaces omvm with the OpenSSH client `cmd`. Returns only if it could not run.
+pub fn exec(cmd: &mut Command) -> Result<Infallible> {
+    let error = cmd.exec();
+    Err(err(format!(
+        "could not run {}: {error}",
+        cmd.get_program().display()
+    )))
 }
 
 /// Recursive scp between a host path and a guest path.
@@ -243,16 +336,29 @@ pub fn scp(vm: &Vm, host: &str, guest: &str, upload: bool) -> Command {
     } else {
         (&*guest, host)
     };
+    if scp_has_sftp_options() {
+        cmd.args(["-X", "buffer=261120", "-X", "nrequests=128"]);
+    }
     cmd.args(["-r", "--", from, to]);
     cmd
+}
+
+/// Whether scp has `-X`, which older OpenSSH, such as Ubuntu 22.04's, rejects.
+fn scp_has_sftp_options() -> bool {
+    // Without arguments, scp prints its usage.
+    Command::new("scp")
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stderr).contains("[-X "))
 }
 
 /// An OpenSSH client that reads only the VM's generated config.
 fn client(program: &str, vm: &Vm) -> Command {
     let mut cmd = Command::new(program);
+    // OpenSSH runs ProxyCommand through $SHELL -c; avoid user login shells such as zsh.
+    cmd.env("SHELL", "/bin/sh");
     cmd.arg("-F").arg(config_path(vm));
     // With ProxyCommand, ConnectTimeout lasts until the banner, so it covers starting the VM.
-    let connect_timeout = format!("ConnectTimeout={}", lifecycle::START_TIMEOUT.as_secs() + 5);
+    let connect_timeout = format!("ConnectTimeout={}", vm::START_TIMEOUT.as_secs() + 5);
     for opt in [
         "BatchMode=yes",
         &connect_timeout,
@@ -264,20 +370,27 @@ fn client(program: &str, vm: &Vm) -> Command {
     cmd
 }
 
-/// `s` as a single-quoted shell word.
-pub fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-pub fn status_code(status: ExitStatus) -> i32 {
-    status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn ready_only_once_the_guest_sends() {
+        let dir = crate::scratch("connect-ready");
+        let socket = dir.join("ssh.sock");
+        assert!(connect_ready(&socket).is_none());
+        let listener = UnixListener::bind(&socket).unwrap();
+        let guest = thread::spawn(move || {
+            drop(listener.accept().unwrap());
+            listener.accept().unwrap().0.write_all(b"SSH-").unwrap();
+        });
+        assert!(connect_ready(&socket).is_none());
+        assert_eq!(connect_ready(&socket).unwrap().first, b"SSH-");
+        guest.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_invoked_link_is_kept() {
@@ -313,12 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn exit_codes_pass_through_and_signals_add_128() {
-        assert_eq!(status_code(ExitStatus::from_raw(3 << 8)), 3);
-        assert_eq!(status_code(ExitStatus::from_raw(libc::SIGKILL)), 137);
-    }
-
-    #[test]
     fn ssh_command_reads_only_the_vm_config() {
         let vm = crate::vm::scratch("ssh command");
         let cmd = command(&vm, true);
@@ -326,6 +433,7 @@ mod tests {
         let config = vm.dir().join("ssh_config");
         assert_eq!(args[..2], ["-F".as_ref(), config.as_os_str()]);
         assert!(args.contains(&"RequestTTY=force".as_ref()));
+        assert!(args.contains(&"LogLevel=error".as_ref()));
         assert_eq!(args.last().unwrap(), &"vm.omvm");
         fs::remove_dir_all(vm.state()).unwrap();
     }
@@ -350,14 +458,27 @@ mod tests {
     }
 
     #[test]
-    fn escapes_shell_arguments() {
-        for value in ["", "abc", "space space", "it's\n$HOME`date`", "'(cmd);*"] {
-            let out = Command::new("sh")
-                .arg("-c")
-                .arg(format!("printf %s {}", quote(value)))
-                .output()
-                .unwrap();
-            assert_eq!(out.stdout, value.as_bytes());
+    fn agent_probe_checks_identity_count() {
+        use std::os::unix::net::UnixListener;
+        let dir = crate::scratch("agent-probe");
+        for (name, reply, expected) in [
+            ("one", &[0, 0, 0, 5, 12, 0, 0, 0, 1][..], true),
+            ("zero", &[0, 0, 0, 5, 12, 0, 0, 0, 0][..], false),
+            ("failure", &[0, 0, 0, 1, 5][..], false),
+        ] {
+            let path = dir.join(name);
+            let listener = UnixListener::bind(&path).unwrap();
+            let reply = reply.to_vec();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 5];
+                stream.read_exact(&mut req).unwrap();
+                assert_eq!(req, [0, 0, 0, 1, 11]);
+                stream.write_all(&reply).unwrap();
+            });
+            assert_eq!(agent_has_keys(&path).is_ok(), expected, "{name}");
+            server.join().unwrap();
         }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

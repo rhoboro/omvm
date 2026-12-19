@@ -7,7 +7,8 @@
 - 変更に関係するグループだけを実行します。全グループは頼まれたときだけ実行します。
 - `base` 以外では `OMVM_E2E_BASE=$HOME/.local/share/omvm/.base` を付けます。`docker` と `scripts` では `OMVM_E2E_IMAGE=$HOME/.local/share/omvm/.images/e2e-tools` も付けます。このイメージがなければ、先に [docs/development.md](docs/development.md#e2e-tests) の手順で作ります。
 - nested の VM の中は1コマンドずつ確認し、`omvm ssh` には `timeout 15` 程度を付けます。
-- 開発が omvm 上で行われている場合は `git ls-files -z -co --exclude-standard | tar --null -T - -czf - | mac e2e ssh` のように実行できないか確認する
+- 開発が omvm 上で行われている場合は `git ls-files -z -co --exclude-standard | tar --null -T - -czf - | timeout 1800 mac e2e ssh` のように実行できないか確認する
+- `mac` などのホストアクションには必ず `timeout` を付けます。使い方は `timeout 5 omvm-action` で確認します。
 
 ## 方針
 

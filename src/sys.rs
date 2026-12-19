@@ -1,10 +1,35 @@
 //! poll(2) for the modules that wait on several descriptors, buffer sizes for datagram
-//! sockets, and socket calls that tolerate a closed peer on macOS.
+//! sockets, socket calls that tolerate a closed peer on macOS, passing a descriptor to one
+//! child only, and exit statuses as a shell reports them.
 use std::io;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Command, ExitStatus};
 use std::time::Duration;
+
+/// A process's exit status as a shell reports it: 128 plus the signal that ended it.
+pub fn status_code(status: ExitStatus) -> i32 {
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
+/// Passes `fd`, which this process keeps closed on exec, to the child that `command`
+/// spawns, and to no other child.
+pub fn inherit_fd(command: &mut Command, fd: RawFd) {
+    // SAFETY: fcntl is async-signal-safe and changes only the child's copy of `fd`, which
+    // the caller keeps open through spawn.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
 
 pub fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
     libc::pollfd {
@@ -21,8 +46,9 @@ pub fn poll(fds: &mut [libc::pollfd], timeout: Option<Duration>) -> io::Result<b
         d.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
     });
     // SAFETY: the slice holds as many initialized pollfd entries as passed.
-    if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } >= 0 {
-        return Ok(fds.iter().any(|fd| fd.revents != 0));
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+    if ready >= 0 {
+        return Ok(ready > 0);
     }
     let e = io::Error::last_os_error();
     if e.kind() != io::ErrorKind::Interrupted {
@@ -32,24 +58,46 @@ pub fn poll(fds: &mut [libc::pollfd], timeout: Option<Duration>) -> io::Result<b
     Ok(false)
 }
 
+/// The libkrun NIC and its peer both carry jumbo Ethernet frames.
+pub fn datagram_pair() -> io::Result<(UnixDatagram, UnixDatagram)> {
+    let (a, b) = UnixDatagram::pair()?;
+    set_datagram_buffers(&a)?;
+    set_datagram_buffers(&b)?;
+    Ok((a, b))
+}
+
 /// Room for bursts of frames on a datagram socket. macOS defaults to a 4 KiB receive
 /// buffer, which drops TCP bursts, and its send buffer limits the size of a datagram.
 pub fn set_datagram_buffers(socket: &impl AsRawFd) -> io::Result<()> {
-    for (option, size) in [(libc::SO_SNDBUF, 1 << 20), (libc::SO_RCVBUF, 4 << 20)] {
-        let size: libc::c_int = size;
-        // SAFETY: the socket fd is live and the option value is a c_int.
-        let rc = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                option,
-                (&size as *const libc::c_int).cast(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
+    set_buffer(socket, libc::SO_SNDBUF, 1 << 20)?;
+    set_buffer(socket, libc::SO_RCVBUF, 4 << 20)
+}
+
+/// Enlarges a Unix stream socket's buffers; macOS defaults to 8 KiB.
+pub fn set_stream_buffers(socket: &impl AsRawFd) {
+    for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        for size in [1 << 20, 512 << 10, 256 << 10] {
+            if set_buffer(socket, option, size).is_ok() {
+                break;
+            }
         }
+    }
+}
+
+/// Sets the socket buffer `option` to `size` bytes.
+fn set_buffer(socket: &impl AsRawFd, option: libc::c_int, size: libc::c_int) -> io::Result<()> {
+    // SAFETY: the socket fd is live and the option value is a c_int.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            option,
+            (&size as *const libc::c_int).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -81,6 +129,12 @@ fn except_on_macos(errno: libc::c_int, result: io::Result<()>) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_codes_pass_through_and_signals_add_128() {
+        assert_eq!(status_code(ExitStatus::from_raw(3 << 8)), 3);
+        assert_eq!(status_code(ExitStatus::from_raw(libc::SIGKILL)), 137);
+    }
 
     #[test]
     fn only_a_closed_socket_fails_to_set_a_timeout_silently() {

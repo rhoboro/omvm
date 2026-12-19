@@ -19,26 +19,77 @@ omvm の高速化について、採用した施策とそのトレードオフ、
 
 | コマンド | 中央値（ms） | 最小（ms） | 最大（ms） |
 | --- | ---: | ---: | ---: |
-| `ssh NAME.omvm` | 39 | 33 | 58 |
-| `omvm ssh` | 43 | 37 | 78 |
-| 停止中の VM への `ssh NAME.omvm`（自動で起動） | 190 | 179 | 208 |
-| `omvm run` | 42 | 35 | 83 |
-| `ssh NAME.omvm omvm-action id`（ホストアクション） | 55 | 51 | 268 |
-| `omvm cp` 256 MiB（ホストから VM） | 692 | 624 | 833 |
-| `omvm cp` 256 MiB（VM からホスト） | 376 | 366 | 398 |
+| `omvm ssh` | 42 | 36 | 49 |
+| 停止中の VM への `omvm ssh`（自動で起動） | 176 | 168 | 182 |
+| `omvm run` | 41 | 35 | 46 |
+| `omvm exec NAME -- omvm-action id`（最初のホストアクション） | 136 | 132 | 181 |
+| `omvm exec NAME -- omvm-action id`（2回目のホストアクション） | 49 | 42 | 58 |
+| `omvm cp` 256 MiB（ホストから VM） | 588 | 546 | 684 |
+| `omvm cp` 256 MiB（VM からホスト） | 374 | 368 | 380 |
 | `omvm list` | 3 | 3 | 3 |
-| `omvm stop`（使用後） | 140 | 78 | 148 |
-| `omvm stop`（`omvm start` の 1 秒後） | 74 | 52 | 140 |
-| `omvm start` | 136 | 132 | 184 |
-| `omvm create --image` | 167 | 161 | 257 |
-| `omvm delete -f` | 43 | 30 | 47 |
-| `omvm image create` | 84 | 56 | 107 |
-| `omvm create --no-image` | 165 | 156 | 189 |
-| `omvm stop`（最小構成） | 29 | 26 | 29 |
-| `omvm start`（最小構成） | 127 | 123 | 142 |
-| `omvm image delete` | 27 | 26 | 51 |
+| `omvm stop`（使用後） | 124 | 67 | 135 |
+| `omvm stop`（`omvm start` の 1 秒後） | 56 | 49 | 122 |
+| `omvm start` | 121 | 117 | 126 |
+| `omvm create --image` | 142 | 140 | 182 |
+| `omvm delete -f` | 13 | 6 | 22 |
+| `omvm image create` | 83 | 59 | 112 |
+| `omvm create --no-image` | 124 | 120 | 137 |
+| `omvm stop`（最小構成） | 11 | 10 | 15 |
+| `omvm start`（最小構成） | 109 | 108 | 111 |
+| `omvm image delete` | 14 | 14 | 31 |
 
-## v0.4.0
+## v0.5.0
+
+### 数値
+
+| コマンド | 中央値（ms） | 最小（ms） | 最大（ms） |
+| --- | ---: | ---: | ---: |
+| `omvm ssh` | 42 | 36 | 49 |
+| 停止中の VM への `omvm ssh`（自動で起動） | 176 | 168 | 182 |
+| `omvm run` | 41 | 35 | 46 |
+| `omvm exec NAME -- omvm-action id`（最初のホストアクション） | 136 | 132 | 181 |
+| `omvm exec NAME -- omvm-action id`（2回目のホストアクション） | 49 | 42 | 58 |
+| `omvm cp` 256 MiB（ホストから VM） | 588 | 546 | 684 |
+| `omvm cp` 256 MiB（VM からホスト） | 374 | 368 | 380 |
+| `omvm list` | 3 | 3 | 3 |
+| `omvm stop`（使用後） | 124 | 67 | 135 |
+| `omvm stop`（`omvm start` の 1 秒後） | 56 | 49 | 122 |
+| `omvm start` | 121 | 117 | 126 |
+| `omvm create --image` | 142 | 140 | 182 |
+| `omvm delete -f` | 13 | 6 | 22 |
+| `omvm image create` | 83 | 59 | 112 |
+| `omvm create --no-image` | 124 | 120 | 137 |
+| `omvm stop`（最小構成） | 11 | 10 | 15 |
+| `omvm start`（最小構成） | 109 | 108 | 111 |
+| `omvm image delete` | 14 | 14 | 31 |
+
+### 施策
+
+効果は、同じ手順で計った v0.4.1 の中央値との比較です。
+
+| 分類 | 施策 | 効果 | トレードオフ |
+| --- | --- | --- | --- |
+| 作成 | ワーカーが実行する `omvm` を VM ディレクトリごとではなく、バイナリごとに1回 `$OMVM_HOME/.bin/` にリンクする | 新しい VM で、macOS が新しいリンクを初めて exec するときのコスト（約20 ms）がなくなった | 古いビルドのバイナリは、`start` か `delete` がそれを実行するワーカーがないと確かめるまで残る |
+| 作成 | 既定サイズの空の `overlay.img` と `storage.img` を、フォーマットせずに `$OMVM_HOME/.templates/` から複製する | ディスクごとの `mke2fs` がなくなった。上の施策と合わせて `create --no-image` が 165 ms → 126 ms | 既定以外のサイズは従来どおりフォーマットする |
+| 作成 | `create --image` で、ベースと overlay のコピーを並列にする | 上の施策と合わせて `create --image` が 171 ms → 143 ms | なし |
+| 作成 | 起動用ルートを BusyBox、musl、`omvm-init` が使うアプレットだけにする | `delete -f` が 38 ms → 14 ms、`image delete` が 28 ms → 14 ms | `pivot_root` の前の `omvm-init` は、それらのアプレットしか使えない。このリリースで作ったベースに適用される |
+| 起動 | libkrun を読み込む前に NAT の子プロセスを起動し、ポートの確保が終わるのをパイプで待つ | libkrun の設定中に NAT がポートを確保する | なし |
+| 起動 | `ssh-add -L` を実行せず、`SSH_AUTH_SOCK` 経由で SSH エージェントに鍵を問い合わせる | `--ssh-agent` の VM の起動で exec が1回減った | なし |
+| 起動 | 3つのディスクをネットワークの設定中にマウントし、ゲストの `/run`、`/tmp`、鍵、ホストアクション、`sshd_config` を `pivot_root` の前に BusyBox で準備する | Ubuntu の 10 MB の uutils coreutils を初めて exec するコスト（約3 ms）がなくなった | なし |
+| 起動 | `/omvm-init services` は SSH エージェント、プライベートネットワーク、`/etc/hosts` から消す名前、`start.d` のフックのいずれかがあるときだけ動かし、それ以外は `sshd` を直接起動する | 上の施策と合わせて `start` が 135 ms → 120 ms、`start`（最小構成）が 126 ms → 111 ms、停止中の VM への `ssh NAME.omvm` が 193 ms → 169 ms | なし |
+| 起動 | 停止要求と凍結の中継を `sshd` の後に起動し、内容が同じ `/etc/resolv.conf` は書き直さない | 中継が `sshd` と vCPU を取り合わない。`/etc/resolv.conf` が overlay にコピーアップされない | 中継が始まるまで停止要求は拒否される。ホストは再試行する |
+| 起動 | ホストは SSH の準備完了を、200 ms ごとに接続し直さず1本の接続で待つ。ゲストの SSH 中継は、`sshd` が待ち受けるまで 1 ms 間隔で再試行し続ける | 接続ごとに1秒再試行する中継が溜まらず、1 vCPU のゲストで起動と CPU を取り合わない。入れ子の KVM 上の Linux で、`start` の同時実行が3台で 25秒 → 9秒、4台で30秒のタイムアウト → 13秒 | なし |
+| 停止 | ワーカーと NAT がロックを手放すのを、10 ms 間隔のポーリングではなくスレッドでのブロッキング `flock` で待つ | 下の施策と合わせて `stop`（使用後）が 151 ms → 100 ms、`stop`（最小構成）が 29 ms → 13 ms | 待つたびにスレッドを1つ使う |
+| 停止 | フックがなければ `stop.d` を飛ばし、`sync` はアンマウントに失敗したときだけ行う | `nsenter` が1回、`sync` が2回減った | なし |
+| 停止 | `stop --all` と `delete --all` で、ホストの CPU 数の半分の台数ずつ並行して VM を停止する | 1台ずつ止める場合と比べて、Docker のある VM 4台で `stop --all` が 175 ms → 61 ms、8台で 329 ms → 149 ms。8台の `delete --all -f` が 297 ms → 276 ms。4 CPU の入れ子の KVM 上の Linux で、最小構成の VM 4台の `stop --all` が 1,074 ms → 896 ms | なし |
+| ホストアクション | ゲストのクライアントで、UUID、UID、GID を `cat`、`mktemp`、`id` ではなくシェルの組み込みコマンドで読み、stdin が空なら入力を送らず、終了ステータスは1行だけ読む。ホストでは、アクションに書き込みスレッドなしの空の stdin を渡し、Linux では継承した記述子を `close_range` で閉じる | `ssh NAME.omvm omvm-action id` が 57 ms → 49 ms | なし |
+| ホストアクション | アクションの `PATH` を、VM 起動後の最初のアクションでホストユーザーのログインシェルから取得し、VM が停止するまで使い回す | Zed などの SSH クライアントがシェルの起動ファイルを読まずに VM を起動しても、アクションは起動ファイルで設定した `PATH` で動く | VM の最初のアクションが約90 ms 遅くなる。最初が 136 ms、2回目が 49 ms |
+| データ転送 | `ssh.sock` のソケットバッファを 1 MiB にし、256 KiB 単位で中継し、`scp` に `-X buffer=261120 -X nrequests=128` を渡す | `omvm cp` 256 MiB（ホストから VM）が 678 ms → 602 ms | なし |
+| ネットワーク | gvproxy を、VM ごとに `omvm __nat` の子プロセスとして動く組み込みの IPv4 NAT に置き換える | 同じ時間帯に計った gvproxy との比較で、TCP（1ストリーム）がゲストからホストへ 25.4 → 35.7 Gbit/s、ホストからゲストへ 12.0 → 38.3 Gbit/s、`-p` 経由のホストからゲストへ 12.0 → 37.6 Gbit/s、`-p` 経由のゲストからホストへ 24.1 → 33.1 Gbit/s。TCP の往復時間の中央値が 69 µs → 49 µs、キャッシュされた DNS の応答が 280 µs → 33 µs。NAT の常駐メモリが転送前 24 MiB → 2.1 MiB、転送後 157 MiB → 6.8 MiB。コマンドの所要時間は変わらない | NAT 制御 API はない |
+| SSH | `omvm ssh`、`run`、`cp` から `ssh` と `scp` を exec し、`ProxyCommand` をユーザーのシェルではなく `/bin/sh` で動かす | `omvm ssh` が 47 ms → 39 ms、`omvm run` が 43 ms → 38 ms | なし |
+| SSH | ゲストの SSH 中継の backlog を5から128にし、`sshd` の `MaxStartups` を既定の 10:30:100 から 1024:30:1024 にする | 認証前の接続が10本を超えても、同時接続がリセットも切断もされない。入れ子の KVM 上の Linux で、1台への SSH 320本を64本ずつ同時に接続したときの成功が 27本 → 320本 | なし |
+
+## v0.4.1
 
 ### 数値
 
@@ -191,8 +242,6 @@ omvm の高速化について、採用した施策とそのトレードオフ、
 
 起動時間のうち、次の部分は omvm からは制御できません。printk の時刻0より前のカーネル初期化に約35 ms（libkrun と libkrunfw）、ゲストメモリ 1 GiB あたり約4 ms かかります。Ubuntu 26.04 の coreutils は 10 MB の uutils マルチコールバイナリで、最初の `mkdir` や `install` に約3 ms かかります。
 
-新しい VM の `create` は VM ディレクトリに `omvm` をリンクし、macOS は最初の exec に約20 ms かかることがあります（`create --no-image` が 135 ms → 155 ms）。
-
 Ubuntu ベースは、以前の Alpine ベースより少し遅くなります（`create` +30 ms、`start` +15 ms、`ssh` +3〜8 ms）。差が大きいのはパッケージのインストールです（`apt-get update` は初回に約6秒）。
 
 プライベートネットワークは、2 vCPU の VM 2台の間で小さいフレームを毎秒約40万個通します。送信側ゲストの vCPU と libkrun の virtio-net ワーカーが埋まっています。`omvm-lan` スレッドの時間の大半は1フレームずつの `recvfrom` と `write` で、macOS には `recvmmsg` がありません。
@@ -216,3 +265,9 @@ Ubuntu ベースは、以前の Alpine ベースより少し遅くなります�
 | メモリを 128〜512 MiB にする、vCPU を2にする | 一貫した短縮なし。2 vCPU は遅くなった |
 | `MADV_POPULATE_WRITE` の2スレッド化、`TCP_QUICKACK` | 短縮なし |
 | Linux で passt の代わりに libslirp を使う | 入れ子の KVM 上で TCP で 2 GiB を送ると、ゲストからホストへが 717 → 189 MB/s、`-p` 経由のホストからゲストへが 285 → 195 MB/s、`-p` 経由のゲストからホストへが 728 → 236 MB/s。ソケットバッファを大きくしても変わらなかった |
+| OpenSSH の `ControlMaster` と `ControlPersist` | 2回目以降の `ssh`、`omvm ssh`、`omvm run`、ホストアクションが 7〜16 ms。VM ごとに `ssh` と `omvm __proxy` のプロセス、制御ソケットが残る |
+| フレームごとのアドレス解決を省くため、`omvm-lan` のソケットを唯一の相手に接続する | Linux では接続済みの Unix データグラムソケットが他のソケットからのデータグラムを拒否するため、後から起動した VM が届かない |
+| libkrun を `RTLD_LAZY` で読み込む | libkrun の依存ライブラリにないシンボルが、読み込み時ではなく呼び出し時に失敗する |
+| ホストアクションのクライアントで、`git` を実行する前にシェルのテストで Git リポジトリを判定する | リポジトリの外で `git` の exec が1回減る。Git のリポジトリ探索の一部を作り直すことになる |
+| SSH 中継の再試行を 10 ms 間隔にする | 入れ子の KVM 上では `start` の同時実行が速くなった。macOS では `sshd` が待ち受けてから中継が接続するまで最大 10 ms 遅れ、停止中の VM への `ssh NAME.omvm` が 169 ms → 183 ms |
+| `stop --all` で、ホストの CPU 数以上の台数を並行して停止する | 4 CPU の入れ子の KVM 上の Linux で、最小構成の VM を全台同時に止めると、4台の `stop --all` が 1,074 ms → 1,299 ms、8台が 2,062 ms → 5,375 ms |

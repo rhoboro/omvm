@@ -9,14 +9,16 @@
 //! the context is not proof of who called.
 pub(crate) mod control;
 pub(crate) mod monitor;
+mod path;
 mod protocol;
 
 use crate::guest::{self, Variables};
-use crate::{Result, err, name, ssh, sys, vm::Vm};
+use crate::{Result, err, name, sys, vm::Vm};
 use protocol::{
     CANCEL_VERSION, CONTEXT, Header, MAX_REQUEST, REQUEST_VERSION, Request, STATUS_VERSION,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::net::Shutdown;
@@ -25,7 +27,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,9 +43,10 @@ const FULL_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_RUNNING: usize = 4;
 /// The status of a refused request, as ssh reports its own errors.
 const REFUSED: i32 = 255;
-/// Exit statuses kept for clients that have not asked for them yet, and early
-/// cancellations kept for requests not yet started.
+/// Exit statuses kept for clients that have not asked for them yet.
 const KEPT_STATUSES: usize = 64;
+/// Guest cancellations kept for requests not yet started.
+const KEPT_CANCELS: usize = 64;
 
 fn variables(port: u32, names: &[String], usage: String) -> Variables {
     let client = client_variables(port).after_shebang(guest::ACTION);
@@ -57,6 +60,7 @@ fn variables(port: u32, names: &[String], usage: String) -> Variables {
 /// The variables with which the client reaches the host on `port`.
 fn client_variables(port: u32) -> Variables {
     let mut client = Variables::default();
+    client.set(guest::STAGE, guest::STAGE_DIR);
     client.set(guest::ACTION_PORT, port);
     client.set(guest::REQUEST_VERSION, REQUEST_VERSION);
     client.set(guest::STATUS_VERSION, STATUS_VERSION);
@@ -77,15 +81,16 @@ pub fn start(vm: &Vm, port: u32, config_dir: &Path, timeout: u32) -> Result<Vari
     monitor::reset_sigchld()?;
     let listener = UnixListener::bind(vm.action_socket())?;
     let host = UnixListener::bind(vm.action_control_socket())?;
-    let service = Arc::new(Service {
+    let service = Service {
         home,
         actions,
         vm: vm.name().to_owned(),
         timeout,
-        // The VM directory's omvm, which nothing replaces while the worker runs.
+        // The worker's omvm in `<state>/.bin/`, which no sweep removes while the worker runs.
         executable: std::env::current_exe()?,
         requests: Arc::default(),
-    });
+        path: Default::default(),
+    };
     control::serve(host, service.requests.clone());
     serve(listener, service);
     Ok(variables)
@@ -98,9 +103,12 @@ struct Service {
     timeout: u32,
     executable: PathBuf,
     requests: Arc<Requests>,
+    /// The scripts' PATH, from the first action on.
+    path: OnceLock<Option<OsString>>,
 }
 
-fn serve(listener: UnixListener, service: Arc<Service>) {
+fn serve(listener: UnixListener, service: Service) {
+    let service = Arc::new(service);
     // Each connection being served holds a clone until it ends.
     let connections = Arc::new(());
     thread::spawn(move || {
@@ -239,13 +247,11 @@ impl Requests {
             return Ok(true);
         }
         if guest {
-            if tokens.early.len() == KEPT_STATUSES {
-                tokens.early.pop_front();
-            }
-            tokens.early.push_back(EarlyCancel {
+            let cancel = EarlyCancel {
                 token: token.to_owned(),
                 at: Instant::now(),
-            });
+            };
+            push_bounded(&mut tokens.early, cancel, KEPT_CANCELS);
         }
         Ok(false)
     }
@@ -264,10 +270,11 @@ impl Requests {
     fn put(&self, token: String, code: i32) {
         let mut tokens = self.lock();
         tokens.open.remove(&token);
-        tokens.finished.push_back(Finished { token, code });
-        if tokens.finished.len() > KEPT_STATUSES {
-            tokens.finished.pop_front();
-        }
+        push_bounded(
+            &mut tokens.finished,
+            Finished { token, code },
+            KEPT_STATUSES,
+        );
     }
 
     fn take(&self, token: &str) -> Option<i32> {
@@ -278,52 +285,62 @@ impl Requests {
     }
 }
 
-/// Serves one connection: a request, with the connection as the script's stdout and
-/// stderr, a status query, or a cancellation. With `full`, refuses a request.
+/// Appends `item`, dropping the oldest items beyond `limit`.
+fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, limit: usize) {
+    queue.push_back(item);
+    if queue.len() > limit {
+        queue.pop_front();
+    }
+}
+
+/// Serves one connection, then ends it, which also ends output from processes the script
+/// left behind.
 fn run(stream: UnixStream, full: bool, service: &Service) -> Result<()> {
-    sys::set_write_timeout(&stream, Some(FULL_TIMEOUT))?;
-    let mut budget = MAX_REQUEST;
+    let result = respond(&stream, full, service);
+    let _ = stream.shutdown(Shutdown::Both);
+    result
+}
+
+/// Answers a request, with the connection as the script's stdout and stderr, a status
+/// query, or a cancellation. With `full`, refuses a request.
+fn respond(stream: &UnixStream, full: bool, service: &Service) -> Result<()> {
+    sys::set_write_timeout(stream, Some(FULL_TIMEOUT))?;
     let mut reader = BufReader::new(Deadline {
-        stream: &stream,
+        stream,
         deadline: Instant::now() + if full { FULL_TIMEOUT } else { REQUEST_TIMEOUT },
     });
-    let request = match protocol::read_header(&mut reader, &mut budget) {
+    let request = match protocol::read_header(&mut reader) {
         Ok(Header::Action(request)) => request,
         Ok(Header::Status { token }) => {
             if let Some(code) = service.requests.take(&token) {
-                let _ = protocol::write_status(&stream, code);
+                let _ = writeln!(&*stream, "{code}");
             }
-            close(&stream);
             return Ok(());
         }
         Ok(Header::Cancel { token }) => {
-            let result = service.requests.cancel(&token, true);
-            close(&stream);
-            return result.map(|_| ()).map_err(Into::into);
+            service.requests.cancel(&token, true)?;
+            return Ok(());
         }
         // Without a TOKEN, no status waits for the client.
         Err(e) => {
-            let _ = writeln!(&stream, "omvm-action: {e}");
-            close(&stream);
+            let _ = writeln!(&*stream, "omvm-action: {e}");
             return Err(e);
         }
     };
     let token = request.token.clone();
     if !service.requests.reserve(&token) {
-        let _ = writeln!(&stream, "omvm-action: action ID is already in use");
-        close(&stream);
+        let _ = writeln!(&*stream, "omvm-action: action ID is already in use");
         return Ok(());
     }
-    let result = execute(&mut reader, &stream, request, full, service);
-    let _ = sys::set_write_timeout(&stream, Some(FULL_TIMEOUT));
+    let result = execute(&mut reader, stream, request, full, service);
+    let _ = sys::set_write_timeout(stream, Some(FULL_TIMEOUT));
     if let Err(e) = &result {
-        let _ = writeln!(&stream, "omvm-action: {e}");
+        let _ = writeln!(&*stream, "omvm-action: {e}");
     }
     // Before the connection closes, which is when the client asks for it.
     service
         .requests
         .put(token, *result.as_ref().unwrap_or(&REFUSED));
-    close(&stream);
     result.map(|_| ())
 }
 
@@ -356,6 +373,9 @@ fn execute(
         .start(&request.token, request.name, ours.try_clone()?)?;
     sys::set_write_timeout(stream, None)?;
     let mut command = Command::new(&service.executable);
+    if let Some(path) = service.path.get_or_init(|| path::resolve(&service.home)) {
+        command.env("PATH", path);
+    }
     command
         .arg("__action_monitor")
         .arg(input.len().to_string())
@@ -382,12 +402,7 @@ fn execute(
     if ours.write_all(&input).is_err() {
         let _ = ours.shutdown(Shutdown::Write);
     }
-    Ok(ssh::status_code(child.wait()?))
-}
-
-/// Ends the connection, which also ends output from processes the script left behind.
-fn close(stream: &UnixStream) {
-    let _ = stream.shutdown(Shutdown::Both);
+    Ok(sys::status_code(child.wait()?))
 }
 
 /// `set_read_timeout` limits each read; this limits all of them together.
@@ -457,6 +472,7 @@ mod tests {
             timeout: 0,
             executable: PathBuf::new(),
             requests: Arc::default(),
+            path: Default::default(),
         };
         let (mut guest, host) = UnixStream::pair().unwrap();
         write!(guest, "{CANCEL_VERSION}\0id\0").unwrap();
@@ -490,6 +506,7 @@ mod tests {
             timeout: 0,
             executable: actions.join("never-starts"),
             requests: Arc::default(),
+            path: Default::default(),
         };
         let send = |message: &str, full| {
             let (mut guest, host) = UnixStream::pair().unwrap();

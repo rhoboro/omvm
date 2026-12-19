@@ -15,7 +15,7 @@ MOCK
 chmod +x "$mock/socat"
 
 status=0
-PATH="$mock:$PATH" ACTION_PORT=1 REQUEST_VERSION=test OMVM_ACTION_IO='' \
+PATH="$mock:$PATH" STAGE=/run/omvm ACTION_PORT=1 REQUEST_VERSION=test OMVM_ACTION_IO='' \
     sh -c 'export ACTION_CLIENT_PID=$$; exec sh "$1" id' _ "$client" </dev/null || status=$?
 if [ "$status" -ne 37 ] || [ -e "$mock/cancelled" ]; then
     printf 'Expected exit 37 and no cancel during status retrieval; got exit %s\n' "$status" >&2

@@ -1,11 +1,9 @@
 //! Saved VM systems (root and overlay) that new VMs can start from.
 use crate::{
-    Result, atomic_dir, base, err, lifecycle,
+    Result, atomic_dir, base, err, file, lifecycle,
     lock::{LifecycleGuard, StateGuard},
     name, vm,
 };
-use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 const DEFAULT: &str = "default";
@@ -53,13 +51,8 @@ fn compatible(path: PathBuf, name: &str) -> Result<PathBuf> {
 }
 
 /// Copy a VM's system, freezing its overlay disk if it is running.
-pub fn save(
-    state: &Path,
-    vm: &vm::Vm,
-    name: &str,
-    guard: &LifecycleGuard,
-    shared: &StateGuard,
-) -> Result<()> {
+pub fn save(vm: &vm::Vm, name: &str, guard: &LifecycleGuard, shared: &StateGuard) -> Result<()> {
+    let state = vm.state();
     let dest = path(state, name)?;
     if dest.exists() {
         return Err(err(format!("image {name} already exists")));
@@ -71,25 +64,23 @@ pub fn save(
     if running && vm.provisioning()? {
         return Err(err("init.sh is running; wait for it to finish"));
     }
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(dir(state))?;
+    file::create_private_dir(&dir(state))?;
     atomic_dir::publish(&dest, shared, |staged| {
         // The lifecycle lock keeps the base unchanged; only the overlay needs a freeze.
-        base::copy(&vm.dir(), staged)?;
-        let copy = || vm::copy_overlay(&vm.dir(), staged);
+        let copy_base = || base::copy(&vm.dir(), staged);
+        let copy_overlay = || vm::copy_overlay(&vm.dir(), staged);
         if running {
-            lifecycle::while_frozen(vm, guard, copy)?;
+            lifecycle::while_frozen(vm, guard, copy_base, copy_overlay)?;
         } else {
-            copy()?;
+            copy_base()?;
+            copy_overlay()?;
         }
         base::mark_format(staged).map_err(Into::into)
     })
 }
 
-/// Saved image names.
-pub fn names(state: &Path, _shared: &StateGuard) -> Result<Vec<String>> {
+/// Saved image names. Without the state lock, an operation in progress may change them.
+pub fn names(state: &Path) -> Result<Vec<String>> {
     name::list(&dir(state), |_| true)
 }
 
@@ -99,7 +90,7 @@ pub fn remove(state: &Path, name: &str, _shared: &StateGuard) -> Result<()> {
 }
 
 pub fn remove_all(state: &Path, shared: &StateGuard) -> Result<()> {
-    for name in names(state, shared)? {
+    for name in names(state)? {
         remove(state, &name, shared)?;
         println!("{name}");
     }
@@ -110,6 +101,7 @@ pub fn remove_all(state: &Path, shared: &StateGuard) -> Result<()> {
 mod tests {
     use super::*;
     use crate::lock;
+    use std::fs;
 
     #[test]
     fn vms_in_other_formats_are_not_saved() {
@@ -119,7 +111,7 @@ mod tests {
         fs::write(vm.dir().join("config"), "omvm-0\n").unwrap();
         let guard = lock::lifecycle(state, vm.name()).unwrap();
         let shared = lock::state(state).unwrap();
-        let e = save(state, &vm, "img", &guard, &shared).err().unwrap();
+        let e = save(&vm, "img", &guard, &shared).err().unwrap();
         assert!(
             e.to_string().contains("unsupported VM configuration"),
             "{e}"
@@ -137,7 +129,7 @@ mod tests {
         let shared = lock::state(&state).unwrap();
         assert!(find(&state, "old", &shared).is_err());
         remove_all(&state, &shared).unwrap();
-        assert!(names(&state, &shared).unwrap().is_empty());
+        assert!(names(&state).unwrap().is_empty());
         assert!(remove(&state, "old", &shared).is_err());
         fs::remove_dir_all(&state).unwrap();
     }

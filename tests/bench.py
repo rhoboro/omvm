@@ -22,11 +22,11 @@ SETTLE = 1  # seconds
 
 # Labels in output order: daily commands on a typical VM first, then the rest.
 ORDER = [
-    "ssh NAME.omvm",
     "omvm ssh",
-    "ssh NAME.omvm (auto-start)",
+    "omvm ssh (auto-start)",
     "run",
-    "ssh NAME.omvm omvm-action id",
+    "exec omvm-action id (first)",
+    "exec omvm-action id",
     f"cp {COPY_MIB}MiB host->vm",
     f"cp {COPY_MIB}MiB vm->host",
     "list",
@@ -87,9 +87,6 @@ def main():
     os.makedirs(f"{config}/scripts")
     write_script(f"{config}/actions/id", "#!/bin/sh\necho host\n")
     write_script(f"{config}/scripts/noop.sh", "true\n")
-    ssh_config = f"{scratch}/ssh_config"
-    with open(ssh_config, "w") as f:
-        f.write(f'Include "{state}/*/ssh_config"\n')
 
     agent = subprocess.Popen(["ssh-agent", "-D", "-a", env["SSH_AUTH_SOCK"]],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -123,11 +120,6 @@ def main():
     def timed_omvm(label, *args, stdin=b""):
         timed(label, [BIN, *args], stdin=stdin)
 
-    def ssh(label, name, command="true"):
-        # What editors and other SSH clients run, through omvm's ProxyCommand.
-        timed(label, ["ssh", "-F", ssh_config, "-o", "BatchMode=yes",
-                      "-o", "GlobalKnownHostsFile=/dev/null", f"{name}.omvm", command])
-
     version = omvm("--version").stdout.decode().strip()
     try:
         for i in range(runs):
@@ -135,11 +127,12 @@ def main():
             vm, bare, image = f"t{i}", f"b{i}", f"img{i}"
             timed_omvm("create --image", "create", vm, "--image", "tools", "--ssh-agent",
                        "--actions", "-p", f"{free_port()}:8080")
-            ssh("ssh NAME.omvm", vm)
-            ssh("ssh NAME.omvm", vm)
+            timed_omvm("omvm ssh", "ssh", vm, stdin=b"true\n")
             timed_omvm("omvm ssh", "ssh", vm, stdin=b"true\n")
             timed_omvm("run", "run", vm, "noop")
-            ssh("ssh NAME.omvm omvm-action id", vm, "omvm-action id")
+            # The first action of a VM also resolves the PATH from the login shell.
+            timed_omvm("exec omvm-action id (first)", "exec", vm, "--", "omvm-action", "id")
+            timed_omvm("exec omvm-action id", "exec", vm, "--", "omvm-action", "id")
             timed_omvm(f"cp {COPY_MIB}MiB host->vm", "cp", blob, f"{vm}:/home/ubuntu/blob")
             timed_omvm(f"cp {COPY_MIB}MiB vm->host", "cp", f"{vm}:/home/ubuntu/blob",
                        f"{scratch}/out")
@@ -149,7 +142,7 @@ def main():
             # Stops come after some work, not while the start hooks bring up Docker.
             time.sleep(SETTLE)
             timed_omvm("stop (after start)", "stop", vm)
-            ssh("ssh NAME.omvm (auto-start)", vm)
+            timed_omvm("omvm ssh (auto-start)", "ssh", vm, stdin=b"true\n")
             timed_omvm("image create", "image", "create", vm, image)
             timed_omvm("delete -f", "delete", vm, "-f")
             # The minimal VM: no Docker, agent, actions, or ports.

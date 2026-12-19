@@ -1,10 +1,10 @@
 #!/bin/sh
 # Replaces omvm's block in /etc/hosts with the lines that follow the generation of the
 # networks on stdin. Runs as root: from /omvm-init at boot, and through sudo when the
-# host changes the networks (src/network/sync.rs). Keeps a newer generation written
-# since this boot.
+# host changes the networks (src/network/sync.rs), which sets STAGE (src/guest.rs) below
+# the shebang. Keeps a newer generation written since this boot.
 set -eu
-stage=/run/omvm
+stage=$STAGE
 read -r generation
 exec 9>"$stage/hosts.lock"
 flock 9
@@ -22,8 +22,9 @@ else
     chmod 644 "$tmp"
 fi
 if [ -n "$hosts" ]; then
-    printf '# BEGIN omvm networks generation=%s\n%s\n# END omvm networks\n' "$generation" "$hosts" >>"$tmp"
+    printf '# BEGIN omvm networks\n%s\n# END omvm networks\n' "$hosts" >>"$tmp"
 fi
-mv "$tmp" /etc/hosts
-trap - EXIT
+if ! cmp -s "$tmp" /etc/hosts; then
+    mv "$tmp" /etc/hosts
+fi
 echo "$generation" >"$stage/hosts-generation"

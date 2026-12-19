@@ -1,7 +1,6 @@
 //! Names of VMs, images, scripts, and actions, which become path components.
-use crate::{Result, err};
+use crate::{Result, err, file};
 use std::fs;
-use std::io;
 use std::path::Path;
 
 pub fn ok(name: &str) -> bool {
@@ -25,9 +24,8 @@ pub fn check(kind: &str, name: &str) -> Result<()> {
 
 /// Sorted valid names of the entries in `dir` that pass `keep`; none if `dir` is missing.
 pub fn list(dir: &Path, keep: impl Fn(&Path) -> bool) -> Result<Vec<String>> {
-    let entries = match fs::read_dir(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-        entries => entries?,
+    let Some(entries) = file::if_exists(fs::read_dir(dir))? else {
+        return Ok(vec![]);
     };
     let mut names = Vec::new();
     for entry in entries {

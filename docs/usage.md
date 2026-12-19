@@ -4,9 +4,19 @@ English | [日本語](ja/usage.md)
 
 ## Basic usage
 
-These examples assume the samples in [config/](../config/README.md) are in `~/.config/omvm/`.
+[`init.sh`](#initsh) in `~/.config/omvm/` runs once on a new VM.
+This example installs Git and sets the user name and email that committing requires.
 
-Committing requires a Git user name and email, so set them in [`init.sh`](../config/init.sh).
+```sh
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends ca-certificates curl git
+
+# GitHub's published host key, not an unauthenticated ssh-keyscan at boot.
+install -d -m 0700 ~/.ssh
+echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >> ~/.ssh/known_hosts
+git config --global user.name 'Your Name'
+git config --global user.email you@example.com
+```
 
 To connect as `<VM name>.omvm` from Zed and other SSH clients, add the line below once, before the first `Host` in `~/.ssh/config`.
 
@@ -14,7 +24,15 @@ To connect as `<VM name>.omvm` from Zed and other SSH clients, add the line belo
 Include ~/.local/share/omvm/*/ssh_config
 ```
 
+### Shell completion
+
+Add `source <(omvm completion bash)` to `~/.bashrc`, or `source <(omvm completion zsh)` to `~/.zshrc` after `compinit`.
+
+Tab completes commands, options, and existing VM, image, and network names. To complete a value for `--image` or `--network`, use a space rather than `=`.
+
 ### Create a development VM
+
+`clone`, `docker`, and `main-pr` assume the scripts in [recipes.md](recipes.md).
 
 ```bash
 # Enable the host's SSH agent and host actions, and forward port 8080
@@ -79,7 +97,9 @@ Run `omvm --help` for the options.
 | `stop (NAME \| --all)` | Stops a VM |
 | `update NAME` | Changes the settings of a stopped VM |
 | `list` | Lists VMs and their states |
+| `stats NAME` | Shows the resource usage of a running VM |
 | `ssh NAME` | Connects to a VM over SSH |
+| `exec NAME [-i] [-t] [-it] -- COMMAND [ARG...]` | Runs a command in a VM |
 | `url NAME` | Prints the SSH URL for Zed and other editors |
 | `run NAME SCRIPT [ARG...]` | Runs a guest script |
 | `cp SRC DST` | Copies between the host and a VM. The VM side is `NAME:/absolute/path` |
@@ -93,12 +113,28 @@ Run `omvm --help` for the options.
 | `network list` | Lists networks and their subnets |
 | `network inspect NAME` | Shows a network's VMs, addresses, and states |
 | `network delete NAME` | Deletes a network without VMs |
+| `completion (bash \| zsh)` | Prints the shell completion script |
 
-`ssh`, `run`, `cp`, and `forward` all start a stopped VM, but do not run `init.sh`.
+`omvm stats dev` prints CPU, memory, network, and disk usage every second until you press Ctrl+C. It does not start a stopped VM. `omvm stats dev --interval 2 --count 3` prints three reports two seconds apart.
+
+`ssh`, `exec`, `run`, `cp`, and `forward` all start a stopped VM, but do not run `init.sh`.
+
+`exec` exits with the command's exit status. Use `-i` to pass stdin through and `-t` to allocate a terminal. `-it` needs stdin to be a terminal. Without `-t`, stdout and stderr stay separate.
+
+```sh
+omvm exec dev -i -- jq . < foo.json | head
+omvm exec dev -it -- vim notes.txt
+```
+
+`stop --all` and `delete --all` stop VMs in parallel, up to half the host's CPU count at a time. A VM that fails is reported, and the others are still stopped or deleted.
 
 ## Creating and updating VMs
 
-`create` defaults to 1 vCPU, 1 GiB of memory, a 10 GiB `--disk` (`/storage`, for Docker), and a 20 GiB `--overlay` (the writable layer of the root filesystem, including the home directory). Use `-p HOST:GUEST` for TCP or `-p HOST:GUEST/udp` for UDP. See [port forwarding](network.md#port-forwarding). SSH goes over vsock and needs no port.
+`create` enables NAT by default. Use `--no-nat` to create a VM without external networking, or `--nat` to enable it explicitly. The setting is saved per VM and shown in the `NAT` column of `omvm list`; change it with `omvm update NAME --nat` or `--no-nat` while the VM is stopped. Use `-p HOST:GUEST` for TCP or `-p HOST:GUEST/udp` for UDP. See [port forwarding](network.md#port-forwarding). SSH goes over vsock and works either way.
+
+NAT cannot be disabled while the VM has persistent port mappings. `--no-nat` fails if mappings remain; combine it with `--remove-port` options to remove them in the same update. SSH-based forwarding is unchanged. Private networks are independent of NAT.
+
+`create` defaults to 1 vCPU, 1 GiB of memory, a 10 GiB `--disk` (`/storage`, for Docker), and a 20 GiB `--overlay` (the writable layer of the root filesystem, including the home directory).
 
 `--nested` gives the guest nested virtualization (`/dev/kvm`) and saves the setting, which `update` cannot change. It requires Apple M3 or later with macOS 15 or later, or Linux with nested KVM enabled.
 
@@ -127,7 +163,7 @@ Each VM gets a fixed address on each of its networks. In the guest, `/etc/hosts`
 | `<VM>.<network>.omvm` | The VM's address on that network |
 | `<VM>.omvm` | The same, when the two VMs share only one network |
 
-`omvm update NAME --network NET...` replaces the networks of a stopped VM, keeping its addresses on the networks it stays on. `--no-network` removes it from all of them. When a VM is created, changed, or deleted, the running VMs that share a network with it get the new names before the command returns. Stopped VMs get them when they start. If a guest cannot be updated, the command names it and exits with an error; the change itself is saved. VMs on networks need names that are valid host names: ASCII letters, digits, and `-`, not at the end.
+`omvm update NAME --network NET...` replaces the networks of a stopped VM, keeping its addresses on the networks it stays on. `--no-network` removes it from all of them. When a VM is created, changed, or deleted, the running VMs that share a network with it get the new names before the command returns. Stopped VMs get them when they start. If a guest cannot be updated, the command names it and exits with an error; the change itself is saved. Repeating `update` with the same network options retries the synchronization. VMs on networks need names that are valid host names: ASCII letters, digits, and `-`, not at the end.
 
 The guest's sshd does not listen on these networks. See [network.md](network.md#private-networks) for how frames travel.
 
@@ -141,7 +177,7 @@ The setting is saved per VM and shown in the `SSH-AGENT` column of `omvm list`. 
 
 ## Zed and external SSH clients
 
-`omvm url` prints `ssh://<VM name>.omvm`. In Zed, open it with, for example, `zed "$(omvm url myvm)/home/ubuntu/apps/repo"`. You can also connect with `ssh <VM name>.omvm`. Both need the `Include` from [Basic usage](#basic-usage). A stopped VM starts when you connect.
+`omvm url` prints `ssh://<VM name>.omvm`. In Zed, open it with, for example, `zed "$(omvm url myvm)/home/ubuntu/apps/repo"`. You can also connect with `ssh <VM name>.omvm`. Both need the `Include` from [Basic usage](#basic-usage). A stopped VM starts when you connect. On macOS, a VM started this way stops when you quit the app that connected, such as Zed, unless the app is turned on under App Background Activity in System Settings > General > Login Items & Extensions. A VM started with `omvm start` keeps running.
 
 ## Guest scripts
 
@@ -155,7 +191,6 @@ Guest scripts are shell scripts in the config directory that run as the guest's 
 # ~/.config/omvm/scripts/web.sh
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends neovim ripgrep
-cd ~/apps/repo && ~/.local/bin/mise install
 ```
 
 ### `init.sh`
@@ -164,7 +199,7 @@ cd ~/apps/repo && ~/.local/bin/mise install
 
 ### Start and stop hooks
 
-Executables in `/etc/omvm/start.d/` run each time the VM starts, and those in `/etc/omvm/stop.d/` each time it stops. `docker.sh` registers hooks there to start and stop the Docker daemons.
+Executables in `/etc/omvm/start.d/` run each time the VM starts, and those in `/etc/omvm/stop.d/` each time it stops. [`docker.sh`](recipes.md#install-docker) registers hooks there to start and stop the Docker daemons.
 
 ## Host actions
 
@@ -172,14 +207,16 @@ In a VM created with `omvm create myvm --actions`, the guest can run the host's 
 
 The saved setting appears in the `ACTIONS` column of `omvm list`. While the VM is stopped, change it with `omvm update myvm --actions` or `--no-actions`. A rescue boot disables host actions without changing the saved setting.
 
-For example, [config/actions/main-pr](../config/actions/main-pr) opens a pull request from the guest's current branch to main. `gh` is hard to restrict to fine-grained permissions, but a host action exposes only the operations you allow the guest.
+For example, [`main-pr`](recipes.md#open-a-pull-request-to-main-from-the-guest) opens a pull request from the guest's current branch to main. `gh` is hard to restrict to fine-grained permissions, but a host action exposes only the operations you allow the guest.
 
 ```sh
 # In the guest
 main-pr --title 'Fix typo' --body-file - < body.md
 ```
 
-The script runs as the host user with `$HOME` as the working directory, in the environment of the command that started the VM, such as `omvm start` or an SSH client like Zed. Arguments and standard input come from the guest, and the output appears in the guest. Unless standard input is a terminal, the guest command reads it to the end before sending the request; give it `</dev/null` where standard input stays open, as in a background job or a tool that keeps a pipe open. On normal completion, the guest command returns the main script's exit status. If the host refuses the request, the guest command exits with 255.
+The script runs as the host user with `$HOME` as the working directory, in the environment of the command that started the VM, such as `omvm start` or an SSH client like Zed. `PATH` is the exception: on the first action after the VM starts, omvm runs the host user's login shell with `-lic` in `$HOME` and uses its `PATH`, followed by directories found only in the inherited one. If the shell fails or runs longer than three seconds, the inherited `PATH` is used. Either result applies until the VM stops.
+
+Arguments and standard input come from the guest, and the output appears in the guest. Unless standard input is a terminal, the guest command reads it to the end before sending the request; give it `</dev/null` where standard input stays open, as in a background job or a tool that keeps a pipe open. On normal completion, the guest command returns the main script's exit status. If the host refuses the request, the guest command exits with 255.
 
 From the host, `omvm action list NAME` shows the running actions for VM `NAME`, one row per action with its ID and action name. `omvm action cancel NAME ID` submits a cancellation request for that action. It returns once the request is accepted, without waiting for the action to exit. Up to four actions can run at once per VM; further execution requests are refused until a slot opens, but listing and cancellation still work.
 

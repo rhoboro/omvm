@@ -6,11 +6,15 @@
 
 ```sh
 cargo build
-cargo clippy --all-targets
-cargo test
+cargo fmt --all --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
+sh tests/guest_action.sh
 ```
 
-対応する Rust の最小バージョンは `Cargo.toml` の `rust-version` です。`cargo +<バージョン> clippy --all-targets` で確認します。
+`tests/guest_action.sh` は、スタブの `socat` でゲスト側のホストアクションクライアントを確認します。`cargo test --workspace` は Rust の単体テストと結合テストを実行します。
+
+対応する Rust の最小バージョンは `Cargo.toml` の `rust-version` です。`cargo +<バージョン> clippy --workspace --all-targets` で確認します。
 
 ## E2E テスト
 
@@ -26,7 +30,7 @@ OMVM_BIN=$PWD/target/release/omvm tests/e2e.sh [グループ...]
 | グループ | 確認内容 |
 | --- | --- |
 | `base` | `omvm init` でのベース構築（外部ネットワークを使用） |
-| `ssh` | SSH、エージェント転送、`cp`、`url` |
+| `ssh` | SSH、エージェント転送、`exec`、`stats`、`cp`、`url` |
 | `net` | TCP と UDP のポートマッピング（範囲指定を含む）、`forward` |
 | `network` | プライベートネットワーク：名前、VM 間の TCP・UDP、起動中のゲストへの反映 |
 | `docker` | Docker Compose（`OMVM_E2E_IMAGE` がなければ外部ネットワークを使用） |
@@ -47,7 +51,7 @@ OMVM_BIN=$PWD/target/release/omvm tests/e2e.sh [グループ...]
 
 ```sh
 export OMVM_CONFIG_DIR=$(mktemp -d)
-cp -R config/scripts "$OMVM_CONFIG_DIR/"
+cp -R tests/scripts "$OMVM_CONFIG_DIR/"
 echo 'sudo apt-get update && sudo apt-get install -y --no-install-recommends busybox-static git' >"$OMVM_CONFIG_DIR/init.sh"
 omvm create e2e-tools --no-image --mem 1536M --disk 1 --overlay 2
 omvm run e2e-tools docker
@@ -55,7 +59,7 @@ omvm image create e2e-tools e2e-tools
 omvm delete e2e-tools -f
 ```
 
-macOS からは、`--nested` の VM の中で Linux 版の E2E テストを実行できます。`tests/setup-linux.sh` が libkrun や gvproxy などを導入し、ソースから `omvm` をビルドします。
+macOS からは、`--nested` の VM の中で Linux 版の E2E テストを実行できます。`tests/setup-linux.sh` が libkrun などを導入し、ソースから `omvm` をビルドします。
 
 ```sh
 omvm create linux --nested
@@ -68,7 +72,7 @@ echo 'cd omvm && PATH="$HOME/.local/bin:$PATH" OMVM_BIN=$PWD/target/release/omvm
 
 ## ベンチマーク
 
-Python 3 が必要です。一時的な状態ディレクトリで各コマンドの所要時間を計り、中央値、最小値、最大値を ms で、日常的に使うコマンドから順に表示します。計測には[使い方](usage.md)と同じ構成の VM を使います。Docker 入りのイメージから `--ssh-agent`、`--actions`、ポート転送付きで作り、`ssh NAME.omvm` で接続して、ホストアクションも呼び出します。続けて、これらを使わない最小構成の VM も計測します。
+Python 3 が必要です。一時的な状態ディレクトリで各コマンドの所要時間を計り、中央値、最小値、最大値を ms で、日常的に使うコマンドから順に表示します。計測には[使い方](usage.md)と同じ構成の VM を使います。Docker 入りのイメージから `--ssh-agent`、`--actions`、ポート転送付きで作り、`omvm ssh` と `omvm exec` で接続して、ホストアクションも呼び出します。続けて、これらを使わない最小構成の VM も計測します。
 
 ```sh
 cargo build --release
@@ -92,5 +96,5 @@ OMVM_BIN=$PWD/target/release/omvm OMVM_BENCH_BASE=$OMVM_HOME/.base \
 
 - 新しいバージョンは以前のバージョンが書いたディスク上の状態を読めなければなりません。追加項目の既定値は従来の挙動に合わせます。他に互換性を保つ方法がない場合に限り `src/main.rs` の `FORMAT` を上げ、その場合は以前の形式を拒否します。1.0 になるまでは、移行処理を書きません。
 - `omvm __proxy STATE CONFIG NAME`、`ctl.sock` での停止要求、`freeze.sock` での凍結のやり取り、`actctl.sock` の `list` と `cancel ID`、`lease` の1行目の PID は変えません。停止中の VM には起動したリリースの `ssh_config` が残り、起動中の VM はワーカーとゲストのブートストラップが起動したリリースのまま動くためです。
-- `config/` は一例です。スクリプトが暗黙に頼る独自関数や環境変数を `omvm` 側で用意しません。
+- [recipes.md](recipes.md) のスクリプトは一例です。スクリプトが暗黙に頼る独自関数や環境変数を `omvm` 側で用意しません。
 - ドキュメントは英語版が基本です。変更するときは日本語版（`README.ja.md`、`docs/ja/`）も合わせて直します。

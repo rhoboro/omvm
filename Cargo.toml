@@ -1,15 +1,30 @@
 [package]
 name = "omvm"
-version = "0.4.1"
+version = "0.5.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository = "https://github.com/rhoboro/omvm"
+description = "A small VM manager for local development"
+
+[workspace]
+members = ["crates/omvm-libkrun", "crates/omvm-nat", "crates/omvm-pin"]
+
+[workspace.package]
 edition = "2024"
 rust-version = "1.89"
 publish = false
 license = "MIT"
-repository = "https://github.com/rhoboro/omvm"
-description = "A small VM manager for local development"
+
+[workspace.dependencies]
+libc = "=0.2.177"
 
 [dependencies]
-libc = "=0.2.177"
+libc.workspace = true
+omvm-libkrun = { path = "crates/omvm-libkrun" }
+omvm-nat = { path = "crates/omvm-nat" }
+omvm-pin = { path = "crates/omvm-pin" }
 
 # rustc's post-link strip on macOS invalidates the codesign from scripts/link-sign.sh,
 # so the wrapper strips at link time (-S, -x, -dead_strip) instead.
