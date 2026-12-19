@@ -4,7 +4,7 @@
 
 ## プラットフォーム
 
-Linux・macOS ともに libkrun は 1.19.8 以降の 1.x に対応しています。NAT は omvm が提供するため、別途 NAT 実行ファイルをインストールする必要はありません。
+Linux・macOS ともに libkrun は 1.19.8 以降の 1.x と libkrunfw 5.x の組み合わせに対応しています。NAT は omvm が提供するため、別途 NAT 実行ファイルをインストールする必要はありません。
 
 ### Linux
 
@@ -14,7 +14,7 @@ sudo apt install e2fsprogs
 
 `/dev/kvm` の権限が足りない場合は `sudo usermod -aG kvm "$USER"` を実行し、ログインし直します。
 
-libkrun の対応バージョンのパッケージがなければ、[タグ `v1.19.8` のソース](https://github.com/libkrun/libkrun/tree/v1.19.8)から `make BLK=1 NET=1 && sudo make BLK=1 NET=1 install` で入れます。libkrunfw は[リリース](https://github.com/libkrun/libkrunfw/releases/latest)から取得します。
+libkrun の対応バージョンのパッケージがなければ、[タグ `v1.19.8` のソース](https://github.com/libkrun/libkrun/tree/v1.19.8)から `make BLK=1 NET=1 && sudo make BLK=1 NET=1 install` で入れます。libkrunfw は[リリース `v5.6.4`](https://github.com/libkrun/libkrunfw/releases/tag/v5.6.4) から取得します。
 
 Ubuntu で libkrun と libkrunfw を入れ、ソースからビルドするまでの例は [tests/setup-linux.sh](../../tests/setup-linux.sh) を参照してください（E2E テスト用です）。
 
@@ -29,7 +29,7 @@ brew install rhoboro/tap/omvm
 ソースからビルドする場合は依存だけを入れます。
 
 ```sh
-brew install libkrun libkrunfw e2fsprogs
+brew install rhoboro/tap/libkrun@1 rhoboro/tap/libkrunfw@5 e2fsprogs
 ```
 
 ## ビルド

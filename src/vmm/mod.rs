@@ -67,10 +67,12 @@ pub fn command(executable: &Path, action: &str, dir: &Path) -> Command {
     // libkrun and libkrunfw are dlopen'd by bare soname, so only the loader search
     // path can find them. Scope it to the worker instead of the user's shell. The fallback
     // variable is searched last, so a user's DYLD_LIBRARY_PATH still takes precedence.
+    // libkrun@1 and libkrunfw@5 from rhoboro/tap stay on the ABI omvm uses when the
+    // libkrun formula moves to 2.x and libkrunfw to 6.x.
     #[cfg(target_os = "macos")]
     command.env(
         "DYLD_FALLBACK_LIBRARY_PATH",
-        ["libkrun", "libkrunfw"]
+        ["libkrun@1", "libkrun", "libkrunfw@5", "libkrunfw"]
             .map(|formula| format!("{}/{formula}/lib", crate::HOMEBREW))
             .join(":"),
     );
