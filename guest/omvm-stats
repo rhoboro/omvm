@@ -1,0 +1,82 @@
+#!/bin/sh
+set -eu
+export LC_ALL=C
+# A PTY hangs up the sampler on disconnect. Keep plain newlines even in a pipe.
+stty -onlcr
+
+size='
+function size(n,    unit) {
+    if (n < 1024) return sprintf("%.0f B", n)
+    while (n >= 1024) {
+        n /= 1024
+        unit++
+    }
+    return sprintf("%.1f %siB", n, substr("KMGTPE", unit, 1))
+}
+'
+
+sample() {
+printf '%-8s %s\n' name "$2"
+awk -v interval="$1" "$size"'
+function rate(bytes, previous) {
+    if (elapsed <= 0 || bytes < previous) return "N/A"
+    return size((bytes - previous) / elapsed) "/s"
+}
+FILENAME == "/proc/uptime" {
+    if (samples == 0) first = $1
+    else elapsed = $1 - first
+}
+FILENAME == "/proc/net/dev" && FNR > 2 && $1 != "lo:" && $1 != "dummy0:" {
+    if (samples == 0) {
+        rx[$1] = $2
+        tx[$1] = $10
+    } else {
+        printf "%-8s RX %s (%s)  TX %s (%s)\n", $1,
+            ($1 in rx ? rate($2, rx[$1]) : "N/A"), size($2),
+            ($1 in tx ? rate($10, tx[$1]) : "N/A"), size($10)
+    }
+}
+$1 ~ /^cpu[0-9]*$/ {
+    busy = $2 + $3 + $4 + $7 + $8
+    total = busy + $5 + $6 + $9
+    if (samples == 0) {
+        start[$1] = total
+        initial[$1] = busy
+    } else {
+        usage = "N/A"
+        if ($1 in start && total > start[$1] && busy >= initial[$1])
+            usage = sprintf("%.1f%%", 100 * (busy - initial[$1]) / (total - start[$1]))
+        printf "%-8s %s\n", toupper($1), usage
+    }
+    next
+}
+FILENAME == "/proc/stat" {
+    if (samples++ == 0 && system("sleep " interval)) exit 1
+    nextfile
+}
+$1 == "MemTotal:" { mem = $2 }
+$1 == "MemAvailable:" {
+    if (mem <= 0) exit 1
+    printf "Memory   %s / %s\n", size((mem - $2) * 1024), size(mem * 1024)
+    nextfile
+}
+' /proc/uptime /proc/net/dev /proc/stat /proc/stat /proc/meminfo /proc/uptime /proc/net/dev
+
+df -B1 --output=target,used,size / /storage | awk "$size"'
+NR > 1 { printf "%-8s %s / %s (%.0f%%)\n", $1, size($2), size($3), 100 * $2 / $3 }
+'
+}
+
+report=1
+while :; do
+    if [ "$3" = 1 ]; then
+        # Replaces the previous report only once the next one is ready.
+        out=$(sample "$1" "$4")
+        printf '\033[H\033[J%s\n' "$out"
+    else
+        sample "$1" "$4"
+    fi
+    if [ "$report" -eq "$2" ]; then break; fi
+    report=$((report + 1))
+    if [ "$3" != 1 ]; then echo; fi
+done

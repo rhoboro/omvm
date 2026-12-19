@@ -14,13 +14,13 @@ English | [日本語](ja/filesystem.md)
 
 Boot sequence (`guest/omvm-init`):
 
-1. libkrun boots with `<VM>/root/` (an Alpine minirootfs boot root, virtiofs, read-only) as the root and runs `/omvm-init`, which the worker serves from memory with the VM's SSH keys in its variables. The variables also carry the host action client, names, and usage in `--actions` VMs, and the NICs and names in VMs on private networks.
-2. It mounts `base.img` read-only on `/run/omvm/lower` and uses the `socat` inside it to start relaying stop requests and SSH. It mounts `overlay.img` on `/run/omvm/disk`, then creates an overlayfs on `/run/omvm/root` with `/run/omvm/lower` as the lower layer and `/run/omvm/disk/upper` as the upper layer.
-3. It makes the overlay the new root with `unshare -m` and `pivot_root`, mounts `/storage`, and configures the network ([network.md](network.md)).
-4. It writes the SSH host key and `authorized_keys` to `/run`. In `--actions` VMs, it writes `omvm-action` and a copy per host action to `/run/omvm/bin` and the host action usage to `/run/omvm/usage`. None of this is written to the overlay.
+1. libkrun boots with `<VM>/root/` (a boot root of BusyBox and musl from the Alpine minirootfs, virtiofs, read-only) as the root and runs `/omvm-init`, which the worker serves from memory with the VM's SSH keys in its variables. The variables also carry the host action client, names, and usage in `--actions` VMs, and the NICs and names in VMs on private networks.
+2. It mounts the three disks while it configures the network ([network.md](network.md)): `base.img` read-only on `/run/omvm/lower`, `overlay.img` on `/run/omvm/disk`, and `storage.img`. It uses the `socat` inside `base.img` to start relaying SSH, then creates an overlayfs on `/run/omvm/root` with `/run/omvm/lower` as the lower layer and `/run/omvm/disk/upper` as the upper layer.
+3. It mounts `/run` and `/tmp` of the overlay and writes the SSH host key, `authorized_keys`, and `sshd_config` to `/run/omvm`. In `--actions` VMs, it writes `omvm-action` and a copy per host action to `/run/omvm/bin` and the host action usage to `/run/omvm/usage`. None of this is written to the overlay. It moves the `storage.img` mount to `/storage`.
+4. It makes the overlay the new root with `unshare -m` and `pivot_root`. In VMs with the SSH agent, private networks, names to remove from `/etc/hosts`, or `start.d` hooks, `/omvm-init services` updates `/etc/hosts` and starts the SSH agent relay before it starts `sshd`; other VMs start `sshd` directly. The outer `omvm-init` then starts relaying stop requests.
 5. The `socat` from step 2 relays vsock port 22 to `sshd`. On the host, libkrun exposes it as `<VM>/ssh.sock`. The `start.d` hooks run once `sshd` listens.
 
-`image create` on a running VM uses `<VM>/freeze.sock` (vsock). The `socat` from step 2 freezes `overlay.img` with the `fsfreeze` in `base.img`, and thaws it when the host sends a newline or closes the connection. `overlay.img` is also bind-mounted on `/mnt` in `base.img`. overlayfs does not follow mounts inside a layer, so the guest's root does not show it.
+`image create` on a running VM uses `<VM>/freeze.sock` (vsock). The `socat` that step 4 starts freezes `overlay.img` with the `fsfreeze` in `base.img`, and thaws it when the host sends a newline or closes the connection. `overlay.img` is also bind-mounted on `/mnt` in `base.img`. overlayfs does not follow mounts inside a layer, so the guest's root does not show it.
 
 A stop request reaches the outer `omvm-init` through `<VM>/ctl.sock` (vsock), which runs `stop.d` once the `start.d` hooks have finished (waiting up to 1 second) and then shuts everything down. It uses only the boot root and the base, so a VM can be stopped even if the guest's sshd, socat, or shell is broken (`stop.d` does not run if the shell is broken).
 
@@ -71,9 +71,8 @@ target-dir = "/storage/target"
 | Item | Reason |
 | --- | --- |
 | `storage.img` (`/storage`: Docker images, containers, and volumes) | Not copied. A new VM gets an empty disk. Docker itself is in the overlay and is saved |
-| `config` (CPU, memory, ports, and whether the SSH agent, host actions, and nested virtualization are used) and networks | Set by `create` and `update` arguments |
-| `guest-config/` (SSH host key and the source of `authorized_keys`) | Generated per VM |
-| `known_hosts`, `ssh_config`, `ssh.sock`, `ctl.sock`, `freeze.sock`, `action.sock`, `actctl.sock`, `net.sock`, `nat.sock`, `nat.lease`, `hosts-generation`, `rescue`, `omvm`, `console.log`, `lease` | Per-VM runtime files |
+| `config` (CPU, memory, ports, host action timeout, and whether NAT, the SSH agent, host actions, and nested virtualization are used) and networks | Set by `create` and `update` arguments |
+| The other files in the VM directory, such as keys, sockets, and logs (see [Host files](#host-files)) | Generated per VM or while it runs |
 | `/run`, `/tmp` | tmpfs |
 
 ### How it works
@@ -93,6 +92,8 @@ All files that `omvm` creates are here. The location is based on `$HOME` on ever
 ```text
 $OMVM_HOME/
 ├── .base/{root/,base.img,versions,format} # Base, cloned for each VM
+├── .bin/<dev>-<inode>-<mtime>/omvm        # omvm that workers run (hard link or copy); start and delete remove those no worker runs
+├── .templates/<disk>-<GiB>g-<version>.img # Empty overlay.img and storage.img of the default size, cloned for each VM
 ├── .staging-<PID>/  .trash-<PID>/         # Left by interrupted create, init, or delete; removed by the next create or init
 ├── .previous-.base/                       # Left by an interrupted init; restored or removed by the next command that needs the base
 ├── networks.conf                          # Private networks: subnets, VMs and their addresses, addresses held for reuse, generation
@@ -103,7 +104,7 @@ $OMVM_HOME/
 │   ├── .staging-<PID>/  .trash-<PID>/     # Left by interrupted save or deletion; removed by the next save
 │   └── <image name>/{root/,base.img,overlay.img,provisioned,format}
 └── <VM name>/
-    ├── config                             # CPU, memory, ports, and whether the SSH agent, host actions, and nested virtualization are used
+    ├── config                             # Settings from create and update
     ├── root/                              # Boot root
     ├── base.img                           # Guest root (lower layer, read-only)
     ├── overlay.img  storage.img           # Sparse files
@@ -119,11 +120,10 @@ $OMVM_HOME/
     ├── action.sock                        # --actions only; Unix socket for host action requests from the guest (vsock)
     ├── actctl.sock                        # --actions only; Unix socket the CLI uses to list and cancel running host actions
     ├── net.sock                           # Unix socket for frames from the workers of VMs on the same networks
-    ├── nat.sock                           # Unix socket for frames from gvproxy
+    ├── nat.sock                           # Legacy path; stale sockets are cleaned up, new NAT does not create it
     ├── hosts-generation                   # Generation of the private networks whose names the guest got last
     ├── rescue                             # Present if the last start used --rescue
-    ├── omvm                               # omvm that the worker runs (hard link or copy)
-    ├── nat.lease                          # Held until gvproxy exits
+    ├── nat.lease                          # Held until the NAT child closes its sockets
     └── lease  console.log                 # The worker holds lease and records its PID and omvm version there
 ```
 
@@ -143,10 +143,8 @@ The E2E tests use `/tmp/omvm-e2e.XXXXXXXX` and delete it on exit. It remains if 
 | macOS: Homebrew packages (`/opt/homebrew`) | You | omvm from `brew install rhoboro/tap/omvm`, libkrun, libkrunfw, e2fsprogs. May be shared with other software |
 | Linux: distribution packages or `make install` | You | libkrun, libkrunfw, e2fsprogs. libkrun built from source installs to `/usr/local` by default |
 
-`omvm` creates gvproxy's configuration and socket in `/tmp/omvm-gvproxy.XXXXXXXX` at startup and removes them once connected.
-
 `omvm` does not create: `~/.ssh/known_hosts` (it sets `UserKnownHostsFile` to a per-VM file), launchd or systemd services, keychain items, or files in `~/.config`.
 
 ### Running processes
 
-A VM runs as an `omvm __worker <VM directory> <fd> <config directory>` process, detached with `setsid`. A `gvproxy` child process provides NAT on both platforms. Each running host action has an `omvm __action_monitor` helper process. A VM is considered running while the worker holds the `flock` on `<VM name>/lease`.
+A VM runs as an `omvm __worker <VM directory> <fd> <config directory>` process, detached with `setsid`. With NAT enabled, an `omvm __nat` child process relays guest traffic; it receives the worker's connected Unix datagram socket and lease file descriptors. Each running host action has an `omvm __action_monitor` helper process. A VM is considered running while the worker holds the `flock` on `<VM name>/lease`.

@@ -1,4 +1,5 @@
-use crate::{HOMEBREW, Result, err, lock::LifecycleGuard, remove_file_if_exists};
+use crate::lock::{LifecycleGuard, StateGuard};
+use crate::{HOMEBREW, Result, VERSION, err, file};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -39,6 +40,51 @@ impl Disk {
         format(&self.path(dir), u64::from(size_gib) * GIB, self.label())
     }
 
+    pub fn default_gib(self) -> u32 {
+        match self {
+            Self::Overlay => 20,
+            Self::Storage => 10,
+        }
+    }
+
+    /// Clones a cached empty image for the default size, or formats a fresh one.
+    pub fn create_from_template(
+        self,
+        state: &Path,
+        dir: &Path,
+        size_gib: u32,
+        _shared: &StateGuard,
+    ) -> Result<()> {
+        if size_gib != self.default_gib() {
+            return self.create(dir, size_gib);
+        }
+        clone(&self.template(state)?, &self.path(dir))
+    }
+
+    /// The cached empty image of the default size, formatted by this release. Formatting
+    /// it removes the other releases' images.
+    fn template(self, state: &Path) -> Result<PathBuf> {
+        let templates = state.join(".templates");
+        let name = format!("{}-{}g-{VERSION}.img", self.name(), self.default_gib());
+        let template = templates.join(&name);
+        if template.is_file() {
+            return Ok(template);
+        }
+        file::create_private_dir(&templates)?;
+        let prefix = format!("{}-", self.name());
+        for entry in fs::read_dir(&templates)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                file::remove_if_exists(&entry.path())?;
+            }
+        }
+        let tmp = templates.join(format!(".{name}.{}", std::process::id()));
+        stage_image(&template, &tmp, |path| {
+            format(path, u64::from(self.default_gib()) * GIB, self.label())
+        })?;
+        Ok(template)
+    }
+
     /// Capacity in whole GiB and bytes allocated on the host, from the same metadata.
     /// Blocks shared with clones count in full.
     pub fn usage(self, dir: &Path) -> io::Result<(Option<u32>, u64)> {
@@ -55,17 +101,11 @@ impl Disk {
         }
         let path = self.path(dir);
         let staged = dir.join(format!("{}.resize", self.name()));
-        remove_file_if_exists(&staged)?;
-        // The only commit point is the rename. An interrupted tool can leave a
-        // temporary image behind, but it never edits the VM's active image.
-        if let Err(e) = clone(&path, &staged)
-            .and_then(|()| resize_in_place(&staged, size_gib))
-            .and_then(|()| fs::rename(&staged, &path).map_err(Into::into))
-        {
-            let _ = fs::remove_file(staged);
-            return Err(e);
-        }
-
+        file::remove_if_exists(&staged)?;
+        stage_image(&path, &staged, |copy| {
+            clone(&path, copy)?;
+            resize_in_place(copy, size_gib)
+        })?;
         Ok(true)
     }
 
@@ -89,6 +129,15 @@ impl Disk {
         }
         Ok(capacity_gib(meta.len()) != Some(size_gib))
     }
+}
+
+/// An interrupted tool may leave a temporary image, but never edits the active one.
+fn stage_image(dest: &Path, tmp: &Path, build: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let result = build(tmp).and_then(|()| fs::rename(tmp, dest).map_err(Into::into));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 /// Creates a sparse ext4 image.

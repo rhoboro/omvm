@@ -1,19 +1,13 @@
 //! The guest's NICs on private networks (see `network`): one per network, and the
 //! "omvm-lan" thread that forwards frames between them and the workers of the other VMs
-//! on those networks.
-//!
-//! Workers send each other the frames as Unix datagrams from and to their `net.sock`.
-//! The peers are the VMs on this VM's networks whose lease is held. A starting worker
-//! sends each of them an empty datagram, after which they read the peers again. In case
-//! that datagram is lost, a worker also reads them again, at most once a second, on a
-//! frame from an unknown worker and on a broadcast or unknown destination from its
-//! guest. A peer that refuses a frame is dropped once its lease shows that its worker
-//! is gone; one that restarts keeps its socket path, so nothing changes.
+//! on those networks. docs/network.md#private-networks describes how frames travel and
+//! how workers find their peers.
 use crate::guest::{self, Variables};
 use crate::network::{self, Networks};
-use crate::vmm::libkrun::Context;
 use crate::{Result, sys, vm::Vm};
+use omvm_libkrun::Context;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
@@ -38,14 +32,11 @@ pub fn start(ctx: &Context, vm: &Vm) -> Result<Variables> {
     let mut ifaces = String::new();
     for m in networks.of(vm.name()) {
         let mac = network::mac(m.ip);
-        let (ours, guest) = UnixDatagram::pair()?;
-        for socket in [&ours, &guest] {
-            sys::set_datagram_buffers(socket)?;
-        }
+        let (ours, guest) = sys::datagram_pair()?;
         ours.set_nonblocking(true)?;
         ctx.add_net(guest.into(), mac)?;
         let prefix = networks.subnets[&m.net].prefix;
-        ifaces.push_str(&format!("{} {}/{prefix}\n", network::mac_text(mac), m.ip));
+        let _ = writeln!(ifaces, "{} {}/{prefix}", network::mac_text(mac), m.ip);
         ports.push(Port {
             socket: ours,
             net: m.net.clone(),
@@ -60,10 +51,11 @@ pub fn start(ctx: &Context, vm: &Vm) -> Result<Variables> {
             state: vm.state().to_owned(),
             name: vm.name().to_owned(),
             socket,
+            ports,
             peers: HashMap::new(),
             reloaded: Instant::now(),
         };
-        router.reload(&ports);
+        router.reload();
         for peer in router.peers.values() {
             // Lost if the peer is not taking frames yet; then it reads the peers itself.
             let _ = router.socket.send_to(&[], &peer.socket);
@@ -71,7 +63,7 @@ pub fn start(ctx: &Context, vm: &Vm) -> Result<Variables> {
         std::thread::Builder::new()
             .name("omvm-lan".into())
             .spawn(move || {
-                if let Err(e) = router.run(&ports) {
+                if let Err(e) = router.run() {
                     eprintln!("private network: {e}");
                 }
             })?;
@@ -89,7 +81,7 @@ fn variables(generation: u64, ifaces: String, hosts: Vec<String>) -> Variables {
     variables.set(guest::NET_GENERATION, generation);
     variables.set(guest::NET_IFACES, ifaces);
     variables.set(guest::NET_HOSTS, hosts.join("\n"));
-    variables.set(guest::HOSTS_SCRIPT, guest::HOSTS);
+    variables.set(guest::HOSTS_SCRIPT, network::hosts_script());
     variables
 }
 
@@ -112,17 +104,18 @@ struct Router {
     state: PathBuf,
     name: String,
     socket: UnixDatagram,
+    ports: Vec<Port>,
     peers: HashMap<Mac, Peer>,
     reloaded: Instant,
 }
 
 impl Router {
     /// Returns once libkrun closes a NIC, as the VM exits.
-    fn run(&mut self, ports: &[Port]) -> io::Result<()> {
+    fn run(&mut self) -> io::Result<()> {
         let mut buf = vec![0; MAX_FRAME];
         let mut fds: Vec<_> = [&self.socket]
             .into_iter()
-            .chain(ports.iter().map(|p| &p.socket))
+            .chain(self.ports.iter().map(|p| &p.socket))
             .map(|s| sys::pollfd(s.as_raw_fd(), libc::POLLIN))
             .collect();
         loop {
@@ -130,8 +123,8 @@ impl Router {
             if fds[0].revents != 0 {
                 for _ in 0..MAX_DATAGRAMS {
                     match self.socket.recv_from(&mut buf) {
-                        Ok((0, _)) => self.reload(ports),
-                        Ok((n, from)) => self.forward_peer_frame(&buf[..n], &from, ports),
+                        Ok((0, _)) => self.reload(),
+                        Ok((n, from)) => self.forward_peer_frame(&buf[..n], &from),
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) => return Err(e),
                     }
@@ -145,8 +138,8 @@ impl Router {
                     continue;
                 }
                 for _ in 0..MAX_DATAGRAMS {
-                    match ports[i].socket.recv(&mut buf) {
-                        Ok(n) => self.forward_guest_frame(i, &buf[..n], ports),
+                    match self.ports[i].socket.recv(&mut buf) {
+                        Ok(n) => self.forward_guest_frame(i, &buf[..n]),
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) => return Err(e),
                     }
@@ -157,15 +150,15 @@ impl Router {
 
     /// Rereads which VMs share this VM's networks and which of them run. Keeps the
     /// current peers if the settings cannot be read.
-    fn reload(&mut self, ports: &[Port]) {
+    fn reload(&mut self) {
         let networks = match Networks::load(&self.state) {
             Ok(networks) => networks,
             Err(e) => return eprintln!("private network: {e}"),
         };
         self.reloaded = Instant::now();
         self.peers.clear();
-        for (port, p) in ports.iter().enumerate() {
-            for m in networks.members.iter().filter(|m| m.net == p.net) {
+        for (port, p) in self.ports.iter().enumerate() {
+            for m in networks.members_of(&p.net) {
                 let Ok(vm) = Vm::load(&self.state, &m.vm) else {
                     continue;
                 };
@@ -183,22 +176,22 @@ impl Router {
     }
 
     /// Reads the peers again unless that was done within `RELOAD_INTERVAL`.
-    fn refresh(&mut self, ports: &[Port]) {
+    fn refresh(&mut self) {
         if self.reloaded.elapsed() >= RELOAD_INTERVAL {
-            self.reload(ports);
+            self.reload();
         }
     }
 
     /// Forwards a frame from the guest's NIC on `port` to the peers on its network that
     /// it is for.
-    fn forward_guest_frame(&mut self, port: usize, frame: &[u8], ports: &[Port]) {
-        if frame.len() < ETHERNET_HEADER || frame[6..12] != ports[port].mac {
+    fn forward_guest_frame(&mut self, port: usize, frame: &[u8]) {
+        if frame.len() < ETHERNET_HEADER || frame[6..12] != self.ports[port].mac {
             return;
         }
         let destination: Mac = frame[..6].try_into().expect("six bytes");
         let broadcast = destination[0] & 1 == 1;
         if broadcast || self.peers.get(&destination).is_none_or(|p| p.port != port) {
-            self.refresh(ports);
+            self.refresh();
         }
         let mut gone = vec![];
         let mut send = |key: &Mac, peer: &Peer| {
@@ -224,7 +217,7 @@ impl Router {
 
     /// Passes a frame to the guest if it comes from the worker of the peer with its source
     /// address.
-    fn forward_peer_frame(&mut self, frame: &[u8], from: &SocketAddr, ports: &[Port]) {
+    fn forward_peer_frame(&mut self, frame: &[u8], from: &SocketAddr) {
         if frame.len() < ETHERNET_HEADER {
             return;
         }
@@ -235,12 +228,13 @@ impl Router {
                 .filter(|p| from.as_pathname() == Some(p.socket.as_path()))
                 .map(|p| p.port)
         };
-        if sender(&self.peers).is_none() {
-            self.refresh(ports);
-        }
-        if let Some(port) = sender(&self.peers) {
+        let port = sender(&self.peers).or_else(|| {
+            self.refresh();
+            sender(&self.peers)
+        });
+        if let Some(port) = port {
             // A guest that is not reading loses the frame.
-            let _ = ports[port].socket.send(frame);
+            let _ = self.ports[port].socket.send(frame);
         }
     }
 }

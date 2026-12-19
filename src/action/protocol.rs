@@ -16,7 +16,7 @@
 //! learns where a request ends from its lengths.
 use crate::{Result, err, name};
 use std::ffi::OsString;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Take};
 use std::os::unix::ffi::OsStringExt;
 
 pub const REQUEST_VERSION: &str = "omvm-action/4";
@@ -60,40 +60,35 @@ pub struct Request {
     pub input_len: usize,
 }
 
-/// Reads a header, leaving the rest of `input` unread. `budget` limits the request.
-pub fn read_header(input: &mut impl BufRead, budget: &mut usize) -> Result<Header> {
-    let version = String::from_utf8(read_field(input, budget)?).unwrap_or_default();
+/// Reads a header, leaving stdin unread but counting it against the request limit.
+pub fn read_header(input: &mut impl BufRead) -> Result<Header> {
+    let mut input = input.take(MAX_REQUEST as u64);
+    let version = String::from_utf8(read_field(&mut input)?).unwrap_or_default();
     if ![REQUEST_VERSION, STATUS_VERSION, CANCEL_VERSION].contains(&version.as_str()) {
         return Err(err(format!(
             "unsupported request; expected {REQUEST_VERSION}"
         )));
     }
-    let token = String::from_utf8(read_field(input, budget)?).unwrap_or_default();
+    let token = String::from_utf8(read_field(&mut input)?).unwrap_or_default();
     name::check("token", &token)?;
     Ok(match version.as_str() {
         STATUS_VERSION => Header::Status { token },
         CANCEL_VERSION => Header::Cancel { token },
-        _ => Header::Action(read_request(input, budget, token)?),
+        _ => Header::Action(read_request(&mut input, token)?),
     })
 }
 
-/// Answers a status query.
-pub fn write_status(mut output: impl Write, code: i32) -> io::Result<()> {
-    writeln!(output, "{code}")
-}
-
 /// Reads the rest of a request with `token`.
-fn read_request(input: &mut impl BufRead, budget: &mut usize, token: String) -> Result<Request> {
-    let mut field = || read_field(input, budget);
-    let name = String::from_utf8(field()?).unwrap_or_default();
+fn read_request(input: &mut Take<impl BufRead>, token: String) -> Result<Request> {
+    let name = String::from_utf8(read_field(input)?).unwrap_or_default();
     name::check("action", &name)?;
-    let argc: usize = String::from_utf8(field()?)?.parse()?;
+    let argc: usize = String::from_utf8(read_field(input)?)?.parse()?;
     let args = (0..argc)
-        .map(|_| field().map(OsString::from_vec))
+        .map(|_| read_field(input).map(OsString::from_vec))
         .collect::<Result<_>>()?;
     let mut context = vec![];
     loop {
-        let pair = field()?;
+        let pair = read_field(input)?;
         if pair.is_empty() {
             break;
         }
@@ -107,8 +102,8 @@ fn read_request(input: &mut impl BufRead, budget: &mut usize, token: String) -> 
             context.push((key, OsString::from_vec(pair[eq + 1..].to_vec())));
         }
     }
-    let input_len: usize = String::from_utf8(field()?)?.parse()?;
-    if input_len > *budget {
+    let input_len: usize = String::from_utf8(read_field(input)?)?.parse()?;
+    if input_len as u64 > input.limit() {
         return Err(too_large());
     }
     Ok(Request {
@@ -125,13 +120,12 @@ fn too_large() -> Box<dyn std::error::Error> {
 }
 
 /// One NUL-terminated field, leaving subsequent fields and stdin in the reader.
-fn read_field(input: &mut impl BufRead, budget: &mut usize) -> Result<Vec<u8>> {
+fn read_field(input: &mut Take<impl BufRead>) -> Result<Vec<u8>> {
     let mut field = vec![];
-    let n = input.take(*budget as u64).read_until(0, &mut field)?;
-    *budget -= n;
+    input.read_until(0, &mut field)?;
     if field.pop() == Some(0) {
         Ok(field)
-    } else if *budget == 0 {
+    } else if input.limit() == 0 {
         Err(too_large())
     } else {
         Err(io::Error::from(io::ErrorKind::UnexpectedEof).into())
@@ -149,8 +143,8 @@ mod tests {
     use super::*;
     use std::io::BufReader;
 
-    fn parse(bytes: &[u8]) -> Result<Header> {
-        read_header(&mut &bytes[..], &mut { MAX_REQUEST })
+    fn parse(mut bytes: &[u8]) -> Result<Header> {
+        read_header(&mut bytes)
     }
 
     #[test]
@@ -180,8 +174,8 @@ mod tests {
     fn requests_keep_arguments_and_known_context_only() {
         let mut input = &b"pr\x002\0a b\0\0OMVM_PWD=/x=y\0PATH=/evil\0junk\0\
 OMVM_UID=\0\x005\0stdin"[..];
-        let mut budget = MAX_REQUEST;
-        let request = read_request(&mut input, &mut budget, "t".into()).unwrap();
+        let mut reader = (&mut input).take(MAX_REQUEST as u64);
+        let request = read_request(&mut reader, "t".into()).unwrap();
         assert_eq!(
             request,
             Request {
@@ -229,16 +223,17 @@ OMVM_UID=\0\x005\0stdin"[..];
         let bytes = [header.as_slice(), b"a\0b\nc"].concat();
         for capacity in [3, 128] {
             let mut reader = BufReader::with_capacity(capacity, bytes.as_slice());
-            let mut budget = bytes.len();
-            let request = read_request(&mut reader, &mut budget, "t".into()).unwrap();
+            let mut limited = (&mut reader).take(bytes.len() as u64);
+            let request = read_request(&mut limited, "t".into()).unwrap();
             assert_eq!(request.args, ["argument"]);
-            assert_eq!(budget, request.input_len);
+            assert_eq!(limited.limit(), request.input_len as u64);
             let mut stdin = vec![0; request.input_len];
             reader.read_exact(&mut stdin).unwrap();
             assert_eq!(stdin, b"a\0b\nc");
 
-            let mut reader = BufReader::with_capacity(capacity, bytes.as_slice());
-            let error = read_request(&mut reader, &mut (header.len() - 1), "t".into()).unwrap_err();
+            let reader = BufReader::with_capacity(capacity, bytes.as_slice());
+            let mut limited = reader.take(header.len() as u64 - 1);
+            let error = read_request(&mut limited, "t".into()).unwrap_err();
             assert!(error.to_string().contains("exceeds"), "{error}");
         }
     }

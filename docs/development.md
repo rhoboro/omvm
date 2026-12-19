@@ -6,11 +6,15 @@ English | [日本語](ja/development.md)
 
 ```sh
 cargo build
-cargo clippy --all-targets
-cargo test
+cargo fmt --all --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
+sh tests/guest_action.sh
 ```
 
-The minimum supported Rust version is `rust-version` in `Cargo.toml`. Check it with `cargo +<version> clippy --all-targets`.
+`tests/guest_action.sh` checks the guest's host action client with a stub `socat`. `cargo test --workspace` runs the Rust unit and integration tests.
+
+The minimum supported Rust version is `rust-version` in `Cargo.toml`. Check it with `cargo +<version> clippy --workspace --all-targets`.
 
 ## E2E tests
 
@@ -26,7 +30,7 @@ Without a group, all groups except `docker` run. A step that takes more than 5 m
 | Group | Covers |
 | --- | --- |
 | `base` | Building the base with `omvm init` (uses the external network) |
-| `ssh` | SSH, agent forwarding, `cp`, `url` |
+| `ssh` | SSH, agent forwarding, `exec`, `stats`, `cp`, `url` |
 | `net` | TCP and UDP port mapping, including ranges, `forward` |
 | `network` | Private networks: names, TCP and UDP between VMs, updates to running guests |
 | `docker` | Docker Compose (uses the external network without `OMVM_E2E_IMAGE`) |
@@ -47,7 +51,7 @@ Create the image for `OMVM_E2E_IMAGE` as follows.
 
 ```sh
 export OMVM_CONFIG_DIR=$(mktemp -d)
-cp -R config/scripts "$OMVM_CONFIG_DIR/"
+cp -R tests/scripts "$OMVM_CONFIG_DIR/"
 echo 'sudo apt-get update && sudo apt-get install -y --no-install-recommends busybox-static git' >"$OMVM_CONFIG_DIR/init.sh"
 omvm create e2e-tools --no-image --mem 1536M --disk 1 --overlay 2
 omvm run e2e-tools docker
@@ -55,7 +59,7 @@ omvm image create e2e-tools e2e-tools
 omvm delete e2e-tools -f
 ```
 
-From macOS, you can run the Linux E2E tests inside a `--nested` VM. `tests/setup-linux.sh` installs libkrun, gvproxy, and the other tools, and builds `omvm` from source.
+From macOS, you can run the Linux E2E tests inside a `--nested` VM. `tests/setup-linux.sh` installs libkrun and the other tools, and builds `omvm` from source.
 
 ```sh
 omvm create linux --nested
@@ -68,7 +72,7 @@ echo 'cd omvm && PATH="$HOME/.local/bin:$PATH" OMVM_BIN=$PWD/target/release/omvm
 
 ## Benchmarks
 
-Requires Python 3. Times each command in a scratch state directory and prints the median, minimum, and maximum in ms, daily commands first. They run on a VM as in [usage](usage.md): created from an image with Docker, with `--ssh-agent`, `--actions`, and a forwarded port, and reached with `ssh NAME.omvm`, which also calls a host action. A minimal VM without them follows.
+Requires Python 3. Times each command in a scratch state directory and prints the median, minimum, and maximum in ms, daily commands first. They run on a VM as in [usage](usage.md): created from an image with Docker, with `--ssh-agent`, `--actions`, and a forwarded port, and reached with `omvm ssh` and `omvm exec`, which also calls a host action. A minimal VM without them follows.
 
 ```sh
 cargo build --release
@@ -92,5 +96,5 @@ OMVM_BIN=$PWD/target/release/omvm OMVM_BENCH_BASE=$OMVM_HOME/.base \
 
 - New versions must read the on-disk state written by previous versions. Make additions default to previous behavior. Bump `FORMAT` in `src/main.rs` only when compatibility cannot otherwise be preserved; older formats are then refused. Until 1.0, do not implement migration.
 - Keep `omvm __proxy STATE CONFIG NAME`, the stop request over `ctl.sock`, the freeze exchange over `freeze.sock`, the `list` and `cancel ID` commands over `actctl.sock`, and the PID on the first line of `lease` unchanged. Stopped VMs keep the `ssh_config` of the release that started them, and running VMs keep their worker and guest bootstrap.
-- `config/` is an example. `omvm` provides no extra functions or environment variables for scripts to rely on.
+- The scripts in [recipes.md](recipes.md) are examples. `omvm` provides no extra functions or environment variables for scripts to rely on.
 - The English docs are primary. When you change them, update the Japanese translations (`README.ja.md`, `docs/ja/`) too.

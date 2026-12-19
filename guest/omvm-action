@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the host's actions/NAME in the config directory: omvm-action NAME [ARG...], or NAME [ARG...]
 # through a copy named NAME; without arguments, lists the actions' usage. src/action/
-# sets ACTION_PORT, REQUEST_VERSION, STATUS_VERSION and CANCEL_VERSION (src/guest.rs)
+# sets STAGE, ACTION_PORT, REQUEST_VERSION, STATUS_VERSION and CANCEL_VERSION (src/guest.rs)
 # below the shebang, and its protocol.rs defines what this script sends. The script's
 # stdout and stderr both arrive on stdout, and its exit status becomes this command's.
 set -eu
@@ -15,7 +15,9 @@ send)
     ;;
 status)
     printf '%s\0%s\0' "$STATUS_VERSION" "$OMVM_ACTION_TOKEN"
-    exec cat >&4
+    IFS= read -r status || exit 0
+    printf '%s\n' "$status" >&4
+    exit 0
     ;;
 cancel)
     printf '%s\0%s\0' "$CANCEL_VERSION" "$OMVM_ACTION_TOKEN"
@@ -25,18 +27,34 @@ esac
 name=${0##*/}
 if [ "$name" = omvm-action ]; then
     # Written by /omvm-init.
-    [ $# -gt 0 ] || exec cat /run/omvm/usage
+    [ $# -gt 0 ] || exec cat "$STAGE/usage"
     name=$1
     shift
 fi
 
 # All of stdin first: the request carries its length. A terminal is not forwarded:
 # the request would wait for Ctrl-D even if the script never reads it.
-input=$(mktemp)
-message=$(mktemp)
+IFS= read -r token </proc/sys/kernel/random/uuid
+umask 077
+input=/tmp/.omvm-action-$token-in
+message=/tmp/.omvm-action-$token-msg
 trap 'rm -f "$input" "$message"' EXIT
-[ -t 0 ] || cat >"$input"
-token=$(cat /proc/sys/kernel/random/uuid)
+input_len=0
+if [ ! -t 0 ]; then
+    cat >"$input"
+    if [ -s "$input" ]; then
+        input_len=$(($(wc -c <"$input")))
+    fi
+fi
+
+uid=
+gid=
+while read -r k v _; do
+    case $k in
+    Uid:) uid=$v ;;
+    Gid:) gid=$v; break ;;
+    esac
+done </proc/self/status
 
 field() { printf '%s\0' "$1"; }
 # A context variable $1, sent only if its value $2 is set.
@@ -48,8 +66,8 @@ request() {
     field "$#"
     for arg; do field "$arg"; done
     context OMVM_PWD "$PWD"
-    context OMVM_UID "$(id -u)"
-    context OMVM_GID "$(id -g)"
+    context OMVM_UID "$uid"
+    context OMVM_GID "$gid"
     if root=$(git rev-parse --show-toplevel 2>/dev/null); then
         context OMVM_GIT_ROOT "$root"
         branch=$(git symbolic-ref --quiet --short HEAD) || branch=
@@ -63,7 +81,7 @@ request() {
         fi
     fi
     printf '\0'
-    field "$(($(wc -c <"$input")))"
+    field "$input_len"
 }
 
 # Runs this script as $1 (send, status or cancel) on a new connection. With nofork, socat becomes the script, so
@@ -74,13 +92,13 @@ connect() {
     mode=$1
     shift
     OMVM_ACTION_IO=$mode OMVM_ACTION_MESSAGE=$message OMVM_ACTION_TOKEN=$token \
-        exec "$@" socat -d0 "VSOCK-CONNECT:2:$ACTION_PORT" EXEC:/run/omvm/bin/omvm-action,nofork 4>&1
+        exec "$@" socat -d0 "VSOCK-CONNECT:2:$ACTION_PORT" "EXEC:$STAGE/bin/omvm-action,nofork" 4>&1
 }
 
-{ request "$@"; cat "$input"; } >"$message"
+{ request "$@"; [ "$input_len" = 0 ] || cat "$input"; } >"$message"
 # Keep the shell free to handle SIGINT while the transport is blocked on output.
 transport=
-# shellcheck disable=SC2317 # Called through the signal traps below.
+# shellcheck disable=SC2317,SC2329 # Called through the signal traps below.
 interrupt() {
     trap '' INT TERM HUP
     (connect cancel timeout -k 1s 3s) || :

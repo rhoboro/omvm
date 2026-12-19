@@ -3,11 +3,11 @@
 //! (see `vmm::lan`), and [`sync`] brings the names in running guests up to date.
 pub mod sync;
 
-use crate::{Result, err, lock, name, replace_file};
-use std::collections::BTreeMap;
+use crate::guest::{self, Variables};
+use crate::{Result, err, file, lock, name};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 use std::fs;
-use std::io;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::str::FromStr;
@@ -91,6 +91,17 @@ impl FromStr for Subnet {
     }
 }
 
+/// The guest's script that writes the names to `/etc/hosts`, with its variables.
+pub fn hosts_script() -> String {
+    hosts_variables().after_shebang(guest::HOSTS)
+}
+
+fn hosts_variables() -> Variables {
+    let mut variables = Variables::default();
+    variables.set(guest::STAGE, guest::STAGE_DIR);
+    variables
+}
+
 /// The MAC address of the NIC with `ip`: 02:00: and the address's four bytes.
 /// Subnets do not overlap, so neither do these.
 pub fn mac(ip: Ipv4Addr) -> [u8; 6] {
@@ -102,7 +113,8 @@ pub fn mac_text(mac: [u8; 6]) -> String {
     mac.map(|b| format!("{b:02x}")).join(":")
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Sorts by network, then VM.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Member {
     pub net: String,
     pub vm: String,
@@ -142,11 +154,11 @@ fn label_ok(name: &str) -> bool {
 
 impl Networks {
     pub fn load(state: &Path) -> Result<Self> {
-        match fs::read_to_string(state.join(FILE)) {
-            Ok(text) => Self::parse(&text).map_err(|e| err(format!("{FILE}: {e}"))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(err(format!("read {FILE}: {e}"))),
-        }
+        let text = file::if_exists(fs::read_to_string(state.join(FILE)))
+            .map_err(|e| err(format!("read {FILE}: {e}")))?;
+        text.map_or(Ok(Self::default()), |text| {
+            Self::parse(&text).map_err(|e| err(format!("{FILE}: {e}")))
+        })
     }
 
     fn parse(text: &str) -> Result<Self> {
@@ -176,9 +188,7 @@ impl Networks {
                 _ => return Err(invalid()),
             }
         }
-        networks
-            .members
-            .sort_by(|a, b| (&a.net, &a.vm).cmp(&(&b.net, &b.vm)));
+        networks.members.sort();
         Ok(networks)
     }
 
@@ -205,7 +215,7 @@ impl Networks {
         change(&mut after)?;
         if after != before {
             after.generation += 1;
-            replace_file(&state.join(FILE), &after.text())?;
+            file::save(&state.join(FILE), &after.text())?;
         }
         Ok(Change { before, after })
     }
@@ -270,7 +280,7 @@ impl Networks {
         Ok(())
     }
 
-    fn members_of<'a>(&'a self, net: &'a str) -> impl Iterator<Item = &'a Member> {
+    pub fn members_of<'a>(&'a self, net: &'a str) -> impl Iterator<Item = &'a Member> {
         self.members.iter().filter(move |m| m.net == net)
     }
 
@@ -355,34 +365,45 @@ impl Networks {
                 ip,
             });
         }
-        self.members
-            .sort_by(|a, b| (&a.net, &a.vm).cmp(&(&b.net, &b.vm)));
+        self.members.sort();
         Ok(())
+    }
+
+    /// The VMs whose guests may lack a change to VM `vm`'s networks: those on its networks
+    /// and, as it may have left them, on networks with retired addresses.
+    fn maybe_outdated<'a>(&'a self, vm: &'a str) -> Vec<&'a str> {
+        let nets: BTreeSet<&str> = self
+            .of(vm)
+            .map(|m| m.net.as_str())
+            .chain(self.retired.iter().map(|r| r.net.as_str()))
+            .collect();
+        let vms: BTreeSet<&str> = self
+            .members
+            .iter()
+            .filter(|m| nets.contains(m.net.as_str()))
+            .map(|m| m.vm.as_str())
+            .collect();
+        vms.into_iter().collect()
     }
 
     /// The `/etc/hosts` lines of VM `vm`, by address: each VM it shares a network with,
     /// by `VM.NET.omvm` for each shared network and by `VM.omvm` if they share only one.
     pub fn hosts(&self, vm: &str) -> Vec<String> {
-        let mut peers: BTreeMap<&str, Vec<&Member>> = BTreeMap::new();
-        for mine in self.of(vm) {
-            for m in self.members_of(&mine.net).filter(|m| m.vm != vm) {
-                peers.entry(&m.vm).or_default().push(m);
-            }
-        }
-        let mut lines: Vec<(Ipv4Addr, String)> = vec![];
-        for (peer, shared) in &peers {
-            for m in shared {
-                let mut names = format!("{peer}.{}.omvm", m.net);
-                if shared.len() == 1 {
-                    let _ = write!(names, " {peer}.omvm");
+        let mut peers: Vec<&Member> = self
+            .of(vm)
+            .flat_map(|mine| self.members_of(&mine.net))
+            .filter(|m| m.vm != vm)
+            .collect();
+        peers.sort_by_key(|m| m.ip);
+        peers
+            .iter()
+            .map(|Member { net, vm, ip }| {
+                let mut line = format!("{ip}  {vm}.{net}.omvm");
+                if peers.iter().filter(|m| m.vm == *vm).count() == 1 {
+                    let _ = write!(line, " {vm}.omvm");
                 }
-                lines.push((m.ip, names));
-            }
-        }
-        lines.sort();
-        lines
-            .into_iter()
-            .map(|(ip, names)| format!("{ip}  {names}"))
+                line
+            })
             .collect()
     }
 }
@@ -403,6 +424,12 @@ mod tests {
 
     fn ip(net: &Networks, net_name: &str, vm: &str) -> Ipv4Addr {
         net.of(vm).find(|m| m.net == net_name).unwrap().ip
+    }
+
+    #[test]
+    fn the_host_sets_what_the_hosts_script_reads() {
+        let names = hosts_variables().names();
+        assert_eq!(names, guest::reads::names(&[guest::reads::HOSTS]));
     }
 
     #[test]
@@ -541,6 +568,32 @@ retired net1 172.30.50.14 6
         }
         n.delete("net1").unwrap();
         assert!(n.retired.is_empty());
+    }
+
+    #[test]
+    fn outdated_guests_are_found_after_joining_and_leaving() {
+        let mut n = Networks::default();
+        for net in ["net1", "net2", "net3"] {
+            n.create(net, None, NAT).unwrap();
+        }
+        for (vm, net) in [("b", "net1"), ("c", "net2"), ("d", "net3")] {
+            n.set(vm, &nets(&[net]), stopped).unwrap();
+        }
+        let outdated = |_: &str| Some(0);
+        n.generation = 1;
+        n.set("a", &nets(&["net1", "net2"]), outdated).unwrap();
+        assert_eq!(n.maybe_outdated("a"), ["a", "b", "c"]);
+        n.generation = 2;
+        n.set("a", &nets(&["net1"]), outdated).unwrap();
+        assert_eq!(n.maybe_outdated("a"), ["a", "b", "c"]);
+        // c still lacks the change after another one.
+        n.generation = 3;
+        n.set("d", &[], outdated).unwrap();
+        assert!(n.maybe_outdated("a").contains(&"c"));
+        // Once every guest has the changes.
+        n.generation = 4;
+        n.set("a", &nets(&["net1"]), |_| Some(4)).unwrap();
+        assert_eq!(n.maybe_outdated("a"), ["a", "b"]);
     }
 
     #[test]

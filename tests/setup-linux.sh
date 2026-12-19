@@ -24,7 +24,6 @@ if [ ! -x ~/.cargo/bin/cargo ]; then
 fi
 # shellcheck disable=SC1090 # Created by rustup.
 . ~/.cargo/env
-sh "$src/scripts/install-gvproxy.sh" "$HOME/.local/bin"
 # Downloads $1 to $2 and checks its SHA-256 $3.
 fetch() {
     curl -fsSL --retry 2 "$1" -o "$2"

@@ -10,7 +10,31 @@ checksum = "2874a2af47a2325c2001a6e6fad9b16a53b802102b528163885171cf92b15976"
 
 [[package]]
 name = "omvm"
-version = "0.4.1"
+version = "0.5.0"
+dependencies = [
+ "libc",
+ "omvm-libkrun",
+ "omvm-nat",
+ "omvm-pin",
+]
+
+[[package]]
+name = "omvm-libkrun"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "omvm-nat"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "omvm-pin"
+version = "0.1.0"
 dependencies = [
  "libc",
 ]

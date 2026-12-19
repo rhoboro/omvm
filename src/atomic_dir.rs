@@ -1,5 +1,6 @@
 //! Directories that appear and disappear whole: VMs, the base, and images.
 use crate::Result;
+use crate::file;
 use crate::lock::StateGuard;
 use std::ffi::OsString;
 use std::fs;
@@ -46,11 +47,7 @@ pub fn restore(dest: &Path, _shared: &StateGuard) -> io::Result<bool> {
         let _ = fs::remove_dir_all(&backup);
         return Ok(true);
     }
-    match fs::rename(backup, dest) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
+    Ok(file::if_exists(fs::rename(backup, dest))?.is_some())
 }
 
 fn replace_by_rename(staged: &Path, dest: &Path) -> io::Result<()> {
@@ -98,7 +95,10 @@ pub fn remove(dir: &Path) -> Result<()> {
 /// Deletes what interrupted commands left in `parent`. The state lock keeps staging
 /// directories that are still in use out of sight; trash is never needed again.
 fn sweep(parent: &Path) {
-    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         // Best effort: the next sweep tries again.
@@ -109,7 +109,7 @@ fn sweep(parent: &Path) {
 }
 
 fn remove_if_exists(dir: &Path) -> io::Result<()> {
-    crate::ignore_missing(fs::remove_dir_all(dir))
+    file::if_exists(fs::remove_dir_all(dir)).map(drop)
 }
 
 #[cfg(test)]

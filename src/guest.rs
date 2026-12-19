@@ -2,8 +2,8 @@
 //! sets right after their shebang, the replies of `/omvm-init` on its vsock ports, and
 //! the lines that the host reads from the guest's console. The tests check the scripts
 //! against these definitions.
-use crate::ssh;
 use std::fmt::Display;
+use std::fmt::Write as _;
 
 /// Starts and stops the guest, as its init. See `vmm`.
 pub const INIT: &str = include_str!("../guest/omvm-init");
@@ -11,12 +11,32 @@ pub const INIT: &str = include_str!("../guest/omvm-init");
 pub const BUILD: &str = include_str!("../guest/omvm-build");
 /// Writes the private networks' names to `/etc/hosts`. See `network::sync`.
 pub const HOSTS: &str = include_str!("../guest/omvm-hosts");
+/// Prints the guest's resource usage. See `commands::stats`.
+pub const STATS: &str = include_str!("../guest/omvm-stats");
 /// The guest's command for host actions. See `action`.
 pub const ACTION: &str = include_str!("../guest/omvm-action");
+
+/// The guest's directory, on a tmpfs, for what omvm sets up at each boot.
+pub const STAGE_DIR: &str = "/run/omvm";
+
+/// `s` as a single-quoted word for the guest's shell.
+pub fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Text from the guest without control characters, with which the guest could drive the
+/// host's terminal.
+pub fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
 
 /// The name of a variable that the host sets in a guest script.
 #[derive(Clone, Copy)]
 pub struct Variable(&'static str);
+
+// Set in INIT, HOSTS and ACTION.
+/// STAGE_DIR.
+pub const STAGE: Variable = Variable("STAGE");
 
 // Set in INIT and BUILD.
 pub const BASE_LABEL: Variable = Variable("BASE_LABEL");
@@ -93,8 +113,8 @@ impl Variables {
         let (shebang, body) = script.split_once('\n').expect("guest script has a shebang");
         let mut text = format!("{shebang}\n");
         for assignment in &self.assignments {
-            let value = ssh::quote(&assignment.value);
-            text.push_str(&format!("{}={value}\n", assignment.variable.0));
+            let value = quote(&assignment.value);
+            let _ = writeln!(text, "{}={value}", assignment.variable.0);
         }
         text.push_str(body);
         text
@@ -131,10 +151,8 @@ pub mod reads {
     use std::collections::BTreeSet;
 
     pub const INIT_EVERY_BOOT: &[Variable] = &[
+        STAGE,
         BASE_LABEL,
-        ADDRESS,
-        GATEWAY,
-        DNS,
         MTU,
         GUEST_USER,
         OVERLAY_LABEL,
@@ -145,12 +163,22 @@ pub mod reads {
         AUTHORIZED_KEY,
         HOST_KEY,
     ];
+    pub const INIT_NAT: &[Variable] = &[ADDRESS, GATEWAY, DNS];
+    /// Without NAT.
+    pub const INIT_DNS: &[Variable] = &[DNS];
     pub const INIT_RESCUE: &[Variable] = &[RESCUE];
     pub const INIT_AGENT: &[Variable] = &[AGENT_PORT];
     pub const INIT_ACTIONS: &[Variable] = &[ACTION_CLIENT, ACTION_NAMES, ACTION_USAGE];
     pub const INIT_NETWORKS: &[Variable] = &[NET_GENERATION, NET_IFACES, NET_HOSTS, HOSTS_SCRIPT];
     pub const BUILDER: &[Variable] = &[BASE_LABEL, ADDRESS, GATEWAY, DNS, MTU, GUEST_USER, DONE];
-    pub const CLIENT: &[Variable] = &[ACTION_PORT, REQUEST_VERSION, STATUS_VERSION, CANCEL_VERSION];
+    pub const HOSTS: &[Variable] = &[STAGE];
+    pub const CLIENT: &[Variable] = &[
+        STAGE,
+        ACTION_PORT,
+        REQUEST_VERSION,
+        STATUS_VERSION,
+        CANCEL_VERSION,
+    ];
 
     pub fn names(groups: &[&[Variable]]) -> BTreeSet<&'static str> {
         groups
@@ -193,6 +221,7 @@ mod tests {
     fn the_scripts_read_the_variables_that_the_host_sets() {
         let init = [
             reads::INIT_EVERY_BOOT,
+            reads::INIT_NAT,
             reads::INIT_RESCUE,
             reads::INIT_AGENT,
             reads::INIT_ACTIONS,
@@ -200,7 +229,7 @@ mod tests {
         ];
         assert_reads(INIT, &init, &["PATH"]);
         assert_reads(BUILD, &[reads::BUILDER], &[]);
-        assert_reads(HOSTS, &[], &[]);
+        assert_reads(HOSTS, &[reads::HOSTS], &[]);
         let own = [
             "OMVM_ACTION_IO",
             "OMVM_ACTION_MESSAGE",
@@ -208,6 +237,18 @@ mod tests {
             "PWD",
         ];
         assert_reads(ACTION, &[reads::CLIENT], &own);
+    }
+
+    #[test]
+    fn escapes_shell_arguments() {
+        for value in ["", "abc", "space space", "it's\n$HOME`date`", "'(cmd);*"] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("printf %s {}", quote(value)))
+                .output()
+                .unwrap();
+            assert_eq!(out.stdout, value.as_bytes());
+        }
     }
 
     #[test]

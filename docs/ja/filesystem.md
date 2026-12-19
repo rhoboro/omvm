@@ -14,13 +14,13 @@
 
 起動の流れ（`guest/omvm-init`）:
 
-1. libkrun が `<VM>/root/`（Alpine minirootfs の起動用ルート、virtiofs、読み取り専用）をルートとして起動し、`/omvm-init` を実行します。`/omvm-init` はワーカーがメモリから提供し、VM の SSH 鍵を変数に含みます。`--actions` の VM ではホストアクションのクライアント、名前、使い方も、プライベートネットワークに所属する VM では NIC と名前も含みます。
-2. `base.img` を読み取り専用で `/run/omvm/lower` にマウントし、その中の `socat` で停止要求と SSH の中継を始めます。`overlay.img` は `/run/omvm/disk` にマウントします。`/run/omvm/lower` を下層、`/run/omvm/disk/upper` を上層とする overlayfs を `/run/omvm/root` に作ります。
-3. `unshare -m` と `pivot_root` で overlay を新しいルートにして、`/storage` をマウントし、ネットワークを設定します（[network.md](network.md)）。
-4. SSH ホスト鍵と `authorized_keys` を `/run` に書き込みます。`--actions` の VM では、`omvm-action` とホストアクションごとのそのコピーを `/run/omvm/bin` に、ホストアクションの使い方を `/run/omvm/usage` に書き込みます。これらの情報は overlay に書き込まれません。
+1. libkrun が `<VM>/root/`（Alpine minirootfs の BusyBox と musl だけを残した起動用ルート、virtiofs、読み取り専用）をルートとして起動し、`/omvm-init` を実行します。`/omvm-init` はワーカーがメモリから提供し、VM の SSH 鍵を変数に含みます。`--actions` の VM ではホストアクションのクライアント、名前、使い方も、プライベートネットワークに所属する VM では NIC と名前も含みます。
+2. ネットワークの設定（[network.md](network.md)）と並行して3つのディスクをマウントします。`base.img` は読み取り専用で `/run/omvm/lower` に、`overlay.img` は `/run/omvm/disk` に、`storage.img` も合わせてマウントします。`base.img` 内の `socat` で SSH の中継を始め、`/run/omvm/lower` を下層、`/run/omvm/disk/upper` を上層とする overlayfs を `/run/omvm/root` に作ります。
+3. overlay の `/run` と `/tmp` をマウントし、SSH ホスト鍵、`authorized_keys`、`sshd_config` を `/run/omvm` に書き込みます。`--actions` の VM では、`omvm-action` とホストアクションごとのそのコピーを `/run/omvm/bin` に、ホストアクションの使い方を `/run/omvm/usage` に書き込みます。これらの情報は overlay に書き込まれません。`storage.img` のマウントは `/storage` に移します。
+4. `unshare -m` と `pivot_root` で overlay を新しいルートにします。SSH エージェント、プライベートネットワーク、`/etc/hosts` から消す名前、`start.d` のフックのいずれかがある VM では、`/omvm-init services` が `/etc/hosts` を更新し、SSH エージェントの中継を始めてから `sshd` を起動します。それ以外の VM は `sshd` を直接起動します。その後、外側の `omvm-init` が停止要求の中継を始めます。
 5. 2 の `socat` が vsock の 22 番を `sshd` に中継します。ホスト側では libkrun が `<VM>/ssh.sock` として公開します。`start.d` のフックは `sshd` が待ち受けを始めてから実行します。
 
-起動中の `image create` は `<VM>/freeze.sock`（vsock）を使います。2 の `socat` が `base.img` 内の `fsfreeze` で `overlay.img` を凍結し、ホストが改行を送るか接続を閉じると解除します。`overlay.img` は `base.img` の `/mnt` にもバインドマウントされます。overlayfs は層の中のマウントをたどらないため、ゲストのルートからは見えません。
+起動中の `image create` は `<VM>/freeze.sock`（vsock）を使います。4 で始める `socat` が `base.img` 内の `fsfreeze` で `overlay.img` を凍結し、ホストが改行を送るか接続を閉じると解除します。`overlay.img` は `base.img` の `/mnt` にもバインドマウントされます。overlayfs は層の中のマウントをたどらないため、ゲストのルートからは見えません。
 
 停止要求は `<VM>/ctl.sock`（vsock）で外側の `omvm-init` に届き、`start.d` のフックの終了を待ってから（最大1秒）`stop.d` を実行し、全体を止めます。起動用ルートとベースだけを使うので、ゲスト内の sshd・socat・シェルが壊れていても停止できます（シェルが壊れている場合、`stop.d` は実行されません）。
 
@@ -71,9 +71,8 @@ target-dir = "/storage/target"
 | 項目 | 理由 |
 | --- | --- |
 | `storage.img`（`/storage`、Docker のイメージ・コンテナ・ボリューム） | コピー対象外。新しい VM では空のディスクが作られる。Docker 本体は overlay にあるため保存される |
-| `config`（CPU・メモリ・ポート・SSH エージェント、ホストアクション、入れ子仮想化の利用有無）と所属ネットワーク | `create` と `update` の引数で決まる |
-| `guest-config/`（SSH ホスト鍵、`authorized_keys` の元） | VM ごとに生成する |
-| `known_hosts`、`ssh_config`、`ssh.sock`、`ctl.sock`、`freeze.sock`、`action.sock`、`actctl.sock`、`net.sock`、`nat.sock`、`nat.lease`、`hosts-generation`、`rescue`、`omvm`、`console.log`、`lease` | VM ごとの実行時ファイル |
+| `config`（CPU・メモリ・ポート・ホストアクションのタイムアウト、NAT・SSH エージェント・ホストアクション・入れ子仮想化の利用有無）と所属ネットワーク | `create` と `update` の引数で決まる |
+| VM ディレクトリのその他のファイル（鍵、ソケット、ログなど。[ホスト上のファイル](#ホスト上のファイル)を参照） | VM ごと、または実行中に作られる |
 | `/run`、`/tmp` | tmpfs |
 
 ### 仕組み
@@ -93,6 +92,8 @@ target-dir = "/storage/target"
 ```text
 $OMVM_HOME/
 ├── .base/{root/,base.img,versions,format} # ベース。VM ごとに複製する
+├── .bin/<dev>-<inode>-<mtime>/omvm        # ワーカーが実行する omvm（ハードリンクまたはコピー）。実行中のワーカーがないものは start・delete で消える
+├── .templates/<disk>-<GiB>g-<version>.img # 既定サイズの空の overlay.img・storage.img。VM ごとに複製する
 ├── .staging-<PID>/  .trash-<PID>/         # create・init・delete の中断時に残り、次の create・init で消える
 ├── .previous-.base/                       # init の中断時に残り、次にベースを使うコマンドで復元または削除される
 ├── networks.conf                          # プライベートネットワーク：サブネット、所属 VM とアドレス、再割り当てを保留中のアドレス、世代
@@ -103,7 +104,7 @@ $OMVM_HOME/
 │   ├── .staging-<PID>/  .trash-<PID>/     # 保存・削除の中断時に残り、次の保存で消える
 │   └── <イメージ名>/{root/,base.img,overlay.img,provisioned,format}
 └── <VM名>/
-    ├── config                             # CPU・メモリ・ポート・SSH エージェント、ホストアクション、入れ子仮想化の利用有無
+    ├── config                             # create と update で指定した設定
     ├── root/                              # 起動用ルート
     ├── base.img                           # ゲストのルート（下層、読み取り専用）
     ├── overlay.img  storage.img           # スパースファイル
@@ -119,11 +120,10 @@ $OMVM_HOME/
     ├── action.sock                        # --actions のみ。ゲストからのホストアクションの要求を受ける Unix ソケット（vsock）
     ├── actctl.sock                        # --actions のみ。CLI が実行中のホストアクションを一覧表示・キャンセルする Unix ソケット
     ├── net.sock                           # 同じネットワークの VM のワーカーからフレームを受ける Unix ソケット
-    ├── nat.sock                           # gvproxy からフレームを受ける Unix ソケット
+    ├── nat.sock                           # 旧パス。残ったソケットは削除するが、新しい NAT は作成しない
     ├── hosts-generation                   # ゲストが最後に名前を受け取ったプライベートネットワークの世代
     ├── rescue                             # 直近の起動が --rescue なら存在する
-    ├── omvm                               # ワーカーが実行する omvm（ハードリンクまたはコピー）
-    ├── nat.lease                          # gvproxy が終了するまで保持するロック
+    ├── nat.lease                          # NAT 子プロセスが解放するロック
     └── lease  console.log                 # lease はワーカーが保持し、その PID と omvm のバージョンを記録する
 ```
 
@@ -143,10 +143,8 @@ E2E テストは `/tmp/omvm-e2e.XXXXXXXX` を使い、終了時に削除しま�
 | macOS: Homebrew（`/opt/homebrew`）のパッケージ | ユーザー | `brew install rhoboro/tap/omvm` で入れた omvm、libkrun、libkrunfw、e2fsprogs。他のソフトと共有しうる |
 | Linux: ディストリビューションのパッケージまたは `make install` | ユーザー | libkrun、libkrunfw、e2fsprogs。ソースからビルドした libkrun は既定で `/usr/local` に入る |
 
-`omvm` は起動時に gvproxy の設定とソケットを `/tmp/omvm-gvproxy.XXXXXXXX` に作り、接続後に削除します。
-
 `omvm` が作らないもの: `~/.ssh/known_hosts`（`UserKnownHostsFile` に VM ごとのファイルを指定するため）、launchd / systemd のサービス、キーチェーンの項目、`~/.config` のファイル。
 
 ### 実行中のプロセス
 
-VM は `omvm __worker <VMディレクトリ> <fd> <設定ディレクトリ>` プロセス（`setsid` で切り離し済み）として動きます。どちらの OS でも子プロセスの `gvproxy` が NAT を処理します。実行中のホストアクションごとに、補助プロセスの `omvm __action_monitor` も動きます。ワーカーが `<VM名>/lease` の `flock` を保持している間は、VM が起動中とみなされます。
+VM は `omvm __worker <VMディレクトリ> <fd> <設定ディレクトリ>` プロセス（`setsid` で切り離し済み）として動きます。NAT 有効時は `omvm __nat` 子プロセスが接続済み Unix データグラムソケットと NAT lease のファイルディスクリプターを受け取り、通信を中継します。実行中のホストアクションごとに、補助プロセスの `omvm __action_monitor` も動きます。ワーカーが `<VM名>/lease` の `flock` を保持している間は、VM が起動中とみなされます。

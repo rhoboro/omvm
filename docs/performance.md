@@ -19,26 +19,77 @@ This page records how omvm was made fast: what was adopted, its trade-offs, and 
 
 | Command | Median (ms) | Min (ms) | Max (ms) |
 | --- | ---: | ---: | ---: |
-| `ssh NAME.omvm` | 39 | 33 | 58 |
-| `omvm ssh` | 43 | 37 | 78 |
-| `ssh NAME.omvm` to a stopped VM (starts it) | 190 | 179 | 208 |
-| `omvm run` | 42 | 35 | 83 |
-| `ssh NAME.omvm omvm-action id` (a host action) | 55 | 51 | 268 |
-| `omvm cp` 256 MiB host to VM | 692 | 624 | 833 |
-| `omvm cp` 256 MiB VM to host | 376 | 366 | 398 |
+| `omvm ssh` | 42 | 36 | 49 |
+| `omvm ssh` to a stopped VM (starts it) | 176 | 168 | 182 |
+| `omvm run` | 41 | 35 | 46 |
+| `omvm exec NAME -- omvm-action id` (first host action) | 136 | 132 | 181 |
+| `omvm exec NAME -- omvm-action id` (second host action) | 49 | 42 | 58 |
+| `omvm cp` 256 MiB host to VM | 588 | 546 | 684 |
+| `omvm cp` 256 MiB VM to host | 374 | 368 | 380 |
 | `omvm list` | 3 | 3 | 3 |
-| `omvm stop` after use | 140 | 78 | 148 |
-| `omvm stop` 1 s after `omvm start` | 74 | 52 | 140 |
-| `omvm start` | 136 | 132 | 184 |
-| `omvm create --image` | 167 | 161 | 257 |
-| `omvm delete -f` | 43 | 30 | 47 |
-| `omvm image create` | 84 | 56 | 107 |
-| `omvm create --no-image` | 165 | 156 | 189 |
-| `omvm stop` (minimal) | 29 | 26 | 29 |
-| `omvm start` (minimal) | 127 | 123 | 142 |
-| `omvm image delete` | 27 | 26 | 51 |
+| `omvm stop` after use | 124 | 67 | 135 |
+| `omvm stop` 1 s after `omvm start` | 56 | 49 | 122 |
+| `omvm start` | 121 | 117 | 126 |
+| `omvm create --image` | 142 | 140 | 182 |
+| `omvm delete -f` | 13 | 6 | 22 |
+| `omvm image create` | 83 | 59 | 112 |
+| `omvm create --no-image` | 124 | 120 | 137 |
+| `omvm stop` (minimal) | 11 | 10 | 15 |
+| `omvm start` (minimal) | 109 | 108 | 111 |
+| `omvm image delete` | 14 | 14 | 31 |
 
-## v0.4.0
+## v0.5.0
+
+### Figures
+
+| Command | Median (ms) | Min (ms) | Max (ms) |
+| --- | ---: | ---: | ---: |
+| `omvm ssh` | 42 | 36 | 49 |
+| `omvm ssh` to a stopped VM (starts it) | 176 | 168 | 182 |
+| `omvm run` | 41 | 35 | 46 |
+| `omvm exec NAME -- omvm-action id` (first host action) | 136 | 132 | 181 |
+| `omvm exec NAME -- omvm-action id` (second host action) | 49 | 42 | 58 |
+| `omvm cp` 256 MiB host to VM | 588 | 546 | 684 |
+| `omvm cp` 256 MiB VM to host | 374 | 368 | 380 |
+| `omvm list` | 3 | 3 | 3 |
+| `omvm stop` after use | 124 | 67 | 135 |
+| `omvm stop` 1 s after `omvm start` | 56 | 49 | 122 |
+| `omvm start` | 121 | 117 | 126 |
+| `omvm create --image` | 142 | 140 | 182 |
+| `omvm delete -f` | 13 | 6 | 22 |
+| `omvm image create` | 83 | 59 | 112 |
+| `omvm create --no-image` | 124 | 120 | 137 |
+| `omvm stop` (minimal) | 11 | 10 | 15 |
+| `omvm start` (minimal) | 109 | 108 | 111 |
+| `omvm image delete` | 14 | 14 | 31 |
+
+### Measures
+
+The effects compare medians with v0.4.1 measured the same way.
+
+| Area | Measure | Effect | Trade-off |
+| --- | --- | --- | --- |
+| Create | Link the worker's `omvm` into `$OMVM_HOME/.bin/` once per binary instead of into each VM directory | New VMs no longer pay macOS's first exec through a new link (about 20 ms) | Binaries of older builds remain until a `start` or `delete` finds no worker running them |
+| Create | Clone empty `overlay.img` and `storage.img` of the default size from `$OMVM_HOME/.templates/` instead of formatting them | No `mke2fs` per disk. `create --no-image` went from 165 ms to 126 ms together with the measure above | Other sizes are still formatted |
+| Create | In `create --image`, copy the base and the overlay in parallel | `create --image` went from 171 ms to 143 ms together with the measures above | None |
+| Create | Strip the boot root down to BusyBox, musl, and the applets `omvm-init` uses | `delete -f` went from 38 ms to 14 ms, and `image delete` from 28 ms to 14 ms | `omvm-init` can run only those applets before `pivot_root`. Applies to bases built by this release |
+| Start | Start the NAT child before loading libkrun, and wait on a pipe until it has bound its ports | The NAT binds its ports while libkrun is configured | None |
+| Start | Ask the SSH agent for its keys over `SSH_AUTH_SOCK` instead of running `ssh-add -L` | One exec fewer when starting a `--ssh-agent` VM | None |
+| Boot | Mount the three disks during the network setup, and prepare the guest's `/run`, `/tmp`, keys, host actions, and `sshd_config` with BusyBox before `pivot_root` | No first exec of Ubuntu's 10 MB uutils coreutils (about 3 ms) | None |
+| Boot | Run `/omvm-init services` only with the SSH agent, private networks, names to remove from `/etc/hosts`, or `start.d` hooks, and start `sshd` directly otherwise | `start` went from 135 ms to 120 ms, `start` (minimal) from 126 ms to 111 ms, and `ssh NAME.omvm` to a stopped VM from 193 ms to 169 ms, together with the measures above | None |
+| Boot | Start the stop and freeze relays after `sshd`, and leave an unchanged `/etc/resolv.conf` alone | The relays do not compete with `sshd` for the vCPU. No copy-up of `/etc/resolv.conf` to the overlay | Stop requests are refused until the relay starts; the host retries them |
+| Boot | Wait for SSH readiness on one connection instead of reconnecting every 200 ms, and have the guest's SSH relay retry `sshd` at 1 ms intervals until it listens | Relays retrying for a second per connection no longer pile up and compete with the boot for a 1 vCPU guest's CPU. On Linux in nested KVM, concurrent `start`s went from 25 s to 9 s for 3 VMs, and from the 30 s timeout to 13 s for 4 | None |
+| Stop | Wait for the worker and the NAT to release their locks with a blocking `flock` in a thread instead of polling every 10 ms | `stop` after use went from 151 ms to 100 ms, and `stop` (minimal) from 29 ms to 13 ms, together with the measure below | One thread per wait |
+| Stop | Skip `stop.d` when it has no hooks, and `sync` only if an unmount fails | One `nsenter` and two `sync` fewer | None |
+| Stop | Stop VMs in parallel in `stop --all` and `delete --all`, up to half the host's CPU count at a time | Compared with one VM at a time: with 4 VMs with Docker, `stop --all` went from 175 ms to 61 ms, and with 8 from 329 ms to 149 ms. `delete --all -f` of 8 went from 297 ms to 276 ms. On Linux in nested KVM with 4 CPUs, `stop --all` of 4 minimal VMs went from 1,074 ms to 896 ms | None |
+| Host actions | In the guest client, read the UUID, UID, and GID with shell builtins instead of `cat`, `mktemp`, and `id`, skip the input when stdin is empty, and read only the status line. On the host, give the action an empty stdin without a writer thread, and close inherited descriptors with `close_range` on Linux | `ssh NAME.omvm omvm-action id` went from 57 ms to 49 ms | None |
+| Host actions | Take the action `PATH` from the host user's login shell on the first action after the VM starts, and reuse it until the VM stops | Actions get the `PATH` from the shell's startup files even when an SSH client such as Zed started the VM without them | The first action of a VM takes about 90 ms longer: 136 ms, against 49 ms for the second |
+| Data transfer | Give `ssh.sock` 1 MiB socket buffers, relay in 256 KiB chunks, and pass `-X buffer=261120 -X nrequests=128` to `scp` | `omvm cp` 256 MiB host to VM went from 678 ms to 602 ms | None |
+| Network | Replace gvproxy with a built-in IPv4 NAT that runs per VM as an `omvm __nat` child | Compared with gvproxy measured in the same session, TCP (one stream) went from 25.4 to 35.7 Gbit/s guest to host, 12.0 to 38.3 Gbit/s host to guest, 12.0 to 37.6 Gbit/s host to guest through `-p`, and 24.1 to 33.1 Gbit/s guest to host through `-p`. The median TCP round trip went from 69 µs to 49 µs, and a cached DNS answer from 280 µs to 33 µs. The NAT's resident memory went from 24 MiB to 2.1 MiB before a transfer, and from 157 MiB to 6.8 MiB after. Command times are unchanged | No NAT control API |
+| SSH | Exec `ssh` and `scp` from `omvm ssh`, `run`, and `cp`, and run `ProxyCommand` through `/bin/sh` instead of the user's shell | `omvm ssh` went from 47 ms to 39 ms, and `omvm run` from 43 ms to 38 ms | None |
+| SSH | Raise the guest's SSH relay backlog from 5 to 128, and `sshd`'s `MaxStartups` from the default 10:30:100 to 1024:30:1024 | Concurrent connections are no longer reset or dropped past ten unauthenticated ones. On Linux in nested KVM, all 320 SSH connections to one VM, 64 at a time, succeeded instead of 27 | None |
+
+## v0.4.1
 
 ### Figures
 
@@ -191,8 +242,6 @@ This page records how omvm was made fast: what was adopted, its trade-offs, and 
 
 Part of the boot time is outside omvm's control: about 35 ms of early kernel boot before printk time 0 (libkrun and libkrunfw), and about 4 ms per GiB of guest memory. Ubuntu 26.04's coreutils are a 10 MB uutils multicall binary, so the first `mkdir` or `install` costs about 3 ms.
 
-A new VM's `create` links `omvm` into the VM directory, and macOS can take about 20 ms on its first exec (`create --no-image` 135 ms to 155 ms).
-
 The Ubuntu base costs a little more than the Alpine base it replaced: `create` +30 ms, `start` +15 ms, `ssh` +3 to 8 ms. Package installs are where they differ most (`apt-get update` takes about 6 s the first time).
 
 Private networks pass about 400,000 small frames a second between two VMs with 2 vCPUs. The sending guest's vCPU and libkrun's virtio-net worker are busy; the `omvm-lan` thread spends most of its time in `recvfrom` and `write`, one frame each, and macOS has no `recvmmsg`.
@@ -216,3 +265,9 @@ Private networks pass about 400,000 small frames a second between two VMs with 2
 | 128 to 512 MiB of memory, or 2 vCPUs | No consistent gain; 2 vCPUs was slower |
 | Two threads for `MADV_POPULATE_WRITE`, `TCP_QUICKACK` | No gain |
 | libslirp instead of passt on Linux | In nested KVM, 2 GiB over TCP: guest to host 717 to 189 MB/s, host to guest through `-p` 285 to 195 MB/s, guest to host through `-p` 728 to 236 MB/s. Larger socket buffers made no difference |
+| OpenSSH's `ControlMaster` and `ControlPersist` | The second and later `ssh`, `omvm ssh`, `omvm run`, and host actions took 7 to 16 ms. Each VM keeps an `ssh` and an `omvm __proxy` process and a control socket |
+| Connecting the `omvm-lan` socket to the only peer, to skip the address lookup per frame | On Linux, a connected Unix datagram socket refuses datagrams from other sockets, so a VM that starts later cannot reach it |
+| Loading libkrun with `RTLD_LAZY` | A symbol missing from libkrun's dependencies fails when called instead of at load |
+| Detecting a Git repository with shell tests in the host action client before running `git` | One `git` exec fewer outside repositories. Reimplements part of Git's repository discovery |
+| Retrying the SSH relay at 10 ms intervals | Faster concurrent `start`s in nested KVM. On macOS, the relay connects up to 10 ms after `sshd` starts listening: `ssh NAME.omvm` to a stopped VM went from 169 ms to 183 ms |
+| Stopping as many VMs in parallel as the host has CPUs, or more, in `stop --all` | On Linux in nested KVM with 4 CPUs, `stop --all` of 4 minimal VMs, all at once, went from 1,074 ms to 1,299 ms, and of 8 from 2,062 ms to 5,375 ms |

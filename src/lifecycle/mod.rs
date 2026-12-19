@@ -1,107 +1,67 @@
-#[cfg_attr(target_os = "linux", path = "pin/linux.rs")]
-#[cfg_attr(target_os = "macos", path = "pin/macos.rs")]
-mod pin;
+mod binary;
+pub use binary::sweep_stale_binaries;
 
 use crate::{
-    Result, VERSION, err, guest, guest_script, lock, remove_file_if_exists, ssh, sys,
-    vm::{Vm, WorkerLease},
-    vmm,
+    Result, VERSION, err, file, guest, guest_script, lock, ssh, sys,
+    vm::{self, Vm, WorkerLease},
+    vmm, wait,
 };
-use std::fs::{self, File, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Includes stop.d hooks; Docker may take several seconds.
 const STOP_TIMEOUT: Duration = Duration::from_secs(55);
 const STOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Freezing writes out the guest's dirty pages first.
 const FREEZE_TIMEOUT: Duration = Duration::from_secs(60);
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
-/// How often omvm checks a guest or worker it waits for.
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const SSH_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
-/// The guest's console of the latest boot.
-pub const CONSOLE: &str = "console.log";
+/// How long each poll waits for a greeting from the guest.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
-fn launch(vm: &Vm, lease: &WorkerLease, rescue: bool, config_dir: &Path) -> Result<Child> {
+/// Returns the worker and the lock that keeps its binary until it takes its own.
+fn launch(vm: &Vm, lease: &WorkerLease, rescue: bool, config_dir: &Path) -> Result<(Child, File)> {
     if !rescue && vm.config()?.ssh_agent {
         ssh::require_agent_keys()?;
     }
     // Remove sockets left by the previous boot before starting the worker.
-    remove_file_if_exists(&vm.ssh_socket())?;
-    remove_file_if_exists(&vm.control_socket())?;
-    remove_file_if_exists(&vm.freeze_socket())?;
-    remove_file_if_exists(&vm.action_socket())?;
-    remove_file_if_exists(&vm.action_control_socket())?;
-    remove_file_if_exists(&vm.network_socket())?;
+    for socket in vm.sockets() {
+        file::remove_if_exists(&socket)?;
+    }
+    // The worker's binary before `<state>/.bin/` (see link_executable).
+    file::remove_if_exists(&vm.dir().join("omvm"))?;
     if rescue {
         File::create(vm.rescue())?;
     } else {
-        remove_file_if_exists(&vm.rescue())?;
+        file::remove_if_exists(&vm.rescue())?;
     }
     ssh::write_config(vm, config_dir)?;
     let fd = lease.prepare_worker_fd()?;
-    let log_file = File::create(vm.dir().join(CONSOLE))?;
-    let mut worker = vmm::command(&link_executable(vm)?, "__worker", &vm.dir());
+    let log_file = File::create(vm.console_log())?;
+    let (executable, binary) = binary::link_executable(vm)?;
+    let mut worker = vmm::command(&executable, "__worker", &vm.dir());
     worker
         .arg(fd.to_string())
         .arg(config_dir)
         .stdin(Stdio::null())
         .stdout(log_file.try_clone()?)
         .stderr(log_file);
-    // SAFETY: only async-signal-safe libc calls are made between fork and exec.
-    // Clear CLOEXEC in the child only, so unrelated commands cannot inherit the lease.
+    // SAFETY: setsid is async-signal-safe.
     unsafe {
-        worker.pre_exec(move || {
-            if libc::setsid() < 0 || libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+        worker.pre_exec(|| {
+            if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    Ok(worker.spawn()?)
-}
-
-/// Links this binary into the VM directory for the worker and its action helpers,
-/// so replacing or removing the installed binary does not affect a running VM.
-/// A hard link keeps the file macOS has already verified; a fresh copy delays each
-/// start by about 50 ms. Copies where linking is not allowed, as across volumes.
-/// An existing link to the same file is kept: macOS can take about 20 ms on the first
-/// exec through a new link. The old file is unlinked, not overwritten, in case a
-/// process still maps it.
-fn link_executable(vm: &Vm) -> Result<PathBuf> {
-    let path = vm.executable();
-    let installed = std::env::current_exe()?.canonicalize()?;
-    if is_same_file(&installed, &path)? {
-        return Ok(path);
-    }
-    remove_file_if_exists(&path)?;
-    if fs::hard_link(&installed, &path).is_err() {
-        fs::copy(&installed, &path).map_err(|e| {
-            err(format!(
-                "copy {} to {}: {e}",
-                installed.display(),
-                path.display()
-            ))
-        })?;
-    }
-    Ok(path)
-}
-
-fn is_same_file(a: &Path, b: &Path) -> Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let a = fs::metadata(a)?;
-    match fs::metadata(b) {
-        Ok(b) => Ok(a.dev() == b.dev() && a.ino() == b.ino()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+    // Unrelated commands cannot inherit the lease.
+    sys::inherit_fd(&mut worker, fd);
+    Ok((worker.spawn()?, binary))
 }
 
 /// The worker owns the VM lease after spawn.
@@ -124,7 +84,7 @@ pub fn start(vm: &Vm, rescue: bool, config_dir: &Path, guard: &lock::LifecycleGu
             "{name}: running another omvm release; restart it to use {VERSION} (omvm stop {name} && omvm start {name})"
         );
     }
-    let console = vm.dir().join(CONSOLE);
+    let console = vm.console_log();
     eprintln!(
         "{}: {} up to {}s for SSH (log: {})",
         vm.name(),
@@ -133,12 +93,12 @@ pub fn start(vm: &Vm, rescue: bool, config_dir: &Path, guard: &lock::LifecycleGu
         } else {
             "waiting"
         },
-        START_TIMEOUT.as_secs(),
+        vm::START_TIMEOUT.as_secs(),
         console.display()
     );
     let mut progress = Progress::open(vm, new_worker.is_some());
     if let Err(e) = wait_for_ssh(vm, &mut progress) {
-        if let Some(mut worker) = new_worker {
+        if let Some((mut worker, _binary)) = new_worker {
             let _ = worker.kill();
             let _ = worker.wait();
         }
@@ -147,46 +107,71 @@ pub fn start(vm: &Vm, rescue: bool, config_dir: &Path, guard: &lock::LifecycleGu
     Ok(())
 }
 
-/// Runs `init` in a new VM once; a failure keeps the VM running for a retry.
-/// Hands off from the lifecycle lock to the directory lock before running `init`.
-pub fn provision(state: &Path, vm: &Vm, init: &str, guard: lock::LifecycleGuard) -> Result<()> {
+/// The right to run `init.sh` in a VM, held as the lock on its directory.
+pub struct Provision<'a> {
+    vm: &'a Vm,
+    init: &'a str,
+    dir: File,
+    worker: libc::pid_t,
+}
+
+/// Hands off from the lifecycle lock to the directory lock, which `stop` and `image
+/// create` respect, and returns it if `init` has yet to run in the VM. The lifecycle
+/// lock is released on return either way.
+pub fn claim_provision<'a>(
+    vm: &'a Vm,
+    init: &'a str,
+    guard: lock::LifecycleGuard,
+) -> Result<Option<Provision<'a>>> {
     if vm.provisioned().is_file() {
-        return Ok(());
+        return Ok(None);
     }
     if init.trim().is_empty() {
         File::create(vm.provisioned())?;
-        return Ok(());
+        return Ok(None);
     }
     let dir = vm.open_dir()?;
-    let guard = claim_provision_lock(state, vm, &dir, guard)?;
+    let worker = vm.worker_pid()?;
+    let _guard = claim_provision_lock(vm, &dir, guard)?;
     if !vm.is_dir(&dir)? {
         return Err(err("VM was deleted during guest setup"));
     }
     // Another start may have finished meanwhile.
     if vm.provisioned().is_file() {
-        return Ok(());
+        return Ok(None);
     }
-    drop(guard);
-    eprintln!("{}: running init.sh", vm.name());
-    // No time limit: init.sh may install a lot. ServerAlive detects a dead guest.
-    let status = guest_script::command(vm, init, &[], false)
-        .stdin(Stdio::null())
-        .status()?;
-    if !status.success() {
-        return Err(err(format!("guest setup exited with {status}")));
+    Ok(Some(Provision {
+        vm,
+        init,
+        dir,
+        worker,
+    }))
+}
+
+impl Provision<'_> {
+    /// Runs `init`; a failure keeps the VM running for a retry.
+    pub fn run(self) -> Result<()> {
+        let vm = self.vm;
+        eprintln!("{}: running init.sh", vm.name());
+        // No time limit: init.sh may install a lot. ServerAlive detects a dead guest.
+        let status = guest_script::provision_command(vm, self.worker, self.init)?
+            .stdin(Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(err(format!("guest setup exited with {status}")));
+        }
+        let _guard = lock::lifecycle(vm.state(), vm.name())?;
+        if !vm.is_dir(&self.dir)? {
+            return Err(err("VM was deleted during guest setup"));
+        }
+        File::create(vm.provisioned())?;
+        Ok(())
     }
-    let _guard = lock::lifecycle(state, vm.name())?;
-    if !vm.is_dir(&dir)? {
-        return Err(err("VM was deleted during guest setup"));
-    }
-    File::create(vm.provisioned())?;
-    Ok(())
 }
 
 /// Returns with both locks held. Wait for a previous provisioner only after
 /// releasing lifecycle, then reacquire lifecycle before starting the script.
 fn claim_provision_lock(
-    state: &Path,
     vm: &Vm,
     dir: &File,
     guard: lock::LifecycleGuard,
@@ -196,21 +181,69 @@ fn claim_provision_lock(
         Err(TryLockError::Error(e)) => Err(e.into()),
         Err(TryLockError::WouldBlock) => {
             drop(guard);
+            eprintln!("{}: waiting for init.sh to finish", vm.name());
             dir.lock()?;
-            lock::lifecycle(state, vm.name())
+            lock::lifecycle(vm.state(), vm.name())
         }
     }
 }
 
 fn wait_for_ssh(vm: &Vm, progress: &mut Progress) -> Result<()> {
-    poll_until(START_TIMEOUT, "timed out waiting for guest SSH", || {
+    let mut probe = Probe::default();
+    wait::until(vm::START_TIMEOUT, "timed out waiting for guest SSH", || {
         progress.echo(vm.name());
         if !vm.running()? {
             return Err(err("VM worker exited during startup"));
         }
         // Readiness checks only the banner; authentication happens on login.
-        Ok(greets(&vm.ssh_socket(), b"SSH-", SSH_PROBE_TIMEOUT))
+        Ok(probe.greeted(&vm.ssh_socket(), b"SSH-", PROBE_TIMEOUT))
     })
+}
+
+/// A connection kept open across polls until the greeting arrives. Until the guest
+/// listens, the socket is missing or the connection closes at once. The guest's SSH relay
+/// retries sshd for each connection, so one connection keeps one retrying relay.
+#[derive(Default)]
+struct Probe {
+    stream: Option<UnixStream>,
+    received: Vec<u8>,
+}
+
+impl Probe {
+    /// Waits up to `timeout` for the rest of `greeting`, connecting first if needed.
+    /// A refused, closed, or wrong greeting is retried on a new connection next time.
+    fn greeted<const N: usize>(
+        &mut self,
+        socket: &Path,
+        greeting: &[u8; N],
+        timeout: Duration,
+    ) -> bool {
+        if self.stream.is_none() {
+            self.stream = UnixStream::connect(socket).ok();
+            self.received.clear();
+        }
+        let Some(mut stream) = self.stream.as_ref() else {
+            return false;
+        };
+        let mut buf = [0; N];
+        let read = sys::set_read_timeout(stream, timeout)
+            .and_then(|()| stream.read(&mut buf[..N - self.received.len()]));
+        let open = match read {
+            Ok(0) => false,
+            Ok(n) => {
+                self.received.extend_from_slice(&buf[..n]);
+                greeting.starts_with(&self.received)
+            }
+            Err(e) => matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+        };
+        if !open {
+            self.stream = None;
+        }
+        open && self.received == greeting
+    }
 }
 
 /// Echoes the guest bootstrap's `omvm-init: ` lines from the console log while
@@ -223,7 +256,7 @@ struct Progress {
 impl Progress {
     /// Without `from_start`, skips earlier lines. If the log is unavailable, emits nothing.
     fn open(vm: &Vm, from_start: bool) -> Self {
-        let log = File::open(vm.dir().join(CONSOLE))
+        let log = File::open(vm.console_log())
             .and_then(|mut log| {
                 if !from_start {
                     log.seek(SeekFrom::End(0))?;
@@ -243,7 +276,8 @@ impl Progress {
         }
     }
 
-    /// The complete `omvm-init: ` lines logged since the last read, without the prefix.
+    /// The complete `omvm-init: ` lines logged since the last read, without the prefix,
+    /// made printable.
     fn read(&mut self) -> Vec<String> {
         let Some(log) = &mut self.log else {
             return Vec::new();
@@ -261,18 +295,12 @@ impl Progress {
                 .trim_end()
                 .strip_prefix(guest::INIT_PROGRESS)
             {
-                lines.push(text.to_owned());
+                lines.push(guest::printable(text));
             }
         }
         self.pending.drain(..=end);
         lines
     }
-}
-
-/// Whether the guest sends `greeting` first. Until it listens, the socket is missing
-/// or the connection closes at once.
-fn greets<const N: usize>(socket: &Path, greeting: &[u8; N], timeout: Duration) -> bool {
-    UnixStream::connect(socket).is_ok_and(|stream| receives(&stream, greeting, timeout))
 }
 
 pub fn stop(vm: &Vm, force: bool, guard: &lock::LifecycleGuard) -> Result<()> {
@@ -299,33 +327,35 @@ pub fn stop(vm: &Vm, force: bool, guard: &lock::LifecycleGuard) -> Result<()> {
 fn shut_down(vm: &Vm) -> Result<()> {
     let mut progress = Progress::open(vm, false);
     let refused = "the guest did not accept the stop request";
-    poll_until(STOP_REQUEST_TIMEOUT, refused, || {
+    // One connection is one request, kept until the guest replies.
+    let mut probe = Probe::default();
+    wait::until(STOP_REQUEST_TIMEOUT, refused, || {
         // The guest may have stopped, or not be listening yet.
-        let accepted = greets(
-            &vm.control_socket(),
-            guest::STOP_ACCEPTED,
-            STOP_REQUEST_TIMEOUT,
-        );
+        let accepted = probe.greeted(&vm.control_socket(), guest::STOP_ACCEPTED, PROBE_TIMEOUT);
         Ok(accepted || !vm.running()?)
     })?;
     let secs = STOP_TIMEOUT.as_secs();
     let still_running = format!("VM is still running {secs}s after the stop request");
-    poll_until(STOP_TIMEOUT, &still_running, || {
+    lock::wait_released(&vm.lease_path(), STOP_TIMEOUT, &still_running, || {
         // stop.d hooks that fail.
         progress.echo(vm.name());
-        Ok(!vm.running()?)
-    })
+    })?;
+    progress.echo(vm.name());
+    Ok(())
 }
 
 /// Runs `copy` while the running guest's overlay disk is frozen, so it sees a clean
-/// filesystem. The guest thaws once told to or once the connection closes, so a
-/// failure or a killed omvm never leaves the guest frozen.
+/// filesystem. `meanwhile` runs while the guest freezes, which can take as long as
+/// flushing its dirty pages; the guest stays frozen until it returns. The guest thaws
+/// once told to or once the connection closes, so a failure or a killed omvm never
+/// leaves the guest frozen.
 pub fn while_frozen(
     vm: &Vm,
     _guard: &lock::LifecycleGuard,
+    meanwhile: impl FnOnce() -> Result<()>,
     copy: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let console = vm.dir().join(CONSOLE);
+    let console = vm.console_log();
     let not_frozen = || {
         err(format!(
             "the guest could not freeze its disk; see {}",
@@ -333,6 +363,7 @@ pub fn while_frozen(
         ))
     };
     let mut stream = UnixStream::connect(vm.freeze_socket()).map_err(|_| not_frozen())?;
+    meanwhile()?;
     if !receives(&stream, guest::FROZEN, FREEZE_TIMEOUT) {
         return Err(not_frozen());
     }
@@ -363,32 +394,13 @@ fn receives<const N: usize>(
 /// Stops the worker without waiting for the guest.
 pub fn kill(vm: &Vm, _guard: &lock::LifecycleGuard) -> Result<()> {
     // Pin, then check the lease, as docs/implementation.md#locking explains.
-    let worker = pin::Process::pin(vm.worker_pid()?, &vm.lease_path());
+    let worker = omvm_pin::Process::pin(vm.worker_pid()?, &vm.lease_path());
     if vm.running()? {
         worker?.kill()?;
     }
     let held = "VM worker did not release its disks after forced stop";
-    poll_until(KILL_TIMEOUT, held, || Ok(!vm.running()?))?;
+    lock::wait_released(&vm.lease_path(), KILL_TIMEOUT, held, || ())?;
     vmm::wait_for_nat(&vm.dir())
-}
-
-/// Polls until `ready`, failing with `timed_out` after `timeout`.
-pub fn poll_until(
-    timeout: Duration,
-    timed_out: &str,
-    mut ready: impl FnMut() -> Result<bool>,
-) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if ready()? {
-            return Ok(());
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(err(timed_out));
-        }
-        thread::sleep(POLL_INTERVAL.min(remaining));
-    }
 }
 
 #[cfg(test)]
@@ -400,6 +412,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::process::Command;
+    use std::thread;
     use std::thread::JoinHandle;
 
     const LONG: Duration = Duration::from_secs(60);
@@ -407,7 +420,7 @@ mod tests {
     /// A VM directory with an empty console log and the lease of a worker from this release.
     fn vm(name: &str) -> Vm {
         let vm = vm::scratch(name);
-        File::create(vm.dir().join(CONSOLE)).unwrap();
+        File::create(vm.console_log()).unwrap();
         fs::write(vm.lease_path(), vm::lease_text(2)).unwrap();
         vm
     }
@@ -419,53 +432,45 @@ mod tests {
     }
 
     #[test]
-    fn polling_ends_at_a_result_an_error_or_the_deadline() {
-        let mut calls = 0;
-        poll_until(LONG, "late", || {
-            calls += 1;
-            Ok(calls == 3)
-        })
-        .unwrap();
-        assert_eq!(calls, 3);
-        assert!(poll_until(LONG, "late", || Err(err("x"))).is_err());
-        let late = poll_until(Duration::ZERO, "late", || Ok(false)).unwrap_err();
-        assert_eq!(late.to_string(), "late");
-    }
-
-    #[test]
-    fn only_the_expected_greeting_counts() {
-        let dir = scratch("greets");
+    fn probe_keeps_its_connection_until_the_greeting() {
+        let dir = scratch("probe-keeps");
         let socket = dir.join("s.sock");
-        assert!(!greets(&socket, b"ok\n", LONG));
+        let short = Duration::from_millis(10);
+        let mut probe = Probe::default();
+        assert!(!probe.greeted(&socket, b"ok\n", short));
         let listener = UnixListener::bind(&socket).unwrap();
-        let guest = thread::spawn(move || {
-            for reply in [&b"ok\n"[..], b"no\n", b"o", b""] {
-                listener.accept().unwrap().0.write_all(reply).unwrap();
-            }
-        });
-        let answers: Vec<_> = (0..4).map(|_| greets(&socket, b"ok\n", LONG)).collect();
-        assert_eq!(answers, [true, false, false, false]);
-        guest.join().unwrap();
+        assert!(!probe.greeted(&socket, b"ok\n", short));
+        let mut guest = listener.accept().unwrap().0;
+        assert!(!probe.greeted(&socket, b"ok\n", short));
+        guest.write_all(b"o").unwrap();
+        assert!(!probe.greeted(&socket, b"ok\n", LONG));
+        guest.write_all(b"k\n").unwrap();
+        assert!(probe.greeted(&socket, b"ok\n", LONG));
+        listener.set_nonblocking(true).unwrap();
+        let reconnected = listener.accept().map(|_| ()).map_err(|e| e.kind());
+        assert_eq!(reconnected, Err(io::ErrorKind::WouldBlock));
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn is_same_file_matches_only_links_to_the_file() {
-        let dir = crate::scratch("same-file");
-        let (file, link, copy) = (dir.join("file"), dir.join("link"), dir.join("copy"));
-        fs::write(&file, "omvm").unwrap();
-        fs::hard_link(&file, &link).unwrap();
-        fs::copy(&file, &copy).unwrap();
-        assert!(is_same_file(&file, &link).unwrap());
-        assert!(!is_same_file(&file, &copy).unwrap());
-        assert!(!is_same_file(&file, &dir.join("missing")).unwrap());
+    fn probe_reconnects_after_a_wrong_or_missing_greeting() {
+        let dir = scratch("probe-reconnects");
+        let socket = dir.join("s.sock");
+        let short = Duration::from_millis(10);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut probe = Probe::default();
+        for reply in [&b"no\n"[..], b"", b"ok\n"] {
+            assert!(!probe.greeted(&socket, b"ok\n", short));
+            listener.accept().unwrap().0.write_all(reply).unwrap();
+            assert_eq!(probe.greeted(&socket, b"ok\n", LONG), reply == b"ok\n");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn progress_shows_complete_bootstrap_lines_once() {
         let vm = vm("progress");
-        let log = vm.dir().join(CONSOLE);
+        let log = vm.console_log();
         fs::write(&log, "omvm-init: earlier\n").unwrap();
         let mut from_start = Progress::open(&vm, true);
         let mut running = Progress::open(&vm, false);
@@ -478,6 +483,10 @@ mod tests {
         assert!(running.read().is_empty());
         append.write_all(b" done\n").unwrap();
         assert_eq!(running.read(), ["half done"]);
+        append
+            .write_all(b"omvm-init: \x1b]0;title\x07a\x1b[2Jb\xc2\x9bc\n")
+            .unwrap();
+        assert_eq!(running.read(), ["]0;titlea[2Jbc"]);
         fs::remove_dir_all(vm.state()).unwrap();
     }
 
@@ -493,15 +502,7 @@ mod tests {
             .arg(fd.to_string())
             .arg(dir)
             .stdin(Stdio::piped());
-        // SAFETY: fcntl is async-signal-safe and affects only the child's FD.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        sys::inherit_fd(&mut command, fd);
         command.spawn().unwrap()
     }
 
@@ -575,7 +576,7 @@ mod tests {
         fs::create_dir(state.join(lock::DIR)).unwrap();
         let dir = vm.open_dir().unwrap();
         let guard = lock::lifecycle(state, vm.name()).unwrap();
-        let guard = claim_provision_lock(state, &vm, &dir, guard).unwrap();
+        let guard = claim_provision_lock(&vm, &dir, guard).unwrap();
         drop(guard);
         let guard = lock::lifecycle(state, vm.name()).unwrap();
         assert!(vm.provisioning().unwrap());
@@ -583,11 +584,11 @@ mod tests {
         thread::scope(|scope| {
             let next = scope.spawn(|| {
                 let dir = vm.open_dir().unwrap();
-                let guard = claim_provision_lock(state, &vm, &dir, guard).unwrap();
+                let guard = claim_provision_lock(&vm, &dir, guard).unwrap();
                 (guard, dir)
             });
             let lifecycle = lock::open(&state.join(lock::DIR).join(vm.name())).unwrap();
-            let released = poll_until(Duration::from_secs(2), "lifecycle still locked", || {
+            let released = wait::until(Duration::from_secs(2), "lifecycle still locked", || {
                 Ok(!lock::held(&lifecycle)?)
             });
             drop(dir);
@@ -624,10 +625,15 @@ mod tests {
         let vm = vm("frozen");
         let bootstrap = guest_freezer(vm.freeze_socket(), guest::FROZEN, guest::THAWED);
         let mut copied = false;
-        while_frozen(&vm, &lifecycle_lock(&vm), || {
-            copied = true;
-            Ok(())
-        })
+        while_frozen(
+            &vm,
+            &lifecycle_lock(&vm),
+            || Ok(()),
+            || {
+                copied = true;
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(copied);
         assert_eq!(bootstrap.join().unwrap(), b"\n");
@@ -638,7 +644,13 @@ mod tests {
     fn failed_copies_still_thaw() {
         let vm = vm("copy-fails");
         let bootstrap = guest_freezer(vm.freeze_socket(), guest::FROZEN, guest::THAWED);
-        let e = while_frozen(&vm, &lifecycle_lock(&vm), || Err(err("copy failed"))).unwrap_err();
+        let e = while_frozen(
+            &vm,
+            &lifecycle_lock(&vm),
+            || Ok(()),
+            || Err(err("copy failed")),
+        )
+        .unwrap_err();
         assert_eq!(e.to_string(), "copy failed");
         assert_eq!(bootstrap.join().unwrap(), b"\n");
         fs::remove_dir_all(vm.state()).unwrap();
@@ -648,17 +660,17 @@ mod tests {
     fn nothing_is_copied_unless_the_guest_freezes_and_thaws() {
         let vm = vm("not-frozen");
         let copy = || -> Result<()> { panic!("copied without a freeze") };
-        let e = while_frozen(&vm, &lifecycle_lock(&vm), copy).unwrap_err();
+        let e = while_frozen(&vm, &lifecycle_lock(&vm), || Ok(()), copy).unwrap_err();
         assert!(e.to_string().contains("could not freeze"), "{e}");
 
         let bootstrap = guest_freezer(vm.freeze_socket(), b"fsfreeze: failed\n", b"");
-        let e = while_frozen(&vm, &lifecycle_lock(&vm), copy).unwrap_err();
+        let e = while_frozen(&vm, &lifecycle_lock(&vm), || Ok(()), copy).unwrap_err();
         assert!(e.to_string().contains("could not freeze"), "{e}");
         bootstrap.join().unwrap();
 
         fs::remove_file(vm.freeze_socket()).unwrap();
         let bootstrap = guest_freezer(vm.freeze_socket(), guest::FROZEN, b"");
-        let e = while_frozen(&vm, &lifecycle_lock(&vm), || Ok(())).unwrap_err();
+        let e = while_frozen(&vm, &lifecycle_lock(&vm), || Ok(()), || Ok(())).unwrap_err();
         assert!(e.to_string().contains("did not confirm"), "{e}");
         bootstrap.join().unwrap();
         fs::remove_dir_all(vm.state()).unwrap();
@@ -687,7 +699,7 @@ mod tests {
         let guard = lifecycle_lock(&vm);
         // Nothing to ask a stopped VM.
         shut_down(&vm).unwrap();
-        fs::remove_file(vm.dir().join(CONSOLE)).unwrap();
+        fs::remove_file(vm.console_log()).unwrap();
 
         let worker = vm.lease(&guard).unwrap().unwrap();
         let listener = UnixListener::bind(vm.control_socket()).unwrap();

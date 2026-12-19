@@ -7,7 +7,9 @@
 
 English | [日本語](README.ja.md)
 
-A small VM manager for local development. It runs Ubuntu VMs on Linux (KVM) and macOS (Hypervisor.framework, Apple silicon).
+One More VM (omvm) is a small VM manager for local development. It runs Ubuntu VMs on Linux (KVM) and macOS (Hypervisor.framework, Apple silicon).
+
+AI agents work best when they can install the tools they need and change settings themselves. omvm gives them that freedom while restricting tools that need strong permissions, such as `gh`.
 
 ## Features
 
@@ -29,22 +31,7 @@ brew install rhoboro/tap/omvm
 omvm --version
 ```
 
-Create the config directory and add the files you need, based on the samples in [config/](config/). It can be left empty.
-
-```bash
-mkdir -p ~/.config/omvm
-```
-
-```text
-~/.config/omvm
-├── init.sh    # runs once after a VM is created
-├── scripts    # run inside a VM, as in omvm run myvm docker
-│   ├── docker.sh
-│   └── ...
-└── actions    # run on the host from a VM created with --actions
-```
-
-The basic workflow is shown below. See [docs/usage.md](docs/usage.md) for more, and [docs/recipes.md](docs/recipes.md) for recipes.
+The basic workflow is shown below.
 
 ```bash
 # Create a VM and run a command in it
@@ -59,6 +46,33 @@ Connection to myvm.omvm closed.
 omvm stop myvm
 omvm delete myvm
 ```
+
+Add the line below at the top of `~/.ssh/config` to connect as `<VM name>.omvm` with the `ssh` command or from SSH clients such as Zed.
+
+```sshconfig
+Include ~/.local/share/omvm/*/ssh_config
+```
+
+### Customization
+
+Put files in the config directory `~/.config/omvm` to set up new VMs and add commands to use with them.
+
+- `init.sh`: Runs once inside a VM after it is created.
+- Guest scripts: Run a script in `scripts/` inside a VM, as in `omvm run myvm docker`.
+- Host actions: Call a script in `actions/` from a VM created with `--actions`; it runs on the host.
+
+```text
+~/.config/omvm
+├── init.sh
+├── scripts
+│   ├── docker.sh
+│   └── ...
+└── actions
+    ├── poweroff
+    └── ...
+```
+
+See [docs/usage.md](docs/usage.md) for details and [docs/recipes.md](docs/recipes.md) for recipes.
 
 ## Non-goals
 
@@ -79,7 +93,7 @@ omvm delete --all -f
 rm -rf ~/.local/share/omvm
 rm -rf ~/.config/omvm
 brew uninstall omvm
-brew autoremove   # removes dependencies no longer needed
+brew autoremove
 ```
 
 Remove this by hand:

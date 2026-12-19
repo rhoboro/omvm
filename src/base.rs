@@ -3,12 +3,13 @@
 use crate::{
     FORMAT, Result, atomic_dir,
     disk::{self, check_command, successful},
-    err, guest,
+    err, file,
+    guest::{self, printable},
     lock::StateGuard,
     vmm,
 };
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -141,13 +142,74 @@ fn build_in(dir: &Path) -> Result<()> {
     vmm::remove_nat_files(dir)?;
     let stdout = String::from_utf8_lossy(&stdout).into_owned();
     let Some(text) = stdout.trim_end().strip_suffix(DONE) else {
-        io::stderr().write_all(stdout.as_bytes())?;
-        io::stderr().write_all(&log)?;
+        for line in stdout.lines().chain(String::from_utf8_lossy(&log).lines()) {
+            eprintln!("{}", printable(line));
+        }
         return Err(err("building the Ubuntu base failed"));
     };
-    fs::write(versions(dir), text.trim())?;
+    fs::write(versions(dir), printable(text.trim()))?;
     mark_format(dir)?;
-    fs::remove_dir_all(inputs).map_err(Into::into)
+    fs::remove_dir_all(inputs)?;
+    prune_boot_root(&root).map_err(Into::into)
+}
+
+/// Applets in the Alpine boot root used by `guest/omvm-init`.
+const BOOT_APPLETS: &[&str] = &[
+    "ash",
+    "busybox",
+    "chgrp",
+    "chmod",
+    "chown",
+    "chroot",
+    "grep",
+    "ip",
+    "kill",
+    "ln",
+    "mkdir",
+    "mount",
+    "nsenter",
+    "pivot_root",
+    "sh",
+    "sleep",
+    "sync",
+    "umount",
+    "unshare",
+];
+
+/// Strips the Alpine boot root down to BusyBox, musl, the applets `omvm-init` uses,
+/// and the mountpoint directories, so cloning and deleting VMs/images touches ~30
+/// entries instead of ~400.
+fn prune_boot_root(root: &Path) -> io::Result<()> {
+    const KEEP_TOP: &[&str] = &[
+        "bin", "dev", "lib", "mnt", "proc", "run", "sbin", "sys", "tmp", "usr",
+    ];
+    retain(root, |name| KEEP_TOP.contains(&name))?;
+    retain(&root.join("usr"), |name| name == "bin" || name == "sbin")?;
+    for dir in ["bin", "sbin", "usr/bin", "usr/sbin"] {
+        retain(&root.join(dir), |name| BOOT_APPLETS.contains(&name))?;
+    }
+    retain(&root.join("lib"), |name| {
+        name.starts_with("ld-musl-") || name.starts_with("libc.musl-")
+    })
+}
+
+/// Removes the entries of `dir`, if it exists, whose names `keep` rejects.
+fn retain(dir: &Path, keep: impl Fn(&str) -> bool) -> io::Result<()> {
+    let Some(entries) = file::if_exists(fs::read_dir(dir))? else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = entry?;
+        if keep(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Runs guest/omvm-build and returns its stdout and stderr. Echoes its
@@ -168,7 +230,7 @@ fn run_builder(dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     for line in BufReader::new(child.stderr.take().expect("piped stderr")).split(b'\n') {
         let line = line?;
         if let Some(text) = String::from_utf8_lossy(&line).strip_prefix(guest::BUILD_PROGRESS) {
-            eprintln!("base: {}", text.trim_end());
+            eprintln!("base: {}", printable(text));
         }
         log.extend_from_slice(&line);
         log.push(b'\n');
