@@ -21,7 +21,7 @@ This minimalism is immediately visible in the root `Cargo.toml`:
 # Cargo.toml
 [package]
 name = "omvm"
-version = "0.5.0"
+version = "0.5.1"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
