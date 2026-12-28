@@ -56,7 +56,7 @@ assert_eq() {
 }
 
 # In the order they run. base needs an empty state directory, so it runs first.
-groups=(base ssh net network docker image update scripts lifecycle actions)
+groups=(base ssh net network docker image transfer update scripts lifecycle actions)
 selected=("$@")
 if (( $# == 0 )); then
     for group in "${groups[@]}"; do [[ $group == docker ]] || selected+=("$group"); done
@@ -68,6 +68,17 @@ done
 bin=${OMVM_BIN:-omvm}
 # Keep omvm away from the user's home.
 omvm() { HOME="$scratch/home" command "$bin" "$@"; }
+expect_error() {
+    local pattern=$1
+    shift
+    if omvm "$@" 2>"$scratch/error"; then fail "omvm $* unexpectedly succeeded"; fi
+    grep -Eq "$pattern" "$scratch/error" || fail "omvm $*: $(cat "$scratch/error")"
+}
+restart_vm() {
+    omvm stop "$1"
+    if (( $# > 1 )); then omvm update "$@"; fi
+    omvm start "$1"
+}
 vm=e2e
 copy=e2e-copy
 # The network group's VMs.
@@ -114,21 +125,19 @@ action_process_alive() {
     if [[ $file == *.monitor.pid && $stat != *' __action_monitor '* ]]; then return 1; fi
     [[ $stat != Z* && $stat == *"$actions/lifecycle-job"* ]]
 }
+stop_job() {
+    [[ -n $1 ]] || return 0
+    kill "$1" 2>/dev/null || true
+    wait "$1" 2>/dev/null || true
+}
 cleanup() {
     local status=0 name file
     if [[ -n ${watchdog_pid:-} ]]; then kill "$watchdog_pid" 2>/dev/null || true; fi
-    if [[ -n ${forward_pid:-} ]]; then
-        kill "$forward_pid" 2>/dev/null || true
-        wait "$forward_pid" 2>/dev/null || true
-    fi
-    if [[ -n ${nat_fixture_pid:-} ]]; then
-        kill "$nat_fixture_pid" 2>/dev/null || true
-        wait "$nat_fixture_pid" 2>/dev/null || true
-    fi
+    stop_job "${forward_pid:-}"
+    stop_job "${nat_fixture_pid:-}"
     if [[ -n ${crash_ssh_job:-} ]]; then
         kill_below "$crash_ssh_job" "$$"
-        kill "$crash_ssh_job" 2>/dev/null || true
-        wait "$crash_ssh_job" 2>/dev/null || true
+        stop_job "$crash_ssh_job"
     fi
     for name in "$vm" "$copy" "${lan_vms[@]}"; do
         if [[ -d $OMVM_HOME/$name ]] && ! omvm delete "$name" -f; then
@@ -213,8 +222,18 @@ PY
 http_port=${OMVM_E2E_HTTP_PORT:-$(free_udp_port)}
 moved_http_port=${OMVM_E2E_MOVED_HTTP_PORT:-$(free_port)}
 [[ $moved_http_port != "$http_port" ]] || fail 'HTTP test ports must differ'
-serve_http() {
-    guest -- sh -c 'nohup socat TCP4-LISTEN:8080,reuseaddr,fork EXEC:/usr/local/bin/omvm-e2e-http </dev/null >/tmp/omvm-e2e-http.log 2>&1 &'
+check_resize_failure() {
+    mkdir -p "$scratch/resize-bin"
+    cat >"$scratch/resize-bin/resize2fs" <<'RESIZE'
+#!/bin/sh
+: > "$1"
+exit 42
+RESIZE
+    chmod +x "$scratch/resize-bin/resize2fs"
+    if PATH="$scratch/resize-bin:$PATH" omvm "$@" >"$scratch/resize-error" 2>&1; then
+        fail "omvm $* unexpectedly succeeded"
+    fi
+    grep -q 'resize2fs.*42' "$scratch/resize-error" || fail "wrong resize error: $(cat "$scratch/resize-error")"
 }
 get_http() {
     local attempt
@@ -226,7 +245,27 @@ get_http() {
         sleep 1
     done
 }
+check_http() {
+    guest -- sh -c 'nohup socat TCP4-LISTEN:8080,reuseaddr,fork EXEC:/usr/local/bin/omvm-e2e-http </dev/null >/tmp/omvm-e2e-http.log 2>&1 &'
+    assert_eq 'project persisted' "$(get_http "${2:-$http_port}")" "$1"
+}
 listed_state() { omvm list | awk -F '\t' -v vm="$1" '$1 == vm {print $2}'; }
+poll() {
+    local attempt
+    for attempt in {1..100}; do
+        if "$@"; then return; fi
+        sleep 0.1
+    done
+    return 1
+}
+wait_stopped() {
+    local attempt
+    for attempt in {1..100}; do
+        [[ $(listed_state "$1") == stopped ]] && return 0
+        [[ $attempt != 100 ]] || fail "$3"
+        sleep "$2"
+    done
+}
 listed_disks() { omvm list | awk -F '\t' -v vm="$1" '$1 == vm {print $5}'; }
 listed_settings() { omvm list | awk -F '\t' -v vm="$1" '$1 == vm {print $7 FS $8}'; }
 listed_networks() { omvm list | awk -F '\t' -v vm="$1" '$1 == vm {print $NF}'; }

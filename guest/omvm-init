@@ -60,34 +60,32 @@ wait_gone() {
     done
     return 1
 }
-stop_tasks() {
-    signal_all TERM workload_pids
-    wait_gone workload_pids 4 && return
-    signal_all KILL workload_pids
-    # The workload's own mounts go away with its last process.
-    wait_gone workload_pids 100
-}
-stop_relays() {
-    signal_all KILL relay_pids
-    wait_gone relay_pids 20
-}
 cleanup() {
     rc=$?
     trap - EXIT
     set +e
-    stop_tasks
-    stop_relays
+    signal_all TERM workload_pids
+    if ! wait_gone workload_pids 4; then
+        signal_all KILL workload_pids
+        # The workload's own mounts go away with its last process.
+        wait_gone workload_pids 100
+    fi
+    signal_all KILL relay_pids
+    wait_gone relay_pids 20
     # Children first, in one umount: each exec costs milliseconds. These are only the
     # bootstrap's own mounts, so paths need no decoding and have no spaces.
+    moved=
     paths=
     while IFS=' ' read -r _ _ _ _ mp _; do
         case $mp in
+        # Moved into the root, it is still listed before it.
+        "$root/storage") moved=$mp ;;
         "$stage/"*) paths="$mp $paths" ;;
         esac
     done </proc/self/mountinfo
     # umount flushes each ext4 cleanly; fall back to sync only if an unmount fails.
     # shellcheck disable=SC2086 # One argument per path.
-    if [ -n "$paths" ] && ! umount $paths; then
+    if [ -n "$paths" ] && ! umount $moved $paths; then
         rc=1
         sync
     fi
@@ -116,7 +114,7 @@ has_hooks() {
 # host reads from the console which names the guest has (network::sync::record_boot);
 # otherwise only to remove old names.
 hosts_pending() {
-    [ -n "${NET_IFACES:-}" ] || { [ "${NET_GENERATION:-0}" != 0 ] && grep -qs '^# BEGIN omvm networks' "$1/etc/hosts"; }
+    [ -n "${NET_IFACES:-}" ] || { [ -n "${NET_GENERATION:-}" ] && grep -qs '^# BEGIN omvm networks' "$1/etc/hosts"; }
 }
 # The host asked to stop: services such as Docker stop their children before
 # everything gets TERM. A root too broken to run the hooks still powers off.
@@ -272,9 +270,11 @@ fi
 recorded=$written
 if [ -n "${ADDRESS:-}" ]; then
     if [ -L "$resolv_conf" ]; then
-        # An absolute link leads to its target only in the guest's root.
+        # An absolute link leads to its target only in the guest's root. systemd-resolved's
+        # leads into /run, which starts empty.
         # shellcheck disable=SC2016 # Expanded by the guest's shell.
-        chroot "$root" /bin/sh -c 'printf "nameserver %s\n" "$1" >/etc/resolv.conf' omvm-init "$DNS"
+        chroot "$root" /bin/sh -c 'file=$(readlink -m /etc/resolv.conf)
+            mkdir -p "$(dirname "$file")" && printf "nameserver %s\n" "$1" >"$file"' omvm-init "$DNS"
     elif [ "$resolv" != "nameserver $DNS" ]; then
         printf 'nameserver %s\n' "$DNS" >"$resolv_conf"
         written="nameserver $DNS"
@@ -313,8 +313,7 @@ ssh_config=$stage_root/sshd_config
 # 10:30:100 randomly drops concurrent host connections past ten unauthenticated ones.
 {
     if [ -n "${ADDRESS:-}" ]; then printf '%s\n' "ListenAddress ${ADDRESS%/*}"; fi
-    printf '%s\n' 'AddressFamily inet' \
-        'ListenAddress 127.0.0.1' \
+    printf '%s\n' 'ListenAddress 127.0.0.1' \
         "HostKey $stage/ssh_host_ed25519_key" \
         "AuthorizedKeysFile $stage/authorized_keys" \
         'PermitRootLogin no' \
@@ -328,21 +327,21 @@ ssh_config=$stage_root/sshd_config
         "SetEnv $session_env"
 } > "$ssh_config"
 
-guest_uid=
-while IFS=: read -r u _ id _; do
-    if [ "$u" = "$GUEST_USER" ]; then guest_uid=$id; break; fi
-done < "$root/etc/passwd"
+lookup_id() {
+    while IFS=: read -r name _ id _; do
+        [ "$name" != "$1" ] || return 0
+    done
+    id=
+}
+lookup_id "$GUEST_USER" < "$root/etc/passwd"
 # omvm run scripts take this lock as the user.
 (umask 077 && : > "$stage_root/setup.lock")
-chown "$guest_uid" "$stage_root/setup.lock"
+chown "$id" "$stage_root/setup.lock"
 
 # Without udev, /dev/kvm is root's alone; Ubuntu's udev rule gives it to the kvm group.
 if [ -c /dev/kvm ]; then
-    kvm_gid=
-    while IFS=: read -r g _ id _; do
-        if [ "$g" = kvm ]; then kvm_gid=$id; break; fi
-    done < "$root/etc/group"
-    if [ -n "$kvm_gid" ]; then chgrp "$kvm_gid" /dev/kvm && chmod 0660 /dev/kvm; fi
+    lookup_id kvm < "$root/etc/group"
+    if [ -n "$id" ]; then chgrp "$id" /dev/kvm && chmod 0660 /dev/kvm; fi
 fi
 
 if wait "$storage"; then

@@ -34,11 +34,12 @@ ORDER = [
     "stop (after start)",
     "start",
     "create --image",
-    "delete -f",
+    "delete -f (image)",
     "image create",
     "create --no-image",
     "stop (minimal)",
     "start (minimal)",
+    "delete -f (minimal)",
     "image delete",
 ]
 
@@ -144,12 +145,12 @@ def main():
             timed_omvm("stop (after start)", "stop", vm)
             timed_omvm("omvm ssh (auto-start)", "ssh", vm, stdin=b"true\n")
             timed_omvm("image create", "image", "create", vm, image)
-            timed_omvm("delete -f", "delete", vm, "-f")
+            timed_omvm("delete -f (image)", "delete", vm, "-f")
             # The minimal VM: no Docker, agent, actions, or ports.
             timed_omvm("create --no-image", "create", bare, "--no-image")
             timed_omvm("stop (minimal)", "stop", bare)
             timed_omvm("start (minimal)", "start", bare)
-            timed_omvm("delete -f", "delete", bare, "-f")
+            timed_omvm("delete -f (minimal)", "delete", bare, "-f")
             timed_omvm("image delete", "image", "delete", image)
     finally:
         omvm("delete", "--all", "-f")

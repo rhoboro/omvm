@@ -21,7 +21,7 @@
 # Cargo.toml
 [package]
 name = "omvm"
-version = "0.5.1"
+version = "0.6.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -216,7 +216,6 @@ OpenSSH クライアントは、設定ファイル（`ssh_config`）や秘密鍵
 
 ```rust
 // src/vm.rs
-const FREEZE_SOCKET: &str = "freeze.sock";
 /// macOS limits a Unix socket path to 103 bytes plus the terminating NUL.
 const MAX_SOCKET_PATH: usize = 103;
 
@@ -226,7 +225,11 @@ impl NewVm {
         if vm.dir().exists() {
             return Err(err(format!("VM {name} already exists")));
         }
-        if vm.freeze_socket().as_os_str().len() > MAX_SOCKET_PATH {
+        if vm
+            .sockets()
+            .iter()
+            .any(|path| path.as_os_str().len() > MAX_SOCKET_PATH)
+        {
             return Err(err(
                 "VM path is too long for its sockets; use a shorter name or OMVM_HOME",
             ));
@@ -236,6 +239,6 @@ impl NewVm {
 }
 ```
 
-Unix ドメインソケットのアドレス構造体 `sockaddr_un` のパス格納フィールド（`sun_path`）は、Linux では 108 バイト、macOS（BSD 系）では 104 バイト（終端の NUL 文字を除くと 103 バイト）しかありません。もし VM 名が長すぎて `<OMVM_HOME>/<VM名>/freeze.sock`（最もファイル名が長いソケット）が 103 バイトを超えてしまうと、ディスクの準備に時間をかけた後、いざワーカーがソケットを `bind` しようとした段階で失敗してしまいます。そのため、`create` の一番最初の段階でこの長さを検査しています。
+Unix ドメインソケットのアドレス構造体 `sockaddr_un` のパス格納フィールド（`sun_path`）は、Linux では 108 バイト、macOS（BSD 系）では 104 バイト（終端の NUL 文字を除くと 103 バイト）しかありません。もし VM 名が長すぎてワーカーのソケットのパス（`<OMVM_HOME>/<VM名>/*.sock`）が 103 バイトを超えてしまうと、ディスクの準備に時間をかけた後、いざワーカーがソケットを `bind` しようとした段階で失敗してしまいます。そのため、`create` の一番最初の段階ですべてのソケットのパスの長さを検査しています。
 
 次章からは、この VM ディレクトリを使って実際に仮想マシンを立ち上げるワーカープロセス（`src/vmm/` と `crates/omvm-libkrun`）の実装に入っていきます。

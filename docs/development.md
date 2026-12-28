@@ -35,6 +35,7 @@ Without a group, all groups except `docker` run. A step that takes more than 5 m
 | `network` | Private networks: names, TCP and UDP between VMs, updates to running guests |
 | `docker` | Docker Compose (uses the external network without `OMVM_E2E_IMAGE`) |
 | `image` | Images, the `default` image |
+| `transfer` | `export`, `import` |
 | `update` | Changing resources and ports |
 | `scripts` | `run`, host actions (uses the external network without `OMVM_E2E_IMAGE`) |
 | `lifecycle` | `init.sh`, hooks, deleting broken VMs, rescue |

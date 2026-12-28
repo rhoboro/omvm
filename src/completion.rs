@@ -35,7 +35,7 @@ fn candidates(args: &[&str]) -> Vec<String> {
         [] => usage::commands().map(str::to_owned).collect(),
         [
             "start" | "stop" | "delete" | "update" | "stats" | "ssh" | "exec" | "forward" | "run"
-            | "url",
+            | "url" | "export",
         ]
         | ["image", "create"]
         | ["action", "list" | "cancel"] => names(vm::names),

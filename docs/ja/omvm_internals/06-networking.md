@@ -226,12 +226,10 @@ pub fn mac(ip: Ipv4Addr) -> [u8; 6] {
                 .any(|m| applied(&m.vm).is_some_and(|g| g < r.generation))
         });
         let generation = self.generation + 1;
-        let (stay, leave): (Vec<Member>, Vec<Member>) = self
+        let leaving = self
             .members
-            .drain(..)
-            .partition(|m| m.vm != vm || nets.contains(&m.net));
-        self.members = stay;
-        self.retired.extend(leave.into_iter().map(|m| Retired {
+            .extract_if(.., |m| m.vm == vm && !nets.contains(&m.net));
+        self.retired.extend(leaving.map(|m| Retired {
             net: m.net,
             ip: m.ip,
             generation,
@@ -256,7 +254,7 @@ graph LR
         KrunB <-->|virtio-net| GuestB["eth1 (02:00:ac:10:00:02)"]
     end
 
-    LanA <==>|Unix データグラム送受信| LanB
+    LanA <-->|Unix データグラム送受信| LanB
 ```
 
 `src/vmm/lan.rs` の `start` 関数と `Router` の実装を見てみましょう。
@@ -322,7 +320,9 @@ pub fn start(ctx: &Context, vm: &Vm) -> Result<Variables> {
 ```rust
 // src/vmm/lan.rs
     fn forward_guest_frame(&mut self, port: usize, frame: &[u8]) {
-        if frame.len() < ETHERNET_HEADER || frame[6..12] != self.ports[port].mac {
+        let mac = self.ports[port].mac;
+        if frame.len() < ETHERNET_HEADER || frame[6..12] != mac || claims_other_address(frame, mac)
+        {
             return;
         }
         let destination: Mac = frame[..6].try_into().expect("six bytes");
@@ -330,25 +330,19 @@ pub fn start(ctx: &Context, vm: &Vm) -> Result<Variables> {
         if broadcast || self.peers.get(&destination).is_none_or(|p| p.port != port) {
             self.refresh();
         }
-        let mut gone = vec![];
-        let mut send = |key: &Mac, peer: &Peer| {
-            // Busy or stopped peers lose the frame.
-            if let Err(e) = self.socket.send_to(frame, &peer.socket)
-                && !busy(&e)
-                && !Vm::load(&self.state, &peer.vm).is_ok_and(|vm| vm.running().unwrap_or(true))
-            {
-                gone.push(*key);
-            }
+        // Busy or stopped peers lose the frame. Forget only stopped peers.
+        let send_and_forget = |peer: &Peer| {
+            peer.port == port
+                && self.socket.send_to(frame, &peer.socket).is_err_and(|e| {
+                    !busy(&e)
+                        && !Vm::load(&self.state, &peer.vm)
+                            .is_ok_and(|vm| vm.running().unwrap_or(true))
+                })
         };
         if broadcast {
-            for (key, peer) in self.peers.iter().filter(|(_, p)| p.port == port) {
-                send(key, peer);
-            }
-        } else if let Some(peer) = self.peers.get(&destination).filter(|p| p.port == port) {
-            send(&destination, peer);
-        }
-        for key in gone {
-            self.peers.remove(&key);
+            self.peers.retain(|_, peer| !send_and_forget(peer));
+        } else if self.peers.get(&destination).is_some_and(send_and_forget) {
+            self.peers.remove(&destination);
         }
     }
 
@@ -379,11 +373,11 @@ pub fn start(ctx: &Context, vm: &Vm) -> Result<Variables> {
 イーサネットヘッダの先頭14バイトは、0〜5バイト目が「宛先 MAC アドレス」、6〜11バイト目が「送信元 MAC アドレス」、12〜13バイト目が「EtherType」です。
 
 - 送信時のスプーフィング防止（`forward_guest_frame`）：
-  自分のゲストから出てきたフレームの送信元 MAC アドレス（`frame[6..12]`）が、その NIC に割り当てた MAC アドレス（`self.ports[port].mac`）と一致しない場合は即座に破棄します。また、宛先 MAC の第1オクテットの最下位ビット（`destination[0] & 1`）が 1 であればブロードキャスト／マルチキャスト（ARP リクエストなど）と判定して同じネットワーク（`p.port == port`）の全ピアに送信し、0 であればユニキャストとして該当 MAC を持つピア1台だけに送信します。もし自身が複数のネットワーク（`eth1` と `eth2`）に所属していても、`p.port == port` でフィルタするため、ネットワーク間で勝手にフレームがルーティング（ブリッジ）されることはありません。
+  自分のゲストから出てきたフレームの送信元 MAC アドレス（`frame[6..12]`）が、その NIC に割り当てた MAC アドレス（`self.ports[port].mac`）と一致しない場合は即座に破棄します。別の MAC アドレスや IPv4 アドレスを名乗る ARP パケット（`claims_other_address`）も破棄します。また、宛先 MAC の第1オクテットの最下位ビット（`destination[0] & 1`）が 1 であればブロードキャスト／マルチキャスト（ARP リクエストなど）と判定して同じネットワーク（`p.port == port`）の全ピアに送信し、0 であればユニキャストとして該当 MAC を持つピア1台だけに送信します。もし自身が複数のネットワーク（`eth1` と `eth2`）に所属していても、`p.port == port` でフィルタするため、ネットワーク間で勝手にフレームがルーティング（ブリッジ）されることはありません。
 - 受信時のなりすまし防止（`forward_peer_frame`）：
   他のワーカーから `<VM>/net.sock` にフレームが届いたとき、`recv_from` が返す送信元 Unix ソケットのパス（`from.as_pathname()`）と、フレーム内の送信元 MAC アドレス（`frame[6..12]`）に対応するピアの本来のソケットパス（`p.socket.as_path()`）を照合します。両者が一致したときだけゲストの NIC にフレームを渡します。
 - 自律的なピア再発見（`refresh`）：
-  起動時の空データグラム通知が万一取りこぼされた場合でも、(1) ゲストがブロードキャスト（ARP など）を送ったとき、(2) 未知の宛先 MAC に送ろうとしたとき、(3) 未知のピアからフレームが届いたときに、前回の再読み込みから 1 秒以上経過していれば自動的に `reload` を実行して `networks.conf` と各 VM の `running()` 状態を読み直します。また、送信時に `WouldBlock` / `ENOBUFS`（一時的なバッファ満杯）以外のエラーが返り、かつ相手 VM が停止していた場合は、テーブルから自動的に削除（`gone`）します。
+  起動時の空データグラム通知が万一取りこぼされた場合でも、(1) ゲストがブロードキャスト（ARP など）を送ったとき、(2) 未知の宛先 MAC に送ろうとしたとき、(3) 未知のピアからフレームが届いたときに、前回の再読み込みから 1 秒以上経過していれば自動的に `reload` を実行して `networks.conf` と各 VM の `running()` 状態を読み直します。また、送信時に `WouldBlock` / `ENOBUFS`（一時的なバッファ満杯）以外のエラーが返り、かつ相手 VM が停止していた場合は、テーブルから自動的に削除します。
 
 このように、中央に管理デーモンや仮想スイッチプロセスを一切置かず、各ワーカーの `omvm-lan` スレッドが `networks.conf` と `lease` ロックを参照し合うだけで、完全な分散型 L2 スイッチとして機能しています。
 

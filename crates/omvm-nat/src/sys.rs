@@ -13,6 +13,28 @@ pub(crate) fn retryable(error: &io::Error) -> bool {
     )
 }
 
+/// Whether `ip` is an address of one of this host's interfaces. An error counts as yes.
+pub(crate) fn is_host_address(ip: Ipv4Addr) -> bool {
+    let mut list = std::ptr::null_mut();
+    // SAFETY: getifaddrs returns a list that stays valid until freeifaddrs.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return true;
+    }
+    let mut found = false;
+    let mut cursor = list;
+    while let Some(entry) = unsafe { cursor.as_ref() } {
+        if let Some(address) = unsafe { entry.ifa_addr.as_ref() }
+            && i32::from(address.sa_family) == libc::AF_INET
+        {
+            let address = unsafe { *entry.ifa_addr.cast::<libc::sockaddr_in>() };
+            found |= address.sin_addr.s_addr == u32::from_ne_bytes(ip.octets());
+        }
+        cursor = entry.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(list) };
+    found
+}
+
 pub(crate) fn sockaddr(ip: Ipv4Addr, port: u16) -> libc::sockaddr_in {
     libc::sockaddr_in {
         #[cfg(target_os = "macos")]

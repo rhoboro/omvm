@@ -70,23 +70,37 @@ impl Nat {
             peer: SocketAddrV4::new(packet.dst, port),
             guest,
         };
-        if *flow.peer.ip() == self.net.gateway {
+        let mut to = flow.peer;
+        if packet.dst == self.net.gateway {
             if self.net.is_dns(flow) {
-                if let Some(response) = self.dns_udp.submit(flow.guest, data, now) {
+                if let Some(response) = self.dns_udp.submit(guest, data, now, crate::dns::resolvers)
+                {
                     self.out.udp(flow, &response);
                 }
-            } else if let Some(fwd) = self.udp_forwards.get_mut(&flow) {
+                return;
+            }
+            if let Some(fwd) = self.udp_forwards.get_mut(&flow) {
                 fwd.expires = now + UDP_IDLE;
                 let _ = self.udp_listeners[fwd.index].socket.send_to(data, fwd.peer);
-            } else {
-                self.reject(packet, [3, 3], [0; 4]);
+                return;
             }
+            if !self.host_udp.contains(&port) {
+                return self.reject(packet, [3, 3], [0; 4]);
+            }
+            if packet.ttl <= 1 {
+                return self.reject(packet, [11, 0], [0; 4]);
+            }
+            to.set_ip(Ipv4Addr::LOCALHOST);
+        } else if !external_ip(packet.dst) || port == 0 {
             return;
+        } else if !self.udp.get(&guest).is_some_and(|udp| udp.allows(to, now))
+            && !self.net.allowed(packet.dst)
+        {
+            return self.reject(packet, [3, 13], [0; 4]);
         }
-        if !external_ip(*flow.peer.ip()) || flow.peer.port() == 0 {
-            return;
-        }
-        if !self.udp.contains_key(&flow.guest) {
+        let udp = if let Some(udp) = self.udp.get_mut(&guest) {
+            udp
+        } else {
             let Ok(udp) = Udp::open(now) else {
                 return self.reject(packet, [3, 13], [0; 4]);
             };
@@ -96,12 +110,9 @@ impl Nat {
             {
                 self.udp.remove(&oldest);
             }
-            self.udp.insert(flow.guest, udp);
-        }
-        let Some(udp) = self.udp.get_mut(&flow.guest) else {
-            return;
+            self.udp.entry(guest).or_insert(udp)
         };
-        udp.refresh(flow.peer, now);
+        udp.refresh(to, now);
         if let Err(error) = sys::set_path(
             udp.socket.as_raw_fd(),
             &mut udp.path,
@@ -110,14 +121,14 @@ impl Nat {
         ) {
             return self.send_failed(packet, &error);
         }
-        let mut sent = udp.socket.send_to(data, flow.peer);
+        let mut sent = udp.socket.send_to(data, to);
         // Linux can return a previous peer's ICMP refusal before POLLERR is handled.
         // Report it against the original datagram and retry the unsent one once.
         if let Err(error) = &sent
             && error.kind() == io::ErrorKind::ConnectionRefused
-            && self.report_udp_errors(flow.guest)
+            && self.report_udp_errors(guest)
         {
-            sent = self.udp[&flow.guest].socket.send_to(data, flow.peer);
+            sent = self.udp[&guest].socket.send_to(data, to);
         }
         if let Err(error) = sent {
             self.send_failed(packet, &error);
@@ -165,6 +176,7 @@ impl Nat {
             };
             if udp.allows(peer, now) {
                 udp.refresh(peer, now);
+                let peer = SocketAddrV4::new(self.net.seen(*peer.ip()), peer.port());
                 self.out.udp(Flow { peer, guest: port }, &buf[..n]);
             }
         }
@@ -185,13 +197,16 @@ impl Nat {
                 .find_map(|(&flow, fwd)| (fwd.index == index && fwd.peer == peer).then_some(flow));
             let flow = if let Some(flow) = existing {
                 flow
-            } else if self.udp_forwards.len() < MAX_FLOWS {
-                allocate(
+            } else if self.udp_forwards.len() < MAX_FLOWS
+                && let Some(flow) = allocate(
                     &mut self.next_port,
                     self.net.gateway,
                     fwd.port,
                     &self.udp_forwards,
+                    &self.host_udp,
                 )
+            {
+                flow
             } else {
                 continue;
             };

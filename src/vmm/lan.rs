@@ -185,7 +185,9 @@ impl Router {
     /// Forwards a frame from the guest's NIC on `port` to the peers on its network that
     /// it is for.
     fn forward_guest_frame(&mut self, port: usize, frame: &[u8]) {
-        if frame.len() < ETHERNET_HEADER || frame[6..12] != self.ports[port].mac {
+        let mac = self.ports[port].mac;
+        if frame.len() < ETHERNET_HEADER || frame[6..12] != mac || claims_other_address(frame, mac)
+        {
             return;
         }
         let destination: Mac = frame[..6].try_into().expect("six bytes");
@@ -193,25 +195,19 @@ impl Router {
         if broadcast || self.peers.get(&destination).is_none_or(|p| p.port != port) {
             self.refresh();
         }
-        let mut gone = vec![];
-        let mut send = |key: &Mac, peer: &Peer| {
-            // Busy or stopped peers lose the frame.
-            if let Err(e) = self.socket.send_to(frame, &peer.socket)
-                && !busy(&e)
-                && !Vm::load(&self.state, &peer.vm).is_ok_and(|vm| vm.running().unwrap_or(true))
-            {
-                gone.push(*key);
-            }
+        // Busy or stopped peers lose the frame. Forget only stopped peers.
+        let send_and_forget = |peer: &Peer| {
+            peer.port == port
+                && self.socket.send_to(frame, &peer.socket).is_err_and(|e| {
+                    !busy(&e)
+                        && !Vm::load(&self.state, &peer.vm)
+                            .is_ok_and(|vm| vm.running().unwrap_or(true))
+                })
         };
         if broadcast {
-            for (key, peer) in self.peers.iter().filter(|(_, p)| p.port == port) {
-                send(key, peer);
-            }
-        } else if let Some(peer) = self.peers.get(&destination).filter(|p| p.port == port) {
-            send(&destination, peer);
-        }
-        for key in gone {
-            self.peers.remove(&key);
+            self.peers.retain(|_, peer| !send_and_forget(peer));
+        } else if self.peers.get(&destination).is_some_and(send_and_forget) {
+            self.peers.remove(&destination);
         }
     }
 
@@ -239,6 +235,24 @@ impl Router {
     }
 }
 
+/// Whether `frame` is an ARP packet whose sender is not the NIC with `mac` at the address
+/// that its MAC address contains. A sender without an address yet, as in a probe for a
+/// duplicate, is fine.
+fn claims_other_address(frame: &[u8], mac: Mac) -> bool {
+    let mut packet = &frame[12..];
+    // Linux takes a frame with VLAN tag 0 as untagged.
+    while let [0x81, 0x00, _, _, inner @ ..] | [0x88, 0xa8, _, _, inner @ ..] = packet {
+        packet = inner;
+    }
+    let [0x08, 0x06, arp @ ..] = packet else {
+        return false;
+    };
+    let Some(sender) = arp.get(8..18) else {
+        return true;
+    };
+    sender[..6] != mac || (sender[6..] != mac[2..] && sender[6..] != [0; 4])
+}
+
 /// Whether sending failed only because the receiver is busy.
 fn busy(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::ENOBUFS)
@@ -247,6 +261,37 @@ fn busy(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn arp_may_only_claim_the_nics_own_address() {
+        let ip = Ipv4Addr::new(172, 16, 0, 2);
+        let mac = network::mac(ip);
+        let other = Ipv4Addr::new(172, 16, 0, 3);
+        let frame = |ethertype: &[u8], sender: Mac, ip: Ipv4Addr| {
+            let mut frame = vec![0xff; 6];
+            frame.extend(mac);
+            frame.extend(ethertype);
+            frame.extend([0, 1, 8, 0, 6, 4, 0, 1]);
+            frame.extend(sender);
+            frame.extend(ip.octets());
+            frame.extend([0; 10]);
+            frame
+        };
+        const ARP: &[u8] = &[8, 6];
+        assert!(!claims_other_address(&frame(ARP, mac, ip), mac));
+        let probe = frame(ARP, mac, Ipv4Addr::UNSPECIFIED);
+        assert!(!claims_other_address(&probe, mac));
+        assert!(!claims_other_address(&frame(&[8, 0], mac, other), mac));
+        for spoofed in [
+            frame(ARP, mac, other),
+            frame(ARP, network::mac(other), ip),
+            frame(&[0x81, 0, 0, 0, 8, 6], mac, other),
+            frame(ARP, mac, ip)[..24].to_vec(),
+        ] {
+            assert!(claims_other_address(&spoofed, mac));
+        }
+    }
 
     #[test]
     fn variables_are_what_init_reads_on_networks() {

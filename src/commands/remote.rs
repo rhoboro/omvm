@@ -46,23 +46,21 @@ pub fn exec(vm: &Vm, stdin: bool, tty: bool, command: &[String]) -> Result<Infal
 /// without init.sh, then relays stdio to the guest's sshd.
 pub fn proxy(state: &Path, config_dir: &Path, name: &str) -> Result<()> {
     let vm = Vm::load(state, name)?;
+    let socket = vm.ssh_socket();
     // Without the lock, which unrelated commands may hold for long, for a VM that answers.
-    if let Some(ready) = ssh::connect_ready(&vm.ssh_socket()) {
+    if let Some(ready) = ssh::connect_ready(&socket) {
         return ssh::relay_ready(ready);
     }
-    // A VM that another command is starting runs before its guest answers, and that
-    // command holds the lock until SSH answers.
     let guard = lock::lifecycle(state, name)?;
-    let stopped = !vm.running()?;
-    if stopped {
-        lifecycle::start(&vm, false, config_dir, &guard)?;
+    // The command that held the lock may have started the VM, perhaps in rescue mode.
+    if let Some(ready) = ssh::connect_ready(&socket) {
+        drop(guard);
+        return ssh::relay_ready(ready);
     }
+    lifecycle::start(&vm, false, config_dir, &guard)?;
     drop(guard);
-    if stopped {
-        // Its own SSH connection, which uses none of this command's stdio.
-        network::sync::record_boot(&vm);
-    }
-    ssh::relay_guest(&vm.ssh_socket())
+    network::sync::record_boot(&vm);
+    ssh::relay_guest(&socket)
 }
 
 /// Copies recursively between the host and an absolute guest path.

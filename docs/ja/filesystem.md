@@ -117,6 +117,7 @@ $OMVM_HOME/
     ├── ssh.sock                           # ゲストの sshd（vsock）につながる Unix ソケット
     ├── ctl.sock                           # 停止要求を受ける Unix ソケット（vsock）
     ├── freeze.sock                        # image create が overlay.img を凍結する Unix ソケット（vsock）
+    ├── agent.sock                         # --ssh-agent のみ。ゲストからの SSH エージェントの要求を受ける Unix ソケット（vsock）
     ├── action.sock                        # --actions のみ。ゲストからのホストアクションの要求を受ける Unix ソケット（vsock）
     ├── actctl.sock                        # --actions のみ。CLI が実行中のホストアクションを一覧表示・キャンセルする Unix ソケット
     ├── net.sock                           # 同じネットワークの VM のワーカーからフレームを受ける Unix ソケット

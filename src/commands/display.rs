@@ -4,9 +4,10 @@ use crate::{
     config::Config,
     disk::Disk,
     network::{self, Networks},
+    sys,
     vm::{self, Vm},
 };
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::Path;
 
 pub(super) fn print_settings(vm: &Vm, config: &Config) {
@@ -88,25 +89,24 @@ fn on_off(on: bool) -> String {
 
 /// Pad columns for a terminal; keep tab-separated fields for scripts.
 fn write_table<const N: usize>(rows: &[[String; N]]) -> Result<()> {
-    let mut out = io::stdout().lock();
-    if !out.is_terminal() {
-        let mut out = io::BufWriter::new(out);
-        for row in rows {
-            writeln!(out, "{}", row.join("\t"))?;
-        }
-        return out.flush().map_err(Into::into);
-    }
+    let terminal = io::stdout().is_terminal();
     let widths: [usize; N] =
         std::array::from_fn(|i| rows.iter().map(|row| row[i].len()).max().unwrap_or(0));
+    let mut text = String::new();
     for row in rows {
-        let cells: Vec<_> = row
-            .iter()
-            .zip(widths)
-            .map(|(cell, width)| format!("{cell:width$}"))
-            .collect();
-        writeln!(out, "{}", cells.join("   ").trim_end())?;
+        if terminal {
+            let cells: Vec<_> = row
+                .iter()
+                .zip(widths)
+                .map(|(cell, width)| format!("{cell:width$}"))
+                .collect();
+            text.push_str(cells.join("   ").trim_end());
+        } else {
+            text.push_str(&row.join("\t"));
+        }
+        text.push('\n');
     }
-    Ok(())
+    Ok(sys::write_stdout(format_args!("{text}"))?)
 }
 
 fn disk_columns(disk: Disk, vm: &Vm) -> (String, String) {

@@ -122,10 +122,10 @@ Inside the worker, `Requests` tracks action tokens across three queues:
 #[derive(Default)]
 struct Tokens {
     open: BTreeMap<String, Open>,
-    /// Oldest first.
-    finished: VecDeque<Finished>,
-    /// Oldest first.
-    early: VecDeque<EarlyCancel>,
+    /// Exit statuses not yet taken by clients, oldest token first.
+    finished: VecDeque<(String, i32)>,
+    /// Guest cancellations received before the action started, oldest token first.
+    early: VecDeque<(String, Instant)>,
 }
 
 enum Open {
@@ -139,7 +139,7 @@ enum Open {
 }
 ```
 
-Why is there an `early: VecDeque<EarlyCancel>` queue in addition to `open` and `finished`?
+Why is there an `early` queue in addition to `open` and `finished`?
 
 Suppose a user runs an action in the guest and hits `Ctrl-C` almost immediately. The guest client's `INT` trap opens a new connection and sends `CANCEL_VERSION\0<token>\0`. If that small cancel packet is scheduled and processed by the worker before the first connection has finished reading `stdin` and transitioning from `Open::Reserved` to `Open::Running`, a naive lookup in `open` would miss it. By recording the token in `early` when a guest cancel arrives early, `Requests::start` immediately spots the pending cancellation and shuts down the monitor's `control` socket the moment the action starts.
 
@@ -183,6 +183,7 @@ pub fn run(input_len: usize, timeout: u32, path: &Path, args: Vec<OsString>) -> 
     }
 
     reset_sigchld()?;
+    unblock_sigterm()?;
     let (finished, notify) = UnixStream::pair()?;
     let mut command = Command::new(path);
     command

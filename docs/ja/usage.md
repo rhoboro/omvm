@@ -68,6 +68,18 @@ omvm image create myvm default
 omvm create myvm2 --ssh-agent --actions -p 8081:8080
 ```
 
+### 別のホストへの VM の移動
+
+```bash
+omvm stop myvm
+# SSH で直接送る
+omvm export myvm | ssh other-host omvm import myvm
+
+# ファイルに保存し、移動先のホストで取り込む
+omvm export myvm > myvm.tar.gz
+omvm import myvm < myvm.tar.gz
+```
+
 ### VM の停止と削除
 
 ```bash
@@ -108,6 +120,8 @@ omvm delete myvm
 | `image list` | イメージの一覧を表示する |
 | `image delete (IMAGE \| --all)` | イメージを削除する |
 | `delete (NAME \| --all)` | VM を削除する。起動中の VM には `-f` が必要 |
+| `export NAME` | 停止中の VM を tar.gz として標準出力に書き出す |
+| `import NAME` | 標準入力の tar.gz から VM を作成する。起動はしない |
 | `network create NAME` | プライベートネットワークを作成する |
 | `network list` | ネットワークとサブネットを一覧表示する |
 | `network inspect NAME` | ネットワークの VM、アドレス、状態を表示する |
@@ -127,11 +141,13 @@ omvm exec dev -it -- vim notes.txt
 
 `stop --all` と `delete --all` は、ホストの CPU 数の半分の台数ずつ並行して VM を停止します。失敗した VM は報告され、残りの VM の停止や削除は続きます。
 
+`export` にはディスク、設定、SSH 鍵が含まれます。プライベートネットワークの所属は含まれないので、`omvm update NAME --network NET` で設定します。import 先のホストは同じ CPU アーキテクチャに限ります。macOS と Linux の間でも移せます。
+
 ## VM の作成と変更
 
-`create` は NAT が既定で有効です。外部ネットワークなしで VM を作るには `--no-nat`、明示的に有効にするには `--nat` を使います。この設定は VM ごとに保存され、`omvm list` の `NAT` 列に表示されます。VM の停止中に `omvm update NAME --nat` または `--no-nat` で変更できます。TCP を転送するには `-p HOST:GUEST`、UDP を転送するには `-p HOST:GUEST/udp` を使います。詳しくは[ポート転送](network.md#ポート転送)を参照してください。SSH は vsock を通るため、どちらの場合も接続できます。
+`create` は NAT が既定で有効です。外部ネットワークなしで VM を作るには `--no-nat`、明示的に有効にするには `--nat` を使います。この設定は VM ごとに保存され、`omvm list` の `NAT` 列に表示されます。VM の停止中に `omvm update NAME --nat` または `--no-nat` で変更できます。TCP を転送するには `-p HOST:GUEST`、UDP を転送するには `-p HOST:GUEST/udp` を使います。詳しくは[ポート転送](network.md#ポート転送)を参照してください。ゲストからホストの `127.0.0.1:PORT` に接続するには [`--host-port PORT`](network.md#ホストポート) を使います。SSH は vsock を通るため、どちらの場合も接続できます。
 
-保存されたポート転送設定がある VM は NAT を無効にできません。設定が残ったままの `--no-nat` は失敗しますが、同じ `update` で `--remove-port` を併用して削除できます。SSH 経由の転送は変わりません。プライベートネットワークは NAT と独立しています。
+保存されたポート転送設定やホストポートがある VM は NAT を無効にできません。設定が残ったままの `--no-nat` は失敗しますが、同じ `update` で `--remove-port` や `--remove-host-port` を併用して削除できます。SSH 経由の転送は変わりません。プライベートネットワークは NAT と独立しています。
 
 `create` のその他の既定値は 1 vCPU、メモリ 1 GiB、`--disk`（Docker 用の `/storage`）10 GiB、`--overlay`（ホームディレクトリを含むルートの書き込み層）20 GiB です。
 
@@ -170,7 +186,7 @@ VM はネットワークごとに固定のアドレスを持ちます。ゲス�
 
 `create` は VM 専用の SSH 鍵を生成し、`ubuntu` ユーザーでログインできるようにします。`ubuntu` はパスワードなしで `sudo` を使えます。
 
-`--ssh-agent` を有効にした VM では、ゲスト内の署名にホストの SSH エージェント（`SSH_AUTH_SOCK`）を使います。ゲスト内のどのプロセスも、エージェントのすべての鍵で署名を依頼できます。
+`--ssh-agent` を有効にした VM では、ゲスト内の署名にホストの SSH エージェント（`SSH_AUTH_SOCK`）を使います。ゲスト内のどのプロセスも、鍵の一覧の取得と、すべての鍵での署名の依頼ができます。鍵の追加や削除など、それ以外の要求は拒否されます。
 
 この設定は VM ごとに保存されて `omvm list` の `SSH-AGENT` 列に表示され、`omvm update myvm --ssh-agent` または `--no-ssh-agent` で変更できます。有効な場合、`ssh-add -L` で鍵が表示されなければ VM の起動（`--rescue` を除く）は失敗します。
 

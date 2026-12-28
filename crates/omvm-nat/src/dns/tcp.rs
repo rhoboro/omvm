@@ -1,15 +1,17 @@
 //! DNS over TCP: resolver fallback, length-prefixed frames and reply matching.
 
 use super::{hosts, wire};
+use crate::tcp::MAX_BUFFER;
 use std::{
     collections::VecDeque,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     time::{Duration, Instant},
 };
 
 const DNS_MAX_QUERIES: usize = 16;
 
 pub(crate) struct DnsTcp {
+    gateway: Ipv4Addr,
     pub(crate) resolvers: std::vec::IntoIter<SocketAddr>,
     pub(crate) requests: VecDeque<u8>,
     pub(crate) responses: VecDeque<u8>,
@@ -20,8 +22,9 @@ pub(crate) struct DnsTcp {
 impl DnsTcp {
     pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
-    pub(crate) fn new(targets: Vec<SocketAddr>, now: Instant) -> Self {
+    pub(crate) fn new(targets: Vec<SocketAddr>, gateway: Ipv4Addr, now: Instant) -> Self {
         Self {
+            gateway,
             resolvers: targets.into_iter(),
             requests: VecDeque::new(),
             responses: VecDeque::new(),
@@ -34,7 +37,8 @@ impl DnsTcp {
         self.idle_deadline = now + Self::IDLE_TIMEOUT;
     }
 
-    /// Queues complete requests for the resolver, or answers from /etc/hosts for the guest.
+    /// Queues complete requests for the resolver, or answers local names for the guest.
+    /// Returns false if the guest breaks the protocol or leaves too many answers unread.
     pub(crate) fn receive_requests(
         &mut self,
         bytes: &[u8],
@@ -47,7 +51,10 @@ impl DnsTcp {
             let Some(question) = wire::question(request) else {
                 return false;
             };
-            if let Some(response) = hosts::answer(question) {
+            if let Some(response) = hosts::answer(question, self.gateway) {
+                if answers.len() > MAX_BUFFER {
+                    return false;
+                }
                 answers.extend((response.len() as u16).to_be_bytes());
                 answers.extend(response);
                 self.requests.drain(..len);

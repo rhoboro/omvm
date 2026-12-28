@@ -25,7 +25,11 @@ impl Nat {
         } else if external_ip(packet.dst)
             && let Some(id) = wire::echo_request(packet.payload)
         {
-            self.send_ping(packet, id, now);
+            if self.net.allowed(packet.dst) {
+                self.send_ping(packet, id, now);
+            } else {
+                self.reject(packet, [3, 13], [0; 4]);
+            }
         }
     }
 
@@ -110,13 +114,19 @@ impl Nat {
         protocol: u8,
         restore: impl Fn(&mut [u8; 8]),
     ) -> bool {
-        let guest = self.net.guest;
+        let net = self.net;
         let out = &mut self.out;
         let mut reported = false;
         host_error::drain(fd, protocol, |mut error| {
             restore(&mut error.header);
-            let quote = quote(guest, error.remote, protocol, &error.header);
-            out.icmp_error(error.from, error.kind, error.rest, &quote);
+            let remote = SocketAddrV4::new(net.seen(*error.remote.ip()), error.remote.port());
+            let quote = quote(net.guest, remote, protocol, &error.header);
+            out.icmp_error(
+                error.from.map(|ip| net.seen(ip)),
+                error.kind,
+                error.rest,
+                &quote,
+            );
             reported = true;
         });
         reported

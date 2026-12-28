@@ -2,17 +2,54 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-#[test]
-fn relays_to_a_guest_that_answers_without_the_lifecycle_lock() {
-    let state = std::env::temp_dir().join(format!("omvm-proxy-{}", std::process::id()));
+/// A state directory with the VM `vm`.
+fn state(name: &str) -> PathBuf {
+    let state = std::env::temp_dir().join(format!("omvm-{name}-{}", std::process::id()));
     fs::create_dir_all(state.join(".locks")).unwrap();
     fs::create_dir_all(state.join("vm")).unwrap();
-    fs::write(state.join("vm/config"), "").unwrap();
+    fs::write(state.join("vm/config"), "omvm-1\n").unwrap();
+    state
+}
+
+fn proxy(state: &Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_omvm"))
+        .arg("__proxy")
+        .arg(state)
+        .arg(state.join("config"))
+        .arg("vm")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn starts_a_vm_that_was_stopping_once_it_has_stopped() {
+    let state = state("proxy-stopping");
+    // As a worker holds it while its guest stops: nothing answers SSH.
+    let lease = File::create(state.join("vm/lease")).unwrap();
+    lease.lock().unwrap();
+    let mut proxy = proxy(&state);
+    thread::sleep(Duration::from_millis(300));
+    assert!(proxy.try_wait().unwrap().is_none(), "did not wait");
+    lease.unlock().unwrap();
+    // The VM has no disks, so its start fails after this message.
+    let output = proxy.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("vm: booting"), "{stderr}");
+    fs::remove_dir_all(&state).unwrap();
+}
+
+#[test]
+fn relays_to_a_guest_that_answers_without_the_lifecycle_lock() {
+    let state = state("proxy");
     // Such as `image create` waiting for the base while it holds the VM's lock.
     let lock = File::create(state.join(".locks/vm")).unwrap();
     lock.lock().unwrap();
@@ -25,15 +62,7 @@ fn relays_to_a_guest_that_answers_without_the_lifecycle_lock() {
         client
     });
 
-    let mut proxy = Command::new(env!("CARGO_BIN_EXE_omvm"))
-        .arg("__proxy")
-        .arg(&state)
-        .arg(state.join("config"))
-        .arg("vm")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut proxy = proxy(&state);
     proxy
         .stdin
         .as_ref()

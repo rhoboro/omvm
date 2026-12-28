@@ -65,6 +65,20 @@ group_network() {
     on "$n1" -- ip -4 route show default | grep -F 'default via 10.0.2.2 dev eth0' || fail 'default route'
     assert_eq 'nameserver 10.0.2.2' "$(on "$n1" -- cat /etc/resolv.conf)" 'resolv.conf'
 
+    step 'Drop ARP packets that claim the address of another VM'
+    local ip1 ip3 lan_mac
+    ip1=$(lan_ip lan-a "$n1")
+    ip3=$(lan_ip lan-a "$n3")
+    lan_reach "$n3" "$n1.omvm" "$n1"
+    # shellcheck disable=SC2016 # For awk.
+    lan_mac=$(on "$n3" -- ip neigh show "$ip1" | awk '{ print $5 }')
+    # Linux ignores a new MAC address within a second of the last one.
+    sleep 2
+    # shellcheck disable=SC2016 # The guest expands its positional arguments.
+    on "$n2" -- sudo sh -c 'ip addr add "$0/32" dev eth0 && ip neigh flush dev eth0 &&
+        echo x | socat -u - "UDP4-SENDTO:$1:7002,bind=$0"; sleep 1; ip addr del "$0/32" dev eth0' "$ip1" "$ip3"
+    assert_eq "$lan_mac" "$(on "$n3" -- ip neigh show "$ip1" | awk '{ print $5 }')" "MAC address of $n1 in $n3"
+
     step 'Serve SSH on the NAT and vsock, not on the private networks'
     if on "$n2" -- socat -T3 /dev/null "TCP4:$n1.omvm:22" 2>/dev/null; then fail 'sshd answered on a private network'; fi
     ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
@@ -88,8 +102,7 @@ group_network() {
     if omvm update "$n3" --network lan-b -p 7100:80 -p 7100:81 2>/dev/null; then fail 'update accepted a duplicate port'; fi
     assert_eq lan-a "$(listed_networks "$n3")" "networks of $n3 after a failed update"
     on "$n4" -- sudo mv /usr/bin/flock /usr/bin/flock.off
-    if omvm update "$n3" --network lan-a --network lan-b 2>"$scratch/lan-retry"; then fail 'update succeeded without adding the new names'; fi
-    grep -q "not updated in: $n4 " "$scratch/lan-retry" || fail "update did not name $n4"
+    expect_error "not updated in: $n4 " update "$n3" --network lan-a --network lan-b
     local joined
     joined=$(lan_ip lan-b "$n3")
     [[ -n $joined ]] || fail 'update did not save the new membership'
@@ -103,8 +116,7 @@ group_network() {
 
     step 'Retry removing old names from a network the VM has already left'
     on "$n4" -- sudo mv /usr/bin/flock /usr/bin/flock.off
-    if omvm update "$n3" --network lan-a 2>"$scratch/lan-retry"; then fail 'update succeeded without removing the old names'; fi
-    grep -q "not updated in: $n4 " "$scratch/lan-retry" || fail "update did not name $n4"
+    expect_error "not updated in: $n4 " update "$n3" --network lan-a
     assert_eq '' "$(lan_ip lan-b "$n3")" "saved removal of $n3 from lan-b"
     assert_eq "$n3.lan-b.omvm $n3.omvm" "$(lan_names "$n4" "$joined")" "stale names of $n3 in $n4"
     omvm network create unrelated >/dev/null
@@ -167,8 +179,7 @@ group_network() {
     # The hosts script locks with flock.
     on "$n4" -- sudo mv /usr/bin/flock /usr/bin/flock.off
     omvm stop "$n4"
-    if omvm start "$n4" 2>"$scratch/lan-start"; then fail "$n4 started without its names"; fi
-    grep -q 'could not update /etc/hosts' "$scratch/lan-start" || fail "start did not say why: $(cat "$scratch/lan-start")"
+    expect_error 'could not update /etc/hosts' start "$n4"
     assert_eq stopped "$(listed_state "$n4")" "$n4 after a failed start"
 
     step 'Delete VMs and networks'
@@ -191,8 +202,7 @@ group_network() {
     omvm network create lan-c --subnet 192.168.78.0/30 >/dev/null
     omvm update "$n1" --network lan-a --network lan-b --network lan-c >/dev/null
     omvm update "$n3" --network lan-a --network lan-c >/dev/null
-    if omvm create "$n4" --no-image "${small_vm[@]}" --network lan-c 2>"$scratch/lan-full"; then fail 'create joined a full network'; fi
-    grep -q 'network lan-c has no free address' "$scratch/lan-full" || fail "create did not say why: $(cat "$scratch/lan-full")"
+    expect_error 'network lan-c has no free address' create "$n4" --no-image "${small_vm[@]}" --network lan-c
     [[ ! -e $OMVM_HOME/$n4 ]] || fail 'create saved a VM off its network'
 
     step 'Save nothing when update joins a full network'
@@ -200,8 +210,7 @@ group_network() {
     omvm stop "$n4"
     local settings
     settings=$(cat "$OMVM_HOME/$n4/config")
-    if omvm update "$n4" --network lan-c -p 7100:80 2>"$scratch/lan-full"; then fail 'update joined a full network'; fi
-    grep -q 'network lan-c has no free address' "$scratch/lan-full" || fail "update did not say why: $(cat "$scratch/lan-full")"
+    expect_error 'network lan-c has no free address' update "$n4" --network lan-c -p 7100:80
     assert_eq "$settings" "$(cat "$OMVM_HOME/$n4/config")" 'settings after a failed update'
     for name in "$n1" "$n3" "$n4"; do omvm delete "$name" -f; done
     for net in lan-a lan-b lan-c; do omvm network delete "$net"; done

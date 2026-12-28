@@ -19,24 +19,53 @@ omvm の高速化について、採用した施策とそのトレードオフ、
 
 | コマンド | 中央値（ms） | 最小（ms） | 最大（ms） |
 | --- | ---: | ---: | ---: |
-| `omvm ssh` | 42 | 36 | 49 |
-| 停止中の VM への `omvm ssh`（自動で起動） | 176 | 168 | 182 |
-| `omvm run` | 41 | 35 | 46 |
-| `omvm exec NAME -- omvm-action id`（最初のホストアクション） | 136 | 132 | 181 |
-| `omvm exec NAME -- omvm-action id`（2回目のホストアクション） | 49 | 42 | 58 |
-| `omvm cp` 256 MiB（ホストから VM） | 588 | 546 | 684 |
-| `omvm cp` 256 MiB（VM からホスト） | 374 | 368 | 380 |
+| `omvm ssh` | 41 | 35 | 48 |
+| 停止中の VM への `omvm ssh`（自動で起動） | 169 | 162 | 175 |
+| `omvm run` | 39 | 34 | 45 |
+| `omvm exec NAME -- omvm-action id`（最初のホストアクション） | 134 | 128 | 351 |
+| `omvm exec NAME -- omvm-action id`（2回目のホストアクション） | 48 | 38 | 57 |
+| `omvm cp` 256 MiB（ホストから VM） | 610 | 554 | 661 |
+| `omvm cp` 256 MiB（VM からホスト） | 373 | 362 | 380 |
 | `omvm list` | 3 | 3 | 3 |
-| `omvm stop`（使用後） | 124 | 67 | 135 |
-| `omvm stop`（`omvm start` の 1 秒後） | 56 | 49 | 122 |
-| `omvm start` | 121 | 117 | 126 |
-| `omvm create --image` | 142 | 140 | 182 |
-| `omvm delete -f` | 13 | 6 | 22 |
-| `omvm image create` | 83 | 59 | 112 |
-| `omvm create --no-image` | 124 | 120 | 137 |
-| `omvm stop`（最小構成） | 11 | 10 | 15 |
-| `omvm start`（最小構成） | 109 | 108 | 111 |
-| `omvm image delete` | 14 | 14 | 31 |
+| `omvm stop`（使用後） | 130 | 74 | 139 |
+| `omvm stop`（`omvm start` の 1 秒後） | 59 | 51 | 129 |
+| `omvm start` | 119 | 117 | 123 |
+| `omvm create --image` | 148 | 142 | 189 |
+| `omvm delete -f` | 20 | 19 | 32 |
+| `omvm image create` | 97 | 71 | 116 |
+| `omvm create --no-image` | 124 | 120 | 158 |
+| `omvm stop`（最小構成） | 14 | 10 | 15 |
+| `omvm start`（最小構成） | 111 | 110 | 112 |
+| `omvm delete -f`（最小構成） | 6 | 6 | 7 |
+| `omvm image delete` | 14 | 13 | 16 |
+
+## v0.6.0
+
+### 数値
+
+v0.5.0 までの `omvm delete -f` の行は、Docker 入りの VM と最小構成の VM を合わせた値です。
+
+| コマンド | 中央値（ms） | 最小（ms） | 最大（ms） |
+| --- | ---: | ---: | ---: |
+| `omvm ssh` | 41 | 35 | 48 |
+| 停止中の VM への `omvm ssh`（自動で起動） | 169 | 162 | 175 |
+| `omvm run` | 39 | 34 | 45 |
+| `omvm exec NAME -- omvm-action id`（最初のホストアクション） | 134 | 128 | 351 |
+| `omvm exec NAME -- omvm-action id`（2回目のホストアクション） | 48 | 38 | 57 |
+| `omvm cp` 256 MiB（ホストから VM） | 610 | 554 | 661 |
+| `omvm cp` 256 MiB（VM からホスト） | 373 | 362 | 380 |
+| `omvm list` | 3 | 3 | 3 |
+| `omvm stop`（使用後） | 130 | 74 | 139 |
+| `omvm stop`（`omvm start` の 1 秒後） | 59 | 51 | 129 |
+| `omvm start` | 119 | 117 | 123 |
+| `omvm create --image` | 148 | 142 | 189 |
+| `omvm delete -f` | 20 | 19 | 32 |
+| `omvm image create` | 97 | 71 | 116 |
+| `omvm create --no-image` | 124 | 120 | 158 |
+| `omvm stop`（最小構成） | 14 | 10 | 15 |
+| `omvm start`（最小構成） | 111 | 110 | 112 |
+| `omvm delete -f`（最小構成） | 6 | 6 | 7 |
+| `omvm image delete` | 14 | 13 | 16 |
 
 ## v0.5.0
 

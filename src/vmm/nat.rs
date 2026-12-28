@@ -1,10 +1,10 @@
 //! Launches the per-VM user-mode NAT in a child of the worker.
 use super::MTU;
-use crate::config::port_mappings;
+use crate::config::{self, Config, port_mappings};
 use crate::network::Subnet;
 use crate::{Result, err, file, lock, sys};
 use omvm_libkrun::Context;
-use omvm_nat::{Nat, Network, PortMapping};
+use omvm_nat::{Nat, Network};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
@@ -34,7 +34,7 @@ impl NatSubnet {
         }
     }
 
-    pub fn subnet(self) -> Subnet {
+    pub const fn subnet(self) -> Subnet {
         self.0
     }
 
@@ -108,7 +108,7 @@ impl Pending {
     }
 }
 
-pub fn launch(vm_dir: &Path, ports: &[PortMapping], subnet: NatSubnet) -> Result<Pending> {
+pub fn launch(vm_dir: &Path, config: &Config, subnet: NatSubnet) -> Result<Pending> {
     wait_for_exit(vm_dir)?;
     let lease = lock::open(&vm_dir.join(LEASE))?;
     match lease.try_lock() {
@@ -124,7 +124,8 @@ pub fn launch(vm_dir: &Path, ports: &[PortMapping], subnet: NatSubnet) -> Result
         .arg(lease.as_raw_fd().to_string())
         .arg(subnet.guest().to_string())
         .arg(subnet.gateway().to_string())
-        .args(ports.iter().map(ToString::to_string))
+        .args(config.ports.iter().map(ToString::to_string))
+        .args(config.host_ports.iter().map(ToString::to_string))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     sys::inherit_fd(&mut command, frames.as_raw_fd());
@@ -146,11 +147,16 @@ pub fn worker(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     let guest = parse(args.next())?;
     let gateway = parse(args.next())?;
     let mut mappings = Vec::new();
+    let mut host_ports = Vec::new();
     for arg in args {
         let value = arg
             .to_str()
             .ok_or_else(|| err("invalid NAT port mapping"))?;
-        mappings.extend(port_mappings(value)?);
+        if value.contains(':') {
+            mappings.extend(port_mappings(value)?);
+        } else {
+            host_ports.extend(config::host_ports(value)?);
+        }
     }
     // SAFETY: launch transferred ownership of these two open descriptors through exec.
     let _lease = unsafe { File::from_raw_fd(lease) };
@@ -164,6 +170,7 @@ pub fn worker(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             mtu: MTU,
         },
         &mappings,
+        &host_ports,
     )?;
     io::stdout().write_all(&[1])?;
     io::stdout().flush()?;

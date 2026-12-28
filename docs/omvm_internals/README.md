@@ -78,6 +78,7 @@ Throughout these chapters, we trace how the Rust workspace (the root package alo
 | `src/base.rs`, `guest/omvm-build` | Building the Ubuntu base image and pruning the Alpine boot root | 4 |
 | `src/disk.rs` | Creating, templating, cloning, and resizing sparse ext4 disk images | 4 |
 | `src/image.rs` | Saving, listing, and deleting VM images | 4 |
+| `src/transfer.rs` | Exporting VMs to stdout and importing them from stdin as tar.gz | – |
 | `src/lock.rs` | State and lifecycle `flock` guards and blocking lock-release waits | 5 |
 | `src/vm.rs`, `src/config.rs`, `src/name.rs` | VM directory layout, configuration parsing, and name validation | 1, 4, 5 |
 | `src/lifecycle/binary.rs` | Linking running worker binaries into `.bin/` and sweeping stale ones | 5 |

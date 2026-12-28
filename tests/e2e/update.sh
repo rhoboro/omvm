@@ -18,17 +18,7 @@ group_update() {
     if omvm update "$vm" --mem 768M --remove-port "$moved_http_port"; then fail 'unmapped port was removed'; fi
     if omvm update "$vm" --mem 768M -p "$http_port:80"; then fail 'duplicate host port was accepted'; fi
     assert_eq "$listing" "$(omvm list)" 'invalid port update kept original settings'
-    mkdir "$scratch/bin"
-    cat >"$scratch/bin/resize2fs" <<'RESIZE'
-#!/bin/sh
-: > "$1"
-exit 42
-RESIZE
-    chmod +x "$scratch/bin/resize2fs"
-    if PATH="$scratch/bin:$PATH" omvm update "$vm" --mem 768M --disk 2 >"$scratch/resize-error" 2>&1; then
-        fail 'update unexpectedly succeeded'
-    fi
-    grep -q 'resize2fs.*42' "$scratch/resize-error" || fail "wrong resize error: $(cat "$scratch/resize-error")"
+    check_resize_failure update "$vm" --mem 768M --disk 2
     assert_eq "$listing" "$(omvm list)" 'failed update kept original resources'
     omvm start "$vm"
     check_data
@@ -49,8 +39,7 @@ RESIZE
     disk_after=$(disk_kib)
     (( disk_after > disk_before )) || fail 'guest storage filesystem did not grow'
     check_data
-    serve_http
-    assert_eq 'project persisted' "$(get_http "$moved_http_port")" 'HTTP on the moved port'
+    check_http 'HTTP on the moved port' "$moved_http_port"
     if curl --noproxy '*' -fs --max-time 3 "http://127.0.0.1:$http_port/persist"; then
         fail 'old HTTP port is still forwarded'
     fi
@@ -65,8 +54,7 @@ RESIZE
     omvm stop "$vm"
     omvm update "$vm" --ssh-agent --actions
     assert_eq $'on\ton' "$(listed_settings "$vm")" 'listed settings'
-    if (unset SSH_AUTH_SOCK; omvm start "$vm" 2>"$scratch/agent-start"); then fail 'start accepted a missing agent'; fi
-    grep -q 'SSH agent has no usable keys' "$scratch/agent-start"
+    (unset SSH_AUTH_SOCK; expect_error 'SSH agent has no usable keys' start "$vm")
     omvm start "$vm"
     assert_eq "$(ssh-add -L)" "$(guest -- ssh-add -L)" 'agent keys after update --ssh-agent'
     assert_eq restored "$(guest -- sh -c 'printf restored | omvm-action host-cat')" 'host action after update --actions'

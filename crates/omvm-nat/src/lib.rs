@@ -23,7 +23,7 @@ mod wire;
 use dns::DnsUdp;
 use icmp::Ping;
 use output::Output;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::RandomState;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
@@ -64,6 +64,16 @@ impl Network {
     fn is_dns(&self, flow: Flow) -> bool {
         flow.peer == self.dns()
     }
+
+    /// Whether a new flow may go to external `ip`: not the host's or the guest's own address.
+    fn allowed(&self, ip: Ipv4Addr) -> bool {
+        ip != self.guest && !sys::is_host_address(ip)
+    }
+
+    /// The address of host peer `ip` in the guest: the host's loopback is the gateway.
+    fn seen(&self, ip: Ipv4Addr) -> Ipv4Addr {
+        if ip.is_loopback() { self.gateway } else { ip }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -82,6 +92,9 @@ pub struct Nat {
     net: Network,
     tcp_listeners: Vec<Forward<TcpListener>>,
     udp_listeners: Vec<Forward<UdpSocket>>,
+    /// Ports of the host's 127.0.0.1 that the guest reaches at the gateway.
+    host_tcp: HashSet<u16>,
+    host_udp: HashSet<u16>,
     tcp: TcpFlows,
     time_wait: TimeWait,
     // Keyed by guest port.
@@ -100,7 +113,12 @@ pub struct Nat {
 
 impl Nat {
     /// Bind all forwards before announcing readiness. A failed bind rolls back all earlier binds.
-    pub fn new(frames: UnixDatagram, net: Network, mappings: &[PortMapping]) -> io::Result<Self> {
+    pub fn new(
+        frames: UnixDatagram,
+        net: Network,
+        mappings: &[PortMapping],
+        host_ports: &[HostPort],
+    ) -> io::Result<Self> {
         frames.set_nonblocking(true)?;
         let flow_limit = flow_limit(mappings.len())?;
         let mut tcp_listeners = Vec::new();
@@ -123,16 +141,22 @@ impl Nat {
                 });
             }
         }
+        let host_ports = |protocol| {
+            let ports = host_ports.iter().filter(|port| port.protocol == protocol);
+            ports.map(|port| port.number).collect()
+        };
         Ok(Self {
             out: Output::new(frames, net),
             net,
             tcp_listeners,
             udp_listeners,
+            host_tcp: host_ports(Protocol::Tcp),
+            host_udp: host_ports(Protocol::Udp),
             tcp: TcpFlows::default(),
             time_wait: TimeWait::default(),
             udp: HashMap::new(),
             udp_forwards: HashMap::new(),
-            dns_udp: DnsUdp::default(),
+            dns_udp: DnsUdp::new(net.gateway),
             flow_limit,
             pings: HashMap::new(),
             fragments: Reassembler::default(),
@@ -184,15 +208,23 @@ fn bind_error(addr: SocketAddrV4, protocol: &str, error: io::Error) -> io::Error
     io::Error::new(error.kind(), format!("listen {protocol} {addr}: {error}"))
 }
 
-fn allocate<T>(next: &mut u16, gateway: Ipv4Addr, guest: u16, flows: &HashMap<Flow, T>) -> Flow {
-    loop {
-        let peer = SocketAddrV4::new(gateway, *next);
+/// A free gateway port for a forwarded flow, apart from `host_ports`.
+fn allocate<T>(
+    next: &mut u16,
+    gateway: Ipv4Addr,
+    guest: u16,
+    flows: &HashMap<Flow, T>,
+    host_ports: &HashSet<u16>,
+) -> Option<Flow> {
+    (49152..=u16::MAX).find_map(|_| {
+        let port = *next;
         *next = next.checked_add(1).unwrap_or(49152);
-        let flow = Flow { peer, guest };
-        if !flows.contains_key(&flow) {
-            return flow;
-        }
-    }
+        let flow = Flow {
+            peer: SocketAddrV4::new(gateway, port),
+            guest,
+        };
+        (!flows.contains_key(&flow) && !host_ports.contains(&port)).then_some(flow)
+    })
 }
 
 /// Leave separate room for ordinary TCP/UDP, DNS, ping, and the forwarded listeners.

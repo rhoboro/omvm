@@ -88,18 +88,12 @@ pub const CANCEL_VERSION: Variable = Variable("CANCEL_VERSION");
 /// Variables for a guest script, in the order they are set.
 #[derive(Default)]
 pub struct Variables {
-    assignments: Vec<Assignment>,
-}
-
-struct Assignment {
-    variable: Variable,
-    value: String,
+    assignments: Vec<(Variable, String)>,
 }
 
 impl Variables {
     pub fn set(&mut self, variable: Variable, value: impl Display) {
-        let value = value.to_string();
-        self.assignments.push(Assignment { variable, value });
+        self.assignments.push((variable, value.to_string()));
     }
 
     /// Adds the variables of `other` after these.
@@ -112,9 +106,8 @@ impl Variables {
     pub fn after_shebang(&self, script: &str) -> String {
         let (shebang, body) = script.split_once('\n').expect("guest script has a shebang");
         let mut text = format!("{shebang}\n");
-        for assignment in &self.assignments {
-            let value = quote(&assignment.value);
-            let _ = writeln!(text, "{}={value}", assignment.variable.0);
+        for (Variable(name), value) in &self.assignments {
+            let _ = writeln!(text, "{name}={}", quote(value));
         }
         text.push_str(body);
         text
@@ -122,7 +115,10 @@ impl Variables {
 
     #[cfg(test)]
     pub fn names(&self) -> std::collections::BTreeSet<&'static str> {
-        self.assignments.iter().map(|a| a.variable.0).collect()
+        self.assignments
+            .iter()
+            .map(|(Variable(name), _)| *name)
+            .collect()
     }
 }
 

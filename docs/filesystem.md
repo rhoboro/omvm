@@ -117,6 +117,7 @@ $OMVM_HOME/
     ├── ssh.sock                           # Unix socket to the guest's sshd (vsock)
     ├── ctl.sock                           # Unix socket for stop requests (vsock)
     ├── freeze.sock                        # Unix socket for image create to freeze overlay.img (vsock)
+    ├── agent.sock                         # --ssh-agent only; Unix socket for SSH agent requests from the guest (vsock)
     ├── action.sock                        # --actions only; Unix socket for host action requests from the guest (vsock)
     ├── actctl.sock                        # --actions only; Unix socket the CLI uses to list and cancel running host actions
     ├── net.sock                           # Unix socket for frames from the workers of VMs on the same networks

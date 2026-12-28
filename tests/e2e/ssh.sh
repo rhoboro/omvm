@@ -2,17 +2,10 @@
 group_ssh() {
     step 'Reject SSH agent settings without a usable agent'
     ssh-add -q -D
-    if omvm create "$copy" --ssh-agent 2>"$scratch/empty-agent"; then fail 'create accepted an empty agent'; fi
-    grep -q 'SSH agent has no usable keys' "$scratch/empty-agent"
+    expect_error 'SSH agent has no usable keys' create "$copy" --ssh-agent
     # shellcheck disable=SC2030 # Only for this command.
-    if (export OMVM_SSH_AGENT=1; omvm create "$copy" 2>"$scratch/empty-agent"); then
-        fail 'OMVM_SSH_AGENT accepted an empty agent'
-    fi
-    grep -q 'SSH agent has no usable keys' "$scratch/empty-agent"
-    if omvm create "$copy" --ssh-agent --no-ssh-agent 2>"$scratch/agent-flags"; then
-        fail 'create accepted --ssh-agent with --no-ssh-agent'
-    fi
-    grep -q 'cannot be used together' "$scratch/agent-flags"
+    (export OMVM_SSH_AGENT=1; expect_error 'SSH agent has no usable keys' create "$copy")
+    expect_error 'cannot be used together' create "$copy" --ssh-agent --no-ssh-agent
     # shellcheck disable=SC2031 # Only for this command.
     if (export OMVM_SSH_AGENT=yes; omvm create "$copy" 2>/dev/null); then fail 'create accepted an invalid OMVM_SSH_AGENT'; fi
     ssh-add -q "$scratch/client-key"
@@ -79,6 +72,7 @@ group_ssh() {
     assert_eq /run/ssh-agent.sock "$(printf '%s\n' 'echo "$SSH_AUTH_SOCK"' | omvm ssh "$vm")" 'agent socket in sessions'
     assert_eq C.UTF-8 "$(guest -- printenv LANG)" 'UTF-8 locale in sessions'
     ssh-add -L | guest -- sh -ec 'cat > /tmp/e2e-key.pub; ssh-add -T /tmp/e2e-key.pub'
+    if guest -- ssh-add -D 2>/dev/null; then fail 'the guest removed keys from the host agent'; fi
 
     step 'Keep the host key and the fixed agent socket after a reboot from ProxyCommand without session forwarding'
     omvm stop "$vm"

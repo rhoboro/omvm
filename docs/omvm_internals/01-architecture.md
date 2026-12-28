@@ -21,7 +21,7 @@ This minimalism is immediately visible in the root `Cargo.toml`:
 # Cargo.toml
 [package]
 name = "omvm"
-version = "0.5.1"
+version = "0.6.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -216,7 +216,6 @@ Similarly, `NewVm::new` checks the length of the socket paths before doing any d
 
 ```rust
 // src/vm.rs
-const FREEZE_SOCKET: &str = "freeze.sock";
 /// macOS limits a Unix socket path to 103 bytes plus the terminating NUL.
 const MAX_SOCKET_PATH: usize = 103;
 
@@ -226,7 +225,11 @@ impl NewVm {
         if vm.dir().exists() {
             return Err(err(format!("VM {name} already exists")));
         }
-        if vm.freeze_socket().as_os_str().len() > MAX_SOCKET_PATH {
+        if vm
+            .sockets()
+            .iter()
+            .any(|path| path.as_os_str().len() > MAX_SOCKET_PATH)
+        {
             return Err(err(
                 "VM path is too long for its sockets; use a shorter name or OMVM_HOME",
             ));
@@ -236,6 +239,6 @@ impl NewVm {
 }
 ```
 
-The `sun_path` field of `sockaddr_un` holds at most 108 bytes on Linux and 104 bytes on macOS (103 bytes plus the terminating NUL). Checking the longest socket path (`<OMVM_HOME>/<vm-name>/freeze.sock`) at the very start of `omvm create` guarantees that the worker will not fail to bind its sockets after the disks have already been prepared.
+The `sun_path` field of `sockaddr_un` holds at most 108 bytes on Linux and 104 bytes on macOS (103 bytes plus the terminating NUL). Checking the path of every worker socket (`<OMVM_HOME>/<vm-name>/*.sock`) at the very start of `omvm create` guarantees that the worker will not fail to bind its sockets after the disks have already been prepared.
 
 In the next chapter, we examine how `omvm __worker` loads `libkrun` and assembles the virtual machine.

@@ -3,14 +3,13 @@
 //! Each running VM whose names change gets the latest names over SSH. Stopped VMs get
 //! them at their next boot. The guest keeps the newest generation it has written, so
 //! concurrent changes and restarts never leave older names behind.
-use super::{Change, Networks};
+use super::{Change, Networks, vm_names};
 use crate::guest;
 use crate::{Result, err, file, lock, parallel, ssh, vm::Vm, wait};
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Child, ExitStatus, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
 
@@ -31,14 +30,7 @@ impl Change {
     /// holds no lock: the update waits for VMs that are starting.
     pub fn sync(&self, state: &Path) -> Result<()> {
         let (before, after) = (&self.before, &self.after);
-        let vms: BTreeSet<&str> = before
-            .members
-            .iter()
-            .chain(&after.members)
-            .map(|m| m.vm.as_str())
-            .collect();
-        let changed: Vec<&str> = vms
-            .into_iter()
+        let changed: Vec<&str> = vm_names(before.members.iter().chain(&after.members))
             .filter(|vm| before.hosts(vm) != after.hosts(vm))
             .collect();
         update_all(state, &changed)
@@ -87,7 +79,7 @@ fn update(state: &Path, name: &str) -> Result<()> {
         input.push_str(&line);
         input.push('\n');
     }
-    match push(&vm, &input) {
+    match push(&vm, input) {
         Ok(()) => {
             record(&vm, latest.generation);
             Ok(())
@@ -152,7 +144,7 @@ fn running(vm: &Vm) -> Result<bool> {
 }
 
 /// Runs the guest's hosts script with `input` over SSH, without starting the VM.
-fn push(vm: &Vm, input: &str) -> Result<()> {
+fn push(vm: &Vm, input: String) -> Result<()> {
     let script = format!("sudo -n sh -c {}", guest::quote(&super::hosts_script()));
     let mut child = ssh::command_running(vm, None, false)?
         .arg(script)
@@ -161,34 +153,27 @@ fn push(vm: &Vm, input: &str) -> Result<()> {
         .stderr(Stdio::piped())
         .spawn()?;
     let mut stdin = child.stdin.take().expect("piped stdin");
-    let input = input.to_owned();
     // Beside the wait, so the timeout covers it. A failed write shows in the exit status.
     thread::spawn(move || stdin.write_all(input.as_bytes()));
-    if finish(&mut child)?.success() {
-        return Ok(());
-    }
-    // A few lines at most, so they fit in the pipe.
-    let mut stderr = String::new();
-    let _ = child
-        .stderr
-        .take()
-        .expect("piped stderr")
-        .read_to_string(&mut stderr);
-    let last = stderr.trim().lines().last();
-    Err(err(guest::printable(
-        last.unwrap_or("updating /etc/hosts failed"),
-    )))
-}
-
-/// Kills `child` if it runs longer than TIMEOUT.
-fn finish(child: &mut Child) -> Result<ExitStatus> {
     let timed_out = format!("timed out after {}s", TIMEOUT.as_secs());
     if let Err(e) = wait::until(TIMEOUT, &timed_out, || Ok(child.try_wait()?.is_some())) {
         let _ = child.kill();
         let _ = child.wait();
         return Err(e);
     }
-    Ok(child.wait()?)
+    if child.wait()?.success() {
+        return Ok(());
+    }
+    // A few lines at most, so they fit in the pipe.
+    let mut stderr = String::new();
+    let _ = child
+        .stderr
+        .expect("piped stderr")
+        .read_to_string(&mut stderr);
+    let last = stderr.trim().lines().last();
+    Err(err(guest::printable(
+        last.unwrap_or("updating /etc/hosts failed"),
+    )))
 }
 
 #[cfg(test)]
@@ -200,7 +185,7 @@ mod tests {
         let vm = crate::vm::scratch("record-boot");
         let state = vm.state();
         fs::create_dir(state.join(lock::DIR)).unwrap();
-        let nat = "10.0.2.0/24".parse().unwrap();
+        let nat = crate::vmm::NatSubnet::DEFAULT.subnet();
         let joined = Networks::change(state, |networks| {
             networks.create("net", None, nat)?;
             networks.set("vm", &["net".into()], |_| None)

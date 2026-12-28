@@ -39,7 +39,7 @@ fn launch(vm: &Vm, lease: &WorkerLease, rescue: bool, config_dir: &Path) -> Resu
     } else {
         file::remove_if_exists(&vm.rescue())?;
     }
-    ssh::write_config(vm, config_dir)?;
+    ssh::write_config(vm, &vm.dir(), config_dir)?;
     let fd = lease.prepare_worker_fd()?;
     let log_file = File::create(vm.console_log())?;
     let (executable, binary) = binary::link_executable(vm)?;
@@ -78,29 +78,29 @@ pub fn start(vm: &Vm, rescue: bool, config_dir: &Path, guard: &lock::LifecycleGu
         }
         None => None,
     };
-    if new_worker.is_none() && !vm.worker_is_current()? {
+    let booting = new_worker.is_some();
+    if !booting && !vm.worker_is_current()? {
         let name = vm.name();
         eprintln!(
             "{name}: running another omvm release; restart it to use {VERSION} (omvm stop {name} && omvm start {name})"
         );
     }
     let console = vm.console_log();
+    let boot = if booting { "booting, " } else { "" };
     eprintln!(
-        "{}: {} up to {}s for SSH (log: {})",
+        "{}: {boot}waiting up to {}s for SSH (log: {})",
         vm.name(),
-        if new_worker.is_some() {
-            "booting, waiting"
-        } else {
-            "waiting"
-        },
         vm::START_TIMEOUT.as_secs(),
         console.display()
     );
-    let mut progress = Progress::open(vm, new_worker.is_some());
+    let mut progress = Progress::open(vm, booting);
     if let Err(e) = wait_for_ssh(vm, &mut progress) {
         if let Some((mut worker, _binary)) = new_worker {
             let _ = worker.kill();
             let _ = worker.wait();
+        } else if !vm.running()? {
+            // It was stopping by itself, such as after SIGTERM to its worker.
+            return start(vm, rescue, config_dir, guard);
         }
         return Err(err(format!("{e}; see {}", console.display())));
     }
@@ -189,6 +189,7 @@ fn claim_provision_lock(
 }
 
 fn wait_for_ssh(vm: &Vm, progress: &mut Progress) -> Result<()> {
+    let socket = vm.ssh_socket();
     let mut probe = Probe::default();
     wait::until(vm::START_TIMEOUT, "timed out waiting for guest SSH", || {
         progress.echo(vm.name());
@@ -196,7 +197,7 @@ fn wait_for_ssh(vm: &Vm, progress: &mut Progress) -> Result<()> {
             return Err(err("VM worker exited during startup"));
         }
         // Readiness checks only the banner; authentication happens on login.
-        Ok(probe.greeted(&vm.ssh_socket(), b"SSH-", PROBE_TIMEOUT))
+        Ok(probe.greeted(&socket, b"SSH-", PROBE_TIMEOUT))
     })
 }
 
@@ -206,7 +207,7 @@ fn wait_for_ssh(vm: &Vm, progress: &mut Progress) -> Result<()> {
 #[derive(Default)]
 struct Probe {
     stream: Option<UnixStream>,
-    received: Vec<u8>,
+    matched: usize,
 }
 
 impl Probe {
@@ -218,31 +219,27 @@ impl Probe {
         greeting: &[u8; N],
         timeout: Duration,
     ) -> bool {
+        use io::ErrorKind::{TimedOut, WouldBlock};
         if self.stream.is_none() {
             self.stream = UnixStream::connect(socket).ok();
-            self.received.clear();
+            self.matched = 0;
         }
         let Some(mut stream) = self.stream.as_ref() else {
             return false;
         };
+        let remaining = &greeting[self.matched..];
         let mut buf = [0; N];
         let read = sys::set_read_timeout(stream, timeout)
-            .and_then(|()| stream.read(&mut buf[..N - self.received.len()]));
-        let open = match read {
-            Ok(0) => false,
-            Ok(n) => {
-                self.received.extend_from_slice(&buf[..n]);
-                greeting.starts_with(&self.received)
+            .and_then(|()| stream.read(&mut buf[..remaining.len()]));
+        match read {
+            Ok(n) if n > 0 && remaining.starts_with(&buf[..n]) => {
+                self.matched += n;
+                return self.matched == N;
             }
-            Err(e) => matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ),
-        };
-        if !open {
-            self.stream = None;
+            Err(e) if matches!(e.kind(), WouldBlock | TimedOut) => {}
+            _ => self.stream = None,
         }
-        open && self.received == greeting
+        false
     }
 }
 
@@ -327,11 +324,12 @@ pub fn stop(vm: &Vm, force: bool, guard: &lock::LifecycleGuard) -> Result<()> {
 fn shut_down(vm: &Vm) -> Result<()> {
     let mut progress = Progress::open(vm, false);
     let refused = "the guest did not accept the stop request";
+    let socket = vm.control_socket();
     // One connection is one request, kept until the guest replies.
     let mut probe = Probe::default();
     wait::until(STOP_REQUEST_TIMEOUT, refused, || {
         // The guest may have stopped, or not be listening yet.
-        let accepted = probe.greeted(&vm.control_socket(), guest::STOP_ACCEPTED, PROBE_TIMEOUT);
+        let accepted = probe.greeted(&socket, guest::STOP_ACCEPTED, PROBE_TIMEOUT);
         Ok(accepted || !vm.running()?)
     })?;
     let secs = STOP_TIMEOUT.as_secs();
@@ -621,39 +619,25 @@ mod tests {
     }
 
     #[test]
-    fn copies_run_between_freeze_and_thaw() {
-        let vm = vm("frozen");
-        let bootstrap = guest_freezer(vm.freeze_socket(), guest::FROZEN, guest::THAWED);
-        let mut copied = false;
-        while_frozen(
-            &vm,
-            &lifecycle_lock(&vm),
-            || Ok(()),
-            || {
-                copied = true;
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert!(copied);
-        assert_eq!(bootstrap.join().unwrap(), b"\n");
-        fs::remove_dir_all(vm.state()).unwrap();
-    }
+    fn copies_run_between_freeze_and_thaw_even_on_failure() {
+        for expected in [Ok(()), Err("copy failed")] {
+            let vm = vm("frozen");
+            let bootstrap = guest_freezer(vm.freeze_socket(), guest::FROZEN, guest::THAWED);
 
-    #[test]
-    fn failed_copies_still_thaw() {
-        let vm = vm("copy-fails");
-        let bootstrap = guest_freezer(vm.freeze_socket(), guest::FROZEN, guest::THAWED);
-        let e = while_frozen(
-            &vm,
-            &lifecycle_lock(&vm),
-            || Ok(()),
-            || Err(err("copy failed")),
-        )
-        .unwrap_err();
-        assert_eq!(e.to_string(), "copy failed");
-        assert_eq!(bootstrap.join().unwrap(), b"\n");
-        fs::remove_dir_all(vm.state()).unwrap();
+            let mut copied = false;
+            let copy = || {
+                copied = true;
+                expected.map_err(err)
+            };
+            let result = while_frozen(&vm, &lifecycle_lock(&vm), || Ok(()), copy);
+            assert!(copied);
+            assert_eq!(
+                result.map_err(|e| e.to_string()),
+                expected.map_err(str::to_owned)
+            );
+            assert_eq!(bootstrap.join().unwrap(), b"\n");
+            fs::remove_dir_all(vm.state()).unwrap();
+        }
     }
 
     #[test]

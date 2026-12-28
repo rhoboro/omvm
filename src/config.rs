@@ -13,6 +13,7 @@ pub struct Config {
     pub cpu: u8,
     pub mem: u32,
     pub ports: Vec<PortMapping>,
+    pub host_ports: Vec<HostPort>,
     pub nat: bool,
     pub ssh_agent: bool,
     /// Lets the guest run the user's host actions (see `action`).
@@ -29,6 +30,7 @@ impl Default for Config {
             cpu: 1,
             mem: 1024,
             ports: vec![],
+            host_ports: vec![],
             nat: true,
             ssh_agent: false,
             actions: false,
@@ -66,8 +68,31 @@ impl Config {
         if !nat && !ports.is_empty() {
             return Err(err("port mappings require NAT"));
         }
+        if !nat && !self.host_ports.is_empty() {
+            return Err(err("host ports require NAT"));
+        }
         self.nat = nat;
         self.ports = ports;
+        Ok(())
+    }
+
+    /// Changes the host ports. `change_nat` checks them against the NAT setting.
+    pub fn change_host_ports(&mut self, removed: &[HostPort], added: &[HostPort]) -> Result<()> {
+        for port in removed {
+            let Some(i) = self.host_ports.iter().position(|p| p == port) else {
+                return Err(err(format!("host port {port} is not set")));
+            };
+            self.host_ports.remove(i);
+        }
+        for port in added {
+            if port.number == 53 {
+                return Err(err("host port 53 is the gateway DNS"));
+            }
+            if self.host_ports.contains(port) {
+                return Err(err(format!("duplicate host port {port}")));
+            }
+            self.host_ports.push(*port);
+        }
         Ok(())
     }
 
@@ -78,6 +103,7 @@ impl Config {
             return Err(err("unsupported VM configuration version"));
         }
         let mut ports = Vec::new();
+        let mut host_ports = Vec::new();
         for line in lines {
             let (k, v) = line
                 .split_once('\t')
@@ -86,6 +112,7 @@ impl Config {
                 "cpu" => c.cpu = cpus(v)?,
                 "mem" => c.mem = memory_mib(v.parse()?)?,
                 "port" => ports.extend(port_mappings(v)?),
+                "host-port" => host_ports.extend(self::host_ports(v)?),
                 "nat" if v == "off" => c.nat = false,
                 "ssh-agent" if v == "on" => c.ssh_agent = true,
                 "actions" if v == "on" => c.actions = true,
@@ -94,6 +121,7 @@ impl Config {
                 _ => return Err(err("unknown VM configuration field")),
             }
         }
+        c.change_host_ports(&[], &host_ports)?;
         c.change_nat(c.nat, &[], &ports)?;
         Ok(c)
     }
@@ -122,6 +150,9 @@ impl Config {
         }
         for port in &self.ports {
             writeln!(text, "port\t{port}").unwrap();
+        }
+        for port in &self.host_ports {
+            writeln!(text, "host-port\t{port}").unwrap();
         }
         text
     }
@@ -249,11 +280,15 @@ mod tests {
         c.actions = true;
         c.change_nat(true, &[], &[mapping("2222:22"), mapping("2222:53/udp")])
             .unwrap();
+        c.change_host_ports(&[], &host_ports("8080-8081/udp").unwrap())
+            .unwrap();
         let text = c.text();
+        assert!(text.ends_with("host-port\t8080/udp\nhost-port\t8081/udp\n"));
         let parsed = Config::parse(&text).unwrap();
         assert!(parsed.ssh_agent && parsed.nested && parsed.actions);
         assert_eq!(parsed.cpu, 2);
         assert_eq!(parsed.ports, c.ports);
+        assert_eq!(parsed.host_ports, c.host_ports);
         assert_eq!(parsed.text(), text);
     }
 
@@ -269,6 +304,7 @@ mod tests {
         assert!(!loaded.nat);
         assert_eq!(loaded.text(), text);
         assert!(Config::parse(&format!("{text}port\t2222:22\n")).is_err());
+        assert!(Config::parse(&format!("{text}host-port\t8080\n")).is_err());
         assert!(Config::parse("omvm-1\nnat\tbogus\n").is_err());
     }
 

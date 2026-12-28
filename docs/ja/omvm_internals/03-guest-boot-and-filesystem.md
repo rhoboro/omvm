@@ -193,9 +193,11 @@ fi
 recorded=$written
 if [ -n "${ADDRESS:-}" ]; then
     if [ -L "$resolv_conf" ]; then
-        # An absolute link leads to its target only in the guest's root.
+        # An absolute link leads to its target only in the guest's root. systemd-resolved's
+        # leads into /run, which starts empty.
         # shellcheck disable=SC2016 # Expanded by the guest's shell.
-        chroot "$root" /bin/sh -c 'printf "nameserver %s\n" "$1" >/etc/resolv.conf' omvm-init "$DNS"
+        chroot "$root" /bin/sh -c 'file=$(readlink -m /etc/resolv.conf)
+            mkdir -p "$(dirname "$file")" && printf "nameserver %s\n" "$1" >"$file"' omvm-init "$DNS"
     elif [ "$resolv" != "nameserver $DNS" ]; then
         printf 'nameserver %s\n' "$DNS" >"$resolv_conf"
         written="nameserver $DNS"
