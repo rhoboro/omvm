@@ -15,10 +15,6 @@ use std::ptr;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn err(message: impl Into<String>) -> Box<dyn Error> {
-    message.into().into()
-}
-
 type Str = *const c_char;
 
 /// NET_FEATURE_GUEST_CSUM | NET_FEATURE_GUEST_TSO4 for every NIC: without a TSO feature,
@@ -39,12 +35,12 @@ const SONAME: &CStr = c"libkrun.1.dylib";
 /// Declares the libkrun functions as fields of `Api` and loads each with dlsym.
 /// Every libkrun function returns an i32: negative errno on failure.
 macro_rules! api {
-    ($($(#[$attr:meta])* fn $name:ident($($arg:ty),*);)*) => {
-        struct Api { $($(#[$attr])* $name: unsafe extern "C" fn($($arg),*) -> i32,)* }
+    ($(fn $name:ident($($arg:ty),*);)*) => {
+        struct Api { $($name: unsafe extern "C" fn($($arg),*) -> i32,)* }
         impl Api {
             /// `handle` must be an open handle to a `SUPPORTED` libkrun.
             unsafe fn load(handle: *mut c_void) -> Result<Self> {
-                Ok(Self { $($(#[$attr])* $name:
+                Ok(Self { $($name:
                     // SAFETY: names and signatures mirror include/libkrun.h in `SUPPORTED` releases.
                     unsafe { dl::symbol(handle, concat!(stringify!($name), "\0"),
                         "install libkrun built with NET=1 BLK=1")? },
@@ -81,22 +77,24 @@ fn check_version(file: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    Err(err(format!(
-        "{} is not supported; install {SUPPORTED}",
-        file.display()
-    )))
+    Err(format!("{} is not supported; install {SUPPORTED}", file.display()).into())
 }
 
 /// Parses `MAJOR.MINOR.PATCH`.
 fn parse_version(version: &str) -> Option<[u32; 3]> {
-    let parts: Option<Vec<u32>> = version.split('.').map(|part| part.parse().ok()).collect();
-    parts?.try_into().ok()
+    let (major, rest) = version.split_once('.')?;
+    let (minor, patch) = rest.split_once('.')?;
+    Some([
+        major.parse().ok()?,
+        minor.parse().ok()?,
+        patch.parse().ok()?,
+    ])
 }
 
 /// Converts libkrun's negative-errno convention into a Result.
 fn checked(op: &str, rc: i32) -> Result<()> {
     if rc < 0 {
-        return Err(err(format!("{op}: {}", io::Error::from_raw_os_error(-rc))));
+        return Err(format!("{op}: {}", io::Error::from_raw_os_error(-rc)).into());
     }
     Ok(())
 }
@@ -114,7 +112,7 @@ pub struct Context {
 
 impl Context {
     pub fn new() -> Result<Self> {
-        let handle = dl::open(SONAME).map_err(|e| err(format!("load {SUPPORTED}: {e}")))?;
+        let handle = dl::open(SONAME).map_err(|e| format!("load {SUPPORTED}: {e}"))?;
         // Check the installed version before resolving symbols absent in older releases.
         // SAFETY: krun_create_ctx has this signature in libkrun's ABI 1.
         let create_ctx: unsafe extern "C" fn() -> i32 =

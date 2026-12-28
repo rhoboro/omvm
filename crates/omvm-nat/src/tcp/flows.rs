@@ -5,7 +5,10 @@ use crate::icmp::{quote, transport_header, unreachable_code};
 use crate::tcp::{self, ACK, PSH, RST, SYN, Tcp};
 use crate::wire::{self, Packet, Quote};
 use crate::{DNS_TCP_FLOWS, Flow, Nat, TCP, allocate, dns, external_ip};
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{
+    HashMap,
+    hash_map::{Entry, OccupiedEntry},
+};
 use std::hash::{BuildHasher, RandomState};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::AsRawFd;
@@ -51,10 +54,12 @@ impl Nat {
         let out = &mut self.out;
         let is_dns = self.net.is_dns(flow);
         let table = self.tcp.table(is_dns);
-        if let Some(tcp) = table.get_mut(&flow) {
+        if let Entry::Occupied(mut entry) = table.entry(flow) {
             let batch_ack = !is_dns && !segment.payload.is_empty() && segment.flags & !PSH == ACK;
-            let open = tcp.input(segment, now, |reply| out.batch_ack(flow, reply, batch_ack));
-            retire(table, &mut self.time_wait, flow, open);
+            let open = entry
+                .get_mut()
+                .input(segment, now, |reply| out.batch_ack(flow, reply, batch_ack));
+            retire(entry, &mut self.time_wait, open);
             return;
         }
         if let Some(tcp) = self.time_wait.get_mut(&flow)
@@ -71,6 +76,7 @@ impl Nat {
         }
         out.flush_ack();
         let isn = isn(&self.isn_key, self.started, &self.time_wait, flow);
+        let host_port = dest == self.net.gateway && self.host_tcp.contains(&dst);
         use Rejection::{Reset, Unreachable};
         let started = if segment.flags & (SYN | ACK) != SYN {
             Err(Reset)
@@ -78,6 +84,7 @@ impl Nat {
             if table.len() < DNS_TCP_FLOWS {
                 Ok(Tcp::outbound_dns(
                     dns::resolvers(),
+                    self.net.gateway,
                     segment,
                     isn,
                     self.net.mtu,
@@ -86,20 +93,24 @@ impl Nat {
             } else {
                 Err(Reset)
             }
-        } else if dest == self.net.gateway || dst == 0 {
+        } else if dst == 0 || (dest == self.net.gateway && !host_port) {
             Err(Reset)
         } else if !external_ip(dest) {
             return;
-        } else if table.len() >= self.flow_limit {
+        } else if table.len() >= self.flow_limit || (!host_port && !self.net.allowed(dest)) {
             Err(Unreachable(13))
         } else {
-            let local = tcp_port(table, self.net.gateway, src);
-            Tcp::outbound(flow.peer.into(), local, segment, isn, self.net.mtu, now).map_err(
-                |error| match error.raw_os_error() {
+            let (target, local) = if host_port {
+                (SocketAddrV4::new(Ipv4Addr::LOCALHOST, dst), 0)
+            } else {
+                (flow.peer, tcp_port(table, self.net.gateway, src))
+            };
+            Tcp::outbound(target.into(), local, segment, isn, self.net.mtu, now).map_err(|error| {
+                match error.raw_os_error() {
                     Some(libc::ECONNREFUSED) => Reset,
                     code => Unreachable(code.and_then(unreachable_code).unwrap_or(13)),
-                },
-            )
+                }
+            })
         };
         match started {
             Ok(mut tcp) => {
@@ -134,7 +145,7 @@ impl Nat {
             let failed = entry.remove();
             self.connect_failed(flow, &failed, error, syn);
         } else {
-            retire(table, &mut self.time_wait, flow, open);
+            retire(entry, &mut self.time_wait, open);
         }
     }
 
@@ -180,7 +191,15 @@ impl Nat {
             if flows.len() >= self.flow_limit {
                 continue;
             }
-            let flow = allocate(&mut self.next_port, self.net.gateway, fwd.port, flows);
+            let Some(flow) = allocate(
+                &mut self.next_port,
+                self.net.gateway,
+                fwd.port,
+                flows,
+                &self.host_tcp,
+            ) else {
+                continue;
+            };
             let isn = isn(&self.isn_key, self.started, &self.time_wait, flow);
             let Ok(mut tcp) = Tcp::inbound(socket, isn, self.net.mtu) else {
                 continue;
@@ -214,11 +233,11 @@ fn isn(key: &RandomState, started: Instant, time_wait: &TimeWait, flow: Flow) ->
 }
 
 /// Drops a closed flow, or moves one entering TIME_WAIT out of the polled table.
-fn retire(table: &mut HashMap<Flow, Tcp>, time_wait: &mut TimeWait, flow: Flow, open: bool) {
+fn retire(entry: OccupiedEntry<'_, Flow, Tcp>, time_wait: &mut TimeWait, open: bool) {
     if !open {
-        table.remove(&flow);
-    } else if table.get(&flow).is_some_and(Tcp::is_time_wait) {
-        time_wait.insert(flow, table.remove(&flow).unwrap());
+        entry.remove();
+    } else if entry.get().is_time_wait() {
+        time_wait.insert(*entry.key(), entry.remove());
     }
 }
 
@@ -233,16 +252,7 @@ mod tests {
         let listeners: Vec<_> = (0..2)
             .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
             .collect();
-        let syn = tcp::Segment {
-            seq: 1,
-            ack: 0,
-            flags: SYN,
-            window: 4096,
-            mss: None,
-            window_scale: None,
-            urgent: 0,
-            payload: &[],
-        };
+        let syn = crate::tests::segment(1, 0, SYN, &[]);
         let mut flows = HashMap::new();
         let now = Instant::now();
         for listener in &listeners {

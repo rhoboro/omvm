@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::{wait_queued, wait_readable};
+use crate::tests::{segment, wait_queued, wait_readable};
 use socket::prepare_stream;
 use std::{
     io::{Read, Write},
@@ -9,8 +9,13 @@ use std::{
 
 fn established_pair() -> (Tcp, TcpStream) {
     let (host, peer) = UnixStream::pair().unwrap();
-    host.set_nonblocking(true).unwrap();
     let stream = unsafe { TcpStream::from_raw_fd(host.into_raw_fd()) };
+    let peer = unsafe { TcpStream::from_raw_fd(peer.into_raw_fd()) };
+    (established(stream), peer)
+}
+
+fn established(stream: TcpStream) -> Tcp {
+    stream.set_nonblocking(true).unwrap();
     let mut tcp = Tcp::new(
         Some(HostSocket::connected(stream)),
         10,
@@ -20,7 +25,7 @@ fn established_pair() -> (Tcp, TcpStream) {
     tcp.rcv_nxt = 100;
     tcp.rcv_adv.set(100 + MAX_RECV_BUFFER as u32);
     tcp.peer_window = u16::MAX as usize;
-    (tcp, unsafe { TcpStream::from_raw_fd(peer.into_raw_fd()) })
+    tcp
 }
 
 fn capture(replies: &mut Vec<(u32, u32, u8, Vec<u8>)>) -> impl FnMut(Reply<'_>) + '_ {
@@ -62,14 +67,8 @@ fn syn_windows_are_unscaled_and_negotiated_shifts_are_independent() {
         assert_eq!(reply.window, u16::MAX);
     });
     let syn_ack = Segment {
-        seq: 40,
-        ack: 11,
-        flags: SYN | ACK,
-        window: 4096,
-        mss: None,
         window_scale: Some(7),
-        urgent: 0,
-        payload: &[],
+        ..segment(40, 11, SYN | ACK, &[])
     };
     assert!(tcp.input(syn_ack, now, |reply| {
         assert_eq!(reply.flags, ACK);
@@ -95,9 +94,7 @@ fn syn_windows_are_unscaled_and_negotiated_shifts_are_independent() {
 
 #[test]
 fn syn_ack_payload_and_fin_are_accepted_after_final_ack() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (stream, _) = listener.accept().unwrap();
+    let (mut peer, stream) = loopback_pair();
     let now = Instant::now();
     let mut tcp = Tcp::inbound(stream, 10, 1500).unwrap();
     let mut replies = Vec::new();
@@ -106,14 +103,8 @@ fn syn_ack_payload_and_fin_are_accepted_after_final_ack() {
 
     assert!(tcp.input(
         Segment {
-            seq: 40,
-            ack: 11,
-            flags: SYN | ACK | FIN | PSH,
-            window: 4096,
             mss: Some(1200),
-            window_scale: None,
-            urgent: 0,
-            payload: b"x",
+            ..segment(40, 11, SYN | ACK | FIN | PSH, b"x")
         },
         now,
         capture(&mut replies),
@@ -131,16 +122,7 @@ fn syn_ack_payload_and_fin_are_accepted_after_final_ack() {
 #[test]
 fn guest_payload_gets_one_ack_after_the_host_write() {
     let (mut tcp, mut peer) = established_pair();
-    let segment = Segment {
-        seq: 100,
-        ack: 10,
-        flags: ACK | PSH,
-        window: 4096,
-        mss: None,
-        window_scale: None,
-        urgent: 0,
-        payload: b"hello",
-    };
+    let segment = segment(100, 10, ACK | PSH, b"hello");
     let mut replies = Vec::new();
     let now = Instant::now();
     assert!(tcp.input(segment, now, capture(&mut replies)));
@@ -181,16 +163,7 @@ fn partially_overlapping_retransmission_only_appends_new_suffix() {
     tcp.rcv_nxt = 103;
     let mut replies = Vec::new();
     assert!(tcp.input(
-        Segment {
-            seq: 100,
-            ack: 10,
-            flags: ACK | PSH,
-            window: 4096,
-            mss: None,
-            window_scale: None,
-            urgent: 0,
-            payload: b"abcde",
-        },
+        segment(100, 10, ACK | PSH, b"abcde"),
         Instant::now(),
         capture(&mut replies),
     ));
@@ -198,19 +171,6 @@ fn partially_overlapping_retransmission_only_appends_new_suffix() {
     peer.read_exact(&mut received).unwrap();
     assert_eq!(&received, b"bcde");
     assert_eq!(tcp.rcv_nxt, 105);
-}
-
-fn segment(seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Segment<'_> {
-    Segment {
-        seq,
-        ack,
-        flags,
-        window: 4096,
-        mss: None,
-        window_scale: None,
-        urgent: 0,
-        payload,
-    }
 }
 
 #[test]
@@ -355,22 +315,16 @@ fn three_duplicate_acks_retransmit_the_first_segment() {
     assert_eq!((replies[0].0, replies[0].3.len()), (10, 100));
 }
 
-fn established_tcp_pair() -> (Tcp, TcpStream) {
+fn loopback_pair() -> (TcpStream, TcpStream) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (stream, _) = listener.accept().unwrap();
+    (peer, listener.accept().unwrap().0)
+}
+
+fn established_tcp_pair() -> (Tcp, TcpStream) {
+    let (peer, stream) = loopback_pair();
     prepare_stream(stream.as_raw_fd()).unwrap();
-    stream.set_nonblocking(true).unwrap();
-    let mut tcp = Tcp::new(
-        Some(HostSocket::connected(stream)),
-        10,
-        1500,
-        Phase::Established,
-    );
-    tcp.rcv_nxt = 100;
-    tcp.rcv_adv.set(100 + MAX_RECV_BUFFER as u32);
-    tcp.peer_window = u16::MAX as usize;
-    (tcp, peer)
+    (established(stream), peer)
 }
 
 #[test]
@@ -436,25 +390,14 @@ fn host_urgent_data_sets_the_urgent_pointer() {
 }
 
 fn dns_segment(seq: u32, payload: &[u8]) -> Segment<'_> {
-    Segment {
-        seq,
-        ack: 10,
-        flags: ACK | PSH,
-        window: 4096,
-        mss: None,
-        window_scale: None,
-        urgent: 0,
-        payload,
-    }
+    segment(seq, 10, ACK | PSH, payload)
 }
 
+const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+
 fn dns_connection(targets: Vec<SocketAddr>, now: Instant) -> Tcp {
-    let syn = Segment {
-        flags: SYN,
-        ack: 0,
-        ..dns_segment(99, &[])
-    };
-    let mut tcp = Tcp::outbound_dns(targets, syn, 9, 1500, now);
+    let syn = segment(99, 0, SYN, &[]);
+    let mut tcp = Tcp::outbound_dns(targets, GATEWAY, syn, 9, 1500, now);
     let mut replies = Vec::new();
     assert!(tcp.poll(0, &mut [], now, capture(&mut replies)));
     assert_eq!(replies[0].2, SYN | ACK);
@@ -462,11 +405,14 @@ fn dns_connection(targets: Vec<SocketAddr>, now: Instant) -> Tcp {
     tcp
 }
 
+const LOCALHOST_QUERY: &[u8] =
+    b"\x00\x1b\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x09localhost\x00\x00\x01\x00\x01";
+
 #[test]
 fn dns_hosts_without_upstream() {
     let now = Instant::now();
     let mut tcp = dns_connection(vec![], now);
-    let query = b"\x00\x1b\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x09localhost\x00\x00\x01\x00\x01";
+    let query = LOCALHOST_QUERY;
     let mut replies = Vec::new();
     assert!(tcp.input(dns_segment(100, query), now, capture(&mut replies)));
     let response = &replies.iter().find(|r| !r.3.is_empty()).unwrap().3;
@@ -478,18 +424,29 @@ fn dns_hosts_without_upstream() {
     assert_ne!(&response[8..10], &[0, 0]);
     assert_eq!(&response[14..query.len()], &query[14..]);
     assert!(tcp.host.is_none());
-    let fin = Segment {
-        flags: FIN | ACK,
-        ..dns_segment(100 + query.len() as u32, &[])
-    };
+    let fin = segment(100 + query.len() as u32, 10, FIN | ACK, &[]);
     assert!(tcp.input(fin, now, capture(&mut replies)));
     assert!(replies.iter().any(|r| r.2 & FIN != 0));
 }
 
+#[test]
+fn unread_dns_answers_are_bounded() {
+    let now = Instant::now();
+    let mut tcp = dns_connection(vec![], now);
+    let queries = LOCALHOST_QUERY.repeat(40);
+    let mut seq = 100;
+    let mut replies = Vec::new();
+    while tcp.input(dns_segment(seq, &queries), now, capture(&mut replies)) {
+        assert!(tcp.tx.len() < 2 * MAX_BUFFER);
+        seq += queries.len() as u32;
+        replies.clear();
+    }
+    assert!(tcp.tx.len() >= MAX_BUFFER);
+    assert_ne!(replies.last().unwrap().2 & RST, 0);
+}
+
 fn dns_localhost_pair() -> (Tcp, TcpStream) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (peer, _) = listener.accept().unwrap();
+    let (stream, peer) = loopback_pair();
     peer.set_nonblocking(true).unwrap();
     stream.set_nonblocking(true).unwrap();
     let mut tcp = dns_connection(vec![], Instant::now());
@@ -547,7 +504,7 @@ fn dns_connect_timeout_switches_resolver() {
 
 #[test]
 fn dns_frames_allow_split_prefix_and_out_of_order_responses() {
-    let mut dns = DnsTcp::new(Vec::new(), Instant::now());
+    let mut dns = DnsTcp::new(Vec::new(), GATEWAY, Instant::now());
     let first = dns_query_frame();
     let mut second = first.clone();
     second[3] = 2; // A second DNS transaction ID on the same stream.
@@ -572,7 +529,7 @@ fn dns_frames_allow_split_prefix_and_out_of_order_responses() {
 #[test]
 fn dns_gate_forwards_segmented_complete_query_only() {
     let (mut tcp, mut peer) = established_pair();
-    tcp.dns = Some(DnsTcp::new(Vec::new(), Instant::now()));
+    tcp.dns = Some(DnsTcp::new(Vec::new(), GATEWAY, Instant::now()));
     peer.set_nonblocking(true).unwrap();
     let frame = dns_query_frame();
     let now = Instant::now();
@@ -653,7 +610,7 @@ fn dns_localhost_ignores_unsolicited_frame_and_propagates_eof() {
 #[test]
 fn dns_gate_never_forwards_malformed_query_bytes() {
     let (mut tcp, mut peer) = established_pair();
-    tcp.dns = Some(DnsTcp::new(Vec::new(), Instant::now()));
+    tcp.dns = Some(DnsTcp::new(Vec::new(), GATEWAY, Instant::now()));
     peer.set_nonblocking(true).unwrap();
     let malformed = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let now = Instant::now();
@@ -696,14 +653,8 @@ fn zero_window_probe_does_not_consume_queued_data_or_sequence() {
     let now = Instant::now();
     assert!(tcp.input(
         Segment {
-            seq: tcp.rcv_nxt,
-            ack: tcp.snd_nxt,
-            flags: ACK,
             window: 0,
-            mss: None,
-            window_scale: None,
-            urgent: 0,
-            payload: &[],
+            ..segment(tcp.rcv_nxt, tcp.snd_nxt, ACK, &[])
         },
         now,
         |_| {},
@@ -728,14 +679,8 @@ fn half_close_preserves_guest_writes_and_time_wait() {
     assert!(tcp.poll(libc::POLLIN, &mut [0; 8192], now, capture(&mut replies)));
     assert_eq!(replies.iter().filter(|reply| reply.2 & FIN != 0).count(), 1);
     let guest_fin = Segment {
-        seq: tcp.rcv_nxt,
-        ack: tcp.snd_nxt,
-        flags: ACK | FIN,
         window: u16::MAX,
-        mss: None,
-        window_scale: None,
-        urgent: 0,
-        payload: b"x",
+        ..segment(tcp.rcv_nxt, tcp.snd_nxt, ACK | FIN, b"x")
     };
     // The host's FIN leaves the other direction open.
     assert!(tcp.input(guest_fin, now, capture(&mut replies)));
@@ -755,14 +700,8 @@ fn closed_by_both(now: Instant) -> Tcp {
     peer.shutdown(std::net::Shutdown::Write).unwrap();
     assert!(tcp.poll(libc::POLLIN, &mut [0; 8192], now, |_| {}));
     let fin = Segment {
-        seq: tcp.rcv_nxt,
-        ack: tcp.snd_nxt,
-        flags: ACK | FIN,
         window: u16::MAX,
-        mss: None,
-        window_scale: None,
-        urgent: 0,
-        payload: &[],
+        ..segment(tcp.rcv_nxt, tcp.snd_nxt, ACK | FIN, &[])
     };
     assert!(tcp.input(fin, now, |_| {}));
     assert!(tcp.is_time_wait());
@@ -819,9 +758,7 @@ fn time_wait_capacity_skips_stale_entries_after_reuse() {
 
 #[test]
 fn guest_port_unreachable_aborts_a_connection_being_opened() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (stream, _) = listener.accept().unwrap();
+    let (_client, stream) = loopback_pair();
     let mut tcp = Tcp::inbound(stream, 10, 1500).unwrap();
     assert!(tcp.poll(0, &mut [], Instant::now(), |_| {}));
     assert!(tcp.guest_unreachable(1, 10));

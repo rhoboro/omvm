@@ -35,13 +35,13 @@ pub fn open(path: &CStr) -> Result<*mut c_void> {
     }
     // SAFETY: dlerror returns a thread-local message or null right after a failure.
     let why = unsafe { libc::dlerror() };
-    Err(err(if why.is_null() {
-        "unknown loader error".into()
-    } else {
-        unsafe { CStr::from_ptr(why) }
-            .to_string_lossy()
-            .into_owned()
-    }))
+    if why.is_null() {
+        return Err("unknown loader error".into());
+    }
+    Err(unsafe { CStr::from_ptr(why) }
+        .to_string_lossy()
+        .into_owned()
+        .into())
 }
 
 pub unsafe fn symbol<F: Copy>(handle: *mut c_void, name: &str, missing: &str) -> Result<F> {
@@ -49,10 +49,7 @@ pub unsafe fn symbol<F: Copy>(handle: *mut c_void, name: &str, missing: &str) ->
     // SAFETY: handle came from dlopen and name is NUL-terminated.
     let p = unsafe { libc::dlsym(handle, name.as_ptr().cast()) };
     if p.is_null() {
-        return Err(err(format!(
-            "missing {}; {missing}",
-            name.trim_end_matches('\0')
-        )));
+        return Err(format!("missing {}; {missing}", name.trim_end_matches('\0')).into());
     }
     // SAFETY: the caller guarantees F matches the symbol's C signature.
     Ok(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&p) })
@@ -63,7 +60,7 @@ pub fn file(symbol: *const c_void) -> Result<PathBuf> {
     // SAFETY: Dl_info is plain data, and dladdr only writes to it.
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
     if unsafe { libc::dladdr(symbol, &mut info) } == 0 || info.dli_fname.is_null() {
-        return Err(err("cannot find the file of a loaded library"));
+        return Err("cannot find the file of a loaded library".into());
     }
     // SAFETY: dladdr points dli_fname at a NUL-terminated path that lives with the library.
     let path = unsafe { CStr::from_ptr(info.dli_fname) };
@@ -86,12 +83,12 @@ pub fn file(symbol: *const c_void) -> Result<PathBuf> {
 ```rust
 // crates/omvm-libkrun/src/lib.rs
 macro_rules! api {
-    ($($(#[$attr:meta])* fn $name:ident($($arg:ty),*);)*) => {
-        struct Api { $($(#[$attr])* $name: unsafe extern "C" fn($($arg),*) -> i32,)* }
+    ($(fn $name:ident($($arg:ty),*);)*) => {
+        struct Api { $($name: unsafe extern "C" fn($($arg),*) -> i32,)* }
         impl Api {
             /// `handle` must be an open handle to a `SUPPORTED` libkrun.
             unsafe fn load(handle: *mut c_void) -> Result<Self> {
-                Ok(Self { $($(#[$attr])* $name:
+                Ok(Self { $($name:
                     // SAFETY: names and signatures mirror include/libkrun.h in `SUPPORTED` releases.
                     unsafe { dl::symbol(handle, concat!(stringify!($name), "\0"),
                         "install libkrun built with NET=1 BLK=1")? },
@@ -141,10 +138,7 @@ fn check_version(file: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    Err(err(format!(
-        "{} is not supported; install {SUPPORTED}",
-        file.display()
-    )))
+    Err(format!("{} is not supported; install {SUPPORTED}", file.display()).into())
 }
 ```
 
@@ -158,7 +152,7 @@ fn check_version(file: &Path) -> Result<()> {
 // crates/omvm-libkrun/src/lib.rs
 impl Context {
     pub fn new() -> Result<Self> {
-        let handle = dl::open(SONAME).map_err(|e| err(format!("load {SUPPORTED}: {e}")))?;
+        let handle = dl::open(SONAME).map_err(|e| format!("load {SUPPORTED}: {e}"))?;
         let create_ctx: unsafe extern "C" fn() -> i32 =
             unsafe { dl::symbol(handle, "krun_create_ctx\0", &format!("install {SUPPORTED}"))? };
         check_version(&dl::file(create_ctx as *const c_void)?)?;
@@ -290,8 +284,9 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
     ctx.map_vsock_port(CONTROL_PORT, &vm.control_socket(), true)?;
     ctx.map_vsock_port(FREEZE_PORT, &vm.freeze_socket(), true)?;
 
-    if let Some(socket) = agent_socket {
-        ctx.map_vsock_port(AGENT_PORT, &socket, false)?;
+    if let Some(host) = agent_socket {
+        agent::serve(&vm.agent_socket(), host)?;
+        ctx.map_vsock_port(AGENT_PORT, &vm.agent_socket(), false)?;
     }
     if actions {
         ctx.map_vsock_port(ACTION_PORT, &vm.action_socket(), false)?;
@@ -314,7 +309,7 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
 2. ディスクの登録：`Disk::ALL`（`overlay.img` と `storage.img`）を読み書き可能（`read_only = false`）で、`base.img` を読み取り専用（`read_only = true`）で登録します。
 3. vsock ポートのマッピング：
    - ホストからゲストへ接続する3つのポート（`22` → `ssh.sock`、`6002` → `ctl.sock`、`6003` → `freeze.sock`）は `listen = true` で登録します。これらは `libkrun` がホスト上に Unix ソケットファイルを作成して待ち受けます。
-   - ゲストからホストへ接続する2つのポート（`6001` → ホストの `SSH_AUTH_SOCK`、`6004` → ワーカーが作った `action.sock`）は `listen = false` で登録します。
+   - ゲストからホストへ接続する2つのポート（`6001` → ワーカーが作った `agent.sock`、`6004` → ワーカーが作った `action.sock`）は `listen = false` で登録します。
 4. NIC の追加順序：ゲストの Linux カーネルは、追加された順に `eth0`、`eth1`、`eth2`... とインターフェース名を付けます。まず NAT の NIC を `Pending::connect` で追加して `eth0` とし、続いてプライベートネットワークの NIC を追加します（プライベートネットワーク側は MAC アドレスでインターフェースを識別するため、何番になっても問題ありません）。
 5. カーネルパラメータ `cryptomgr.notests=1`：Linux カーネルは起動時に暗号アルゴリズム（AES や SHA など）の自己診断テストを実行しますが、これに毎回約 40 ミリ秒かかります。Kata Containers などの軽量 VM と同様、この自己診断をスキップすることで起動時間を短縮しています。
 
@@ -348,8 +343,7 @@ pub fn quote(s: &str) -> String {
 
 impl Variables {
     pub fn set(&mut self, variable: Variable, value: impl Display) {
-        let value = value.to_string();
-        self.assignments.push(Assignment { variable, value });
+        self.assignments.push((variable, value.to_string()));
     }
 
     /// `script` with these variables, as lines of `NAME=VALUE` quoted for the shell,
@@ -357,9 +351,8 @@ impl Variables {
     pub fn after_shebang(&self, script: &str) -> String {
         let (shebang, body) = script.split_once('\n').expect("guest script has a shebang");
         let mut text = format!("{shebang}\n");
-        for assignment in &self.assignments {
-            let value = quote(&assignment.value);
-            let _ = writeln!(text, "{}={value}", assignment.variable.0);
+        for (Variable(name), value) in &self.assignments {
+            let _ = writeln!(text, "{name}={}", quote(value));
         }
         text.push_str(body);
         text

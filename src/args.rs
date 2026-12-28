@@ -29,26 +29,15 @@ pub struct CreateOptions {
 impl CreateOptions {
     /// `env` looks up an environment variable, consulted only for what the flags leave out.
     pub fn parse(args: &mut Args, env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
-        let mut nested = false;
-        let mut image = None;
-        let mut no_image = false;
-        let flags = SharedFlags::parse(args, |flag, args| {
-            match split_option(flag) {
-                ("--nested", None) => nested = true,
-                (opt @ "--image", inline) => image = Some(args.option_value(inline, opt)?),
-                ("--no-image", None) => no_image = true,
-                _ => return Err(err(format!("unknown create option {flag:?}"))),
-            }
-            Ok(())
-        })?;
-        let image = match (image, no_image) {
+        let mut flags = VmFlags::parse(args, Command::Create)?;
+        let image = match (flags.image.take(), flags.no_image) {
             (Some(_), true) => return Err(err("--image and --no-image cannot be used together")),
             (Some(name), false) => ImageChoice::Named(name),
             (None, true) => ImageChoice::None,
             (None, false) => ImageChoice::Default,
         };
         let mut config = Config {
-            nested,
+            nested: flags.nested,
             ..Config::default()
         };
         if flags.cpu.is_none() {
@@ -63,7 +52,7 @@ impl CreateOptions {
         if flags.actions.is_none() {
             config.actions = env_switch("OMVM_ACTIONS", &env)?;
         }
-        flags.apply(&mut config, &[])?;
+        flags.apply(&mut config)?;
         Ok(Self {
             config,
             storage_gib: flags.storage_gib.unwrap_or(Disk::Storage.default_gib()),
@@ -95,25 +84,56 @@ fn env_switch(key: &str, env: impl Fn(&str) -> Option<OsString>) -> Result<bool>
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Command {
+    Create,
+    Update,
+}
+
+impl Command {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Update => "update",
+        }
+    }
+}
+
+/// Settings accepted by create and update. Only create resolves defaults.
 #[derive(Default)]
-struct SharedFlags {
+pub struct VmFlags {
     cpu: Option<u8>,
     mem: Option<u32>,
     storage_gib: Option<u32>,
     overlay_gib: Option<u32>,
     added_ports: Vec<PortMapping>,
+    added_host_ports: Vec<HostPort>,
     nat: Option<bool>,
     ssh_agent: Option<bool>,
     actions: Option<bool>,
     action_timeout: Option<u32>,
     networks: Vec<String>,
+    // create only
+    nested: bool,
+    image: Option<String>,
+    no_image: bool,
+    // update only
+    removed_ports: Vec<HostPort>,
+    removed_host_ports: Vec<HostPort>,
+    no_network: bool,
 }
 
-impl SharedFlags {
-    fn parse(
-        args: &mut Args,
-        mut specific: impl FnMut(&str, &mut Args) -> Result<()>,
-    ) -> Result<Self> {
+impl VmFlags {
+    pub fn update(args: &mut Args) -> Result<Self> {
+        if args.peek().is_none() {
+            return Err(err(
+                "update requires a setting to change; see omvm update --help",
+            ));
+        }
+        Self::parse(args, Command::Update)
+    }
+
+    fn parse(args: &mut Args, command: Command) -> Result<Self> {
         let mut flags = Self::default();
         while let Some(flag) = args.next() {
             let (opt, inline) = split_option(&flag);
@@ -126,6 +146,7 @@ impl SharedFlags {
                 "--disk" => flags.storage_gib = Some(gib(&value()?)?),
                 "--overlay" => flags.overlay_gib = Some(gib(&value()?)?),
                 "-p" => flags.added_ports.extend(port_mappings(&value()?)?),
+                "--host-port" => flags.added_host_ports.extend(host_ports(&value()?)?),
                 "--action-timeout" => {
                     flags.action_timeout = Some(action_timeout(&value()?)?);
                 }
@@ -136,16 +157,30 @@ impl SharedFlags {
                 "--actions" if switch => set(&mut flags.actions, true, "actions")?,
                 "--no-actions" if switch => set(&mut flags.actions, false, "actions")?,
                 "--network" => flags.networks.push(value()?),
-                _ => specific(&flag, args)?,
+                "--nested" if command == Command::Create && switch => flags.nested = true,
+                "--image" if command == Command::Create => flags.image = Some(value()?),
+                "--no-image" if command == Command::Create && switch => flags.no_image = true,
+                "--no-network" if command == Command::Update && switch => flags.no_network = true,
+                "--remove-port" if command == Command::Update => {
+                    flags.removed_ports.extend(host_ports(&value()?)?)
+                }
+                "--remove-host-port" if command == Command::Update => {
+                    flags.removed_host_ports.extend(host_ports(&value()?)?)
+                }
+                _ => return Err(err(format!("unknown {} option {flag:?}", command.name()))),
             }
+        }
+        if flags.no_network && !flags.networks.is_empty() {
+            return Err(err("--network and --no-network cannot be used together"));
         }
         Ok(flags)
     }
 
-    fn apply(&self, config: &mut Config, removed_ports: &[HostPort]) -> Result<()> {
+    pub fn apply(&self, config: &mut Config) -> Result<()> {
+        config.change_host_ports(&self.removed_host_ports, &self.added_host_ports)?;
         config.change_nat(
             self.nat.unwrap_or(config.nat),
-            removed_ports,
+            &self.removed_ports,
             &self.added_ports,
         )?;
         config.cpu = self.cpu.unwrap_or(config.cpu);
@@ -155,62 +190,20 @@ impl SharedFlags {
         config.action_timeout = self.action_timeout.unwrap_or(config.action_timeout);
         Ok(())
     }
-}
-
-/// Changes requested by `update`.
-pub struct UpdateOptions {
-    shared: SharedFlags,
-    removed_ports: Vec<HostPort>,
-    no_network: bool,
-}
-
-impl UpdateOptions {
-    pub fn parse(args: &mut Args) -> Result<Self> {
-        if args.peek().is_none() {
-            return Err(err(
-                "update requires a setting to change; see omvm update --help",
-            ));
-        }
-        let mut removed_ports = Vec::new();
-        let mut no_network = false;
-        let shared = SharedFlags::parse(args, |flag, args| {
-            match split_option(flag) {
-                ("--no-network", None) => no_network = true,
-                (opt @ "--remove-port", inline) => {
-                    let ports = args.option_value(inline, opt)?;
-                    removed_ports.extend(host_ports(&ports)?);
-                }
-                _ => return Err(err(format!("unknown update option {flag:?}"))),
-            }
-            Ok(())
-        })?;
-        if no_network && !shared.networks.is_empty() {
-            return Err(err("--network and --no-network cannot be used together"));
-        }
-        Ok(Self {
-            shared,
-            removed_ports,
-            no_network,
-        })
-    }
 
     /// The networks the VM is to be on, or None to keep them.
     pub fn networks(&self) -> Option<&[String]> {
-        (self.no_network || !self.shared.networks.is_empty()).then_some(&self.shared.networks)
+        (self.no_network || !self.networks.is_empty()).then_some(&self.networks)
     }
 
     /// The disks to resize and their new sizes in GiB.
     pub fn resizes(&self) -> impl Iterator<Item = (Disk, u32)> {
         [
-            (Disk::Overlay, self.shared.overlay_gib),
-            (Disk::Storage, self.shared.storage_gib),
+            (Disk::Overlay, self.overlay_gib),
+            (Disk::Storage, self.storage_gib),
         ]
         .into_iter()
         .filter_map(|(disk, size)| Some((disk, size?)))
-    }
-
-    pub fn apply(&self, config: &mut Config) -> Result<()> {
-        self.shared.apply(config, &self.removed_ports)
     }
 }
 
@@ -318,7 +311,10 @@ impl Args {
     }
 
     pub fn required(&mut self, label: &str) -> Result<String> {
-        self.next().ok_or_else(|| err(format!("expected {label}")))
+        self.next().ok_or_else(|| {
+            let label = usage::value_label(label).unwrap_or(label);
+            err(format!("expected {label}"))
+        })
     }
 
     pub fn last(&mut self, label: &str) -> Result<String> {
@@ -411,10 +407,10 @@ impl Args {
     }
 
     fn option_value(&mut self, inline: Option<&str>, option: &str) -> Result<String> {
-        let label = usage::value_label(option).unwrap_or(option);
-        inline
-            .map(str::to_owned)
-            .map_or_else(|| self.required(label), Ok)
+        match inline {
+            Some(value) => Ok(value.to_owned()),
+            None => self.required(option),
+        }
     }
 }
 
@@ -440,8 +436,8 @@ mod tests {
         })
     }
 
-    fn update(line: &str) -> Result<UpdateOptions> {
-        UpdateOptions::parse(&mut args(line))
+    fn update(line: &str) -> Result<VmFlags> {
+        VmFlags::update(&mut args(line))
     }
 
     #[test]
@@ -453,14 +449,38 @@ mod tests {
                     "update" => update(flag).map(|_| ()),
                     _ => args(flag).stats().map(|_| ()),
                 };
-                if usage::value_label(flag).is_some() {
-                    let error = result.unwrap_err().to_string();
-                    assert!(error.starts_with("expected "), "{command} {flag}: {error}");
+                if let Some(label) = usage::value_label(flag) {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        format!("expected {label}"),
+                        "{command} {flag}"
+                    );
                 } else {
                     result.unwrap();
                 }
             }
         }
+    }
+
+    #[test]
+    fn create_and_update_reject_each_others_flags() {
+        for flag in ["--remove-port=80", "--remove-host-port=80", "--no-network"] {
+            let error = create(flag, &[]).err().unwrap();
+            assert_eq!(error.to_string(), format!("unknown create option {flag:?}"));
+        }
+        for flag in ["--nested", "--image=dev", "--no-image"] {
+            let error = update(flag).err().unwrap();
+            assert_eq!(error.to_string(), format!("unknown update option {flag:?}"));
+        }
+    }
+
+    #[test]
+    fn missing_port_value_uses_the_same_label_for_both_spellings() {
+        let error = create("--port", &[]).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            create("-p", &[]).err().unwrap().to_string()
+        );
     }
 
     /// Applies the `update` flags in `line` to `config`.
@@ -560,21 +580,55 @@ mod tests {
         }
 
         let mut config = create("-p 80:81 -p 80:81/udp", &[]).unwrap().config;
-        let update =
-            |config: &mut Config, line: &str| UpdateOptions::parse(&mut args(line))?.apply(config);
         let before = config.text();
-        assert!(update(&mut config, "--no-nat --remove-port 80").is_err());
+        assert!(apply("--no-nat --remove-port 80", &mut config).is_err());
         assert_eq!(config.text(), before);
-        update(
-            &mut config,
+        apply(
             "--no-nat --remove-port 80 --remove-port 80/udp",
+            &mut config,
         )
         .unwrap();
         assert!(!config.nat && config.ports.is_empty());
-        update(&mut config, "--cpu 2").unwrap();
+        apply("--cpu 2", &mut config).unwrap();
         assert!(!config.nat);
-        update(&mut config, "--nat -p 80:81").unwrap();
+        apply("--nat -p 80:81", &mut config).unwrap();
         assert!(config.nat && !config.ports.is_empty());
+    }
+
+    #[test]
+    fn host_ports_need_nat_and_are_removed_by_port() {
+        let mut config = create("--host-port 8000-8001 --host-port=5353/udp", &[])
+            .unwrap()
+            .config;
+        let ports = |text: &str| {
+            text.split(',')
+                .flat_map(|p| host_ports(p).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(config.host_ports, ports("8000-8001,5353/udp"));
+        for bad in [
+            "--no-nat --host-port 8000",
+            "--host-port 8000 --host-port 8000/tcp",
+            "--host-port 8000:80",
+            "--host-port 0",
+            "--host-port 50-60/udp",
+        ] {
+            assert!(create(bad, &[]).is_err(), "{bad}");
+        }
+
+        let before = config.text();
+        assert!(apply("--no-nat", &mut config).is_err());
+        assert!(apply("--remove-host-port 8002", &mut config).is_err());
+        assert!(apply("--remove-port 8000", &mut config).is_err());
+        assert_eq!(config.text(), before);
+        apply("--remove-host-port 8000 --host-port 9000", &mut config).unwrap();
+        assert_eq!(config.host_ports, ports("8001,5353/udp,9000"));
+        apply(
+            "--no-nat --remove-host-port 8001 --remove-host-port 5353/udp --remove-host-port 9000",
+            &mut config,
+        )
+        .unwrap();
+        assert!(!config.nat && config.host_ports.is_empty());
     }
 
     #[test]

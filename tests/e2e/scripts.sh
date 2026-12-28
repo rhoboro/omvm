@@ -66,8 +66,7 @@ stream' "$(guest -- omvm-action)" 'action list'
     guest -- sh -ec 'sudo mkdir -p /etc/omvm/start.d
         printf "#!/bin/sh\nsleep 300 &\n" | sudo tee /etc/omvm/start.d/daemon >/dev/null
         sudo chmod +x /etc/omvm/start.d/daemon'
-    omvm stop "$vm"
-    omvm start "$vm"
+    restart_vm "$vm"
     guest -- timeout 10 flock /run/omvm/setup.lock true || fail 'a start hook daemon kept the setup lock'
     guest -- sudo rm /etc/omvm/start.d/daemon
 }

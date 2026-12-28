@@ -78,6 +78,7 @@
 | `src/base.rs`, `guest/omvm-build` | Ubuntu ベースイメージと Alpine 起動用ルートの構築 | 第4章 |
 | `src/disk.rs` | ext4 スパースイメージの作成、テンプレート複製、クローン、リサイズ | 第4章 |
 | `src/image.rs` | VM イメージの保存・一覧・削除 | 第4章 |
+| `src/transfer.rs` | VM の tar.gz での書き出し（標準出力）と取り込み（標準入力） | – |
 | `src/lock.rs` | `flock` による状態ロック・ライフサイクルロックと解放待機 | 第5章 |
 | `src/vm.rs`, `src/config.rs`, `src/name.rs` | VM ディレクトリ管理、設定ファイルのパース、名前の検証 | 第1章、第4章、第5章 |
 | `src/lifecycle/binary.rs` | 実行バイナリの `.bin/` へのハードリンクとピン留め | 第5章 |

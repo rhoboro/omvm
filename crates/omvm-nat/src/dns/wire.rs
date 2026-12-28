@@ -14,7 +14,8 @@ pub(super) fn question(msg: &[u8]) -> Option<&[u8]> {
     {
         return None;
     }
-    let end = qname_end(msg, DNS_HEADER_LEN)? + 4;
+    // Compression is not valid in a query QNAME.
+    let end = read_name(msg, DNS_HEADER_LEN, false, |_| {})? + 4;
     let question = msg.get(..end)?;
     match u16_at(msg, 10) {
         0 if end == msg.len() => Some(question),
@@ -56,24 +57,20 @@ pub(super) fn response_matches(question: &[u8], response: &[u8]) -> bool {
         + usize::from(u16_at(response, 8))
         + usize::from(u16_at(response, 10));
     for _ in 0..record_count {
-        let Some(name_end) = compressed_name_end(response, pos) else {
+        let Some(end) = read_name(response, pos, true, |_| {})
+            .and_then(|name_end| record_end(response, name_end))
+        else {
             return false;
         };
-        let Some(fixed_end) = name_end.checked_add(10) else {
-            return false;
-        };
-        let Some(rdlength) = be16(response, name_end + 8).map(usize::from) else {
-            return false;
-        };
-        let Some(record_end) = fixed_end.checked_add(rdlength) else {
-            return false;
-        };
-        if record_end > response.len() {
-            return false;
-        }
-        pos = record_end;
+        pos = end;
     }
     pos == response.len()
+}
+
+fn record_end(msg: &[u8], name_end: usize) -> Option<usize> {
+    let length = usize::from(be16(msg, name_end + 8)?);
+    let end = name_end.checked_add(10 + length)?;
+    (end <= msg.len()).then_some(end)
 }
 
 /// Returns the offsets of the TTL fields of a response that `response_matches` accepted, and
@@ -96,7 +93,7 @@ pub(super) fn record_ttls(question_len: usize, response: &mut [u8]) -> Option<(V
     for index in 0..records {
         let name_end = expanded_name(response, pos, &mut owner)?;
         let kind = be16(response, name_end)?;
-        let data_end = name_end + 10 + usize::from(be16(response, name_end + 8)?);
+        let data_end = record_end(response, name_end)?;
         // Follow the answer chain in wire order. A CNAME alone answers a
         // CNAME query, but not an address query (RFC 2308 section 2.2).
         if index < answers
@@ -250,43 +247,23 @@ fn end_label(label: &mut Vec<u8>, out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-fn qname_end(msg: &[u8], mut pos: usize) -> Option<usize> {
-    let mut wire_len = 1usize; // Include the terminating root label.
-    loop {
-        let length = usize::from(*msg.get(pos)?);
-        pos = pos.checked_add(1)?;
-        if length == 0 {
-            return Some(pos);
-        }
-        // Compression and reserved label encodings are not valid in a query QNAME.
-        if length > 63 {
-            return None;
-        }
-        wire_len = wire_len.checked_add(length + 1)?;
-        if wire_len > 255 {
-            return None;
-        }
-        pos = pos.checked_add(length)?;
-        msg.get(pos - length..pos)?;
-    }
-}
-
-/// Returns the end of an encoded name, accepting bounded backward DNS compression pointers.
-fn compressed_name_end(msg: &[u8], pos: usize) -> Option<usize> {
-    read_name(msg, pos, |_| {})
-}
-
 fn expanded_name(msg: &[u8], pos: usize, name: &mut Vec<u8>) -> Option<usize> {
     name.clear();
-    read_name(msg, pos, |label| name.extend_from_slice(label))
+    read_name(msg, pos, true, |label| name.extend_from_slice(label))
 }
 
-fn read_name(msg: &[u8], mut pos: usize, mut label: impl FnMut(&[u8])) -> Option<usize> {
+/// Returns the encoded end while visiting each label of the expanded name.
+fn read_name(
+    msg: &[u8],
+    mut pos: usize,
+    allow_compression: bool,
+    mut label: impl FnMut(&[u8]),
+) -> Option<usize> {
     let mut expanded_len = 1usize;
     let mut encoded_end = None;
     loop {
         let length = usize::from(*msg.get(pos)?);
-        if length & 0xc0 == 0xc0 {
+        if allow_compression && length & 0xc0 == 0xc0 {
             let pointer_end = pos.checked_add(2)?;
             let target = (length & 0x3f) * 256 + usize::from(*msg.get(pos + 1)?);
             if target >= pos || pointer_end > msg.len() {
@@ -424,6 +401,11 @@ mod tests {
     fn rejects_compression_reserved_labels_and_bad_lengths() {
         let mut msg = basic_query();
         msg[12] = 0xc0;
+        assert!(!query(&msg));
+
+        // Even a backward pointer to a zero byte must not stand in for the root.
+        msg.truncate(12);
+        msg.extend_from_slice(&[0xc0, 3, 0, 1, 0, 1]);
         assert!(!query(&msg));
 
         let mut msg = basic_query();

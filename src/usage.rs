@@ -5,7 +5,7 @@ pub const ALL: &str = "--all";
 
 const USAGE: &[&str] = &[
     "init                (builds or refreshes the Ubuntu base for new VMs)",
-    "create NAME [-p HOST[-END]:GUEST[-END][/tcp|/udp]]
+    "create NAME [-p HOST[-END]:GUEST[-END][/tcp|/udp]] [--host-port PORT[-END][/tcp|/udp]]
               [--cpu COUNT] [--mem SIZE] [--disk GiB]
               [--overlay GiB] [--image IMAGE | --no-image] [--ssh-agent | --no-ssh-agent]
               [--nat | --no-nat] [--nested] [--actions | --no-actions] [--action-timeout SECONDS]
@@ -14,6 +14,7 @@ const USAGE: &[&str] = &[
     "stop (NAME | --all) [-f]",
     "update NAME [--cpu COUNT] [--mem SIZE] [--disk GiB] [--overlay GiB]
               [-p HOST[-END]:GUEST[-END][/tcp|/udp]] [--remove-port HOST[-END][/tcp|/udp]]
+              [--host-port PORT[-END][/tcp|/udp]] [--remove-host-port PORT[-END][/tcp|/udp]]
               [--ssh-agent | --no-ssh-agent]
               [--nat | --no-nat]
               [--actions | --no-actions] [--action-timeout SECONDS]
@@ -27,6 +28,8 @@ const USAGE: &[&str] = &[
     "run NAME SCRIPT [ARG...]  (runs ~/.config/omvm/scripts/SCRIPT.sh)",
     "action list NAME | action cancel NAME ID",
     "image create NAME IMAGE | image list | image delete (IMAGE | --all)",
+    "export NAME         (writes a stopped VM to stdout as tar.gz)",
+    "import NAME         (creates a VM from exported tar.gz on stdin)",
     "network create NAME [--subnet CIDR] | network list | network inspect NAME
               | network delete NAME",
     "url NAME",
@@ -91,20 +94,21 @@ pub fn canonical(option: &str) -> &str {
 
 /// The placeholder after `option` in USAGE, if it takes a value.
 pub fn value_label(option: &str) -> Option<&'static str> {
-    USAGE.iter().find_map(|text| {
-        let words: Vec<_> = text.split_whitespace().collect();
-        words.windows(2).find_map(|pair| {
-            let [opt, label] = [pair[0], pair[1]];
-            if option_name(opt) != option || !label.starts_with(|c: char| c.is_ascii_uppercase()) {
-                return None;
-            }
-            let label = label.strip_suffix("...").unwrap_or(label);
-            if opt.starts_with('[') {
-                return label.strip_suffix(']').or(Some(label));
-            }
-            Some(label)
-        })
-    })
+    if !option.starts_with('-') {
+        return None;
+    }
+    let mut pairs = USAGE.iter().flat_map(|text| {
+        let words = text.split_whitespace();
+        words.clone().zip(words.skip(1))
+    });
+    let (opt, label) = pairs.find(|(opt, label)| {
+        option_name(opt) == option && label.starts_with(|c: char| c.is_ascii_uppercase())
+    })?;
+    let label = label.strip_suffix("...").unwrap_or(label);
+    if opt.starts_with('[') {
+        return label.strip_suffix(']').or(Some(label));
+    }
+    Some(label)
 }
 
 #[cfg(test)]
@@ -116,6 +120,8 @@ mod tests {
         for (option, label) in [
             ("-p", Some("HOST[-END]:GUEST[-END][/tcp|/udp]")),
             ("--remove-port", Some("HOST[-END][/tcp|/udp]")),
+            ("--host-port", Some("PORT[-END][/tcp|/udp]")),
+            ("--remove-host-port", Some("PORT[-END][/tcp|/udp]")),
             ("--network", Some("NETWORK")),
             ("--image", Some("IMAGE")),
             ("--disk", Some("GiB")),
@@ -123,6 +129,7 @@ mod tests {
             ("--no-image", None),
             ("--no-network", None),
             ("-f", None),
+            ("NAME", None),
         ] {
             assert_eq!(value_label(option), label, "{option}");
         }

@@ -8,9 +8,9 @@
 
 Rust の CLI ツールでは `clap` などのパーサクレートを使うのが一般的ですが、`omvm` はコンパイル時間の短縮、バイナリサイズの最小化、そしてエラーメッセージや挙動の完全な制御のために、`src/args.rs`（約350行）で独自の引数パーサを実装しています。
 
-### `Args` と `SharedFlags` による型安全なパース（`src/args.rs`）
+### `Args` と `VmFlags` による型安全なパース（`src/args.rs`）
 
-`SharedFlags::parse` は `create` と `update` に共通するオプションを読み取ります。作成時の `--image` などは `CreateOptions::parse`、更新時の `--remove-port` などは `UpdateOptions::parse` が処理します。
+`VmFlags::parse` は `create` と `update` 両方のオプションを読み取ります。`--image` や `--remove-port` のような片方だけのオプションを受け付けるかは、引数の `Command` で決まります。`create` の既定値は、その後 `CreateOptions::parse` が補います。
 
 ```rust
 // src/args.rs
@@ -64,20 +64,21 @@ pub fn canonical(option: &str) -> &str {
 
 /// The placeholder after `option` in USAGE, if it takes a value.
 pub fn value_label(option: &str) -> Option<&'static str> {
-    USAGE.iter().find_map(|text| {
-        let words: Vec<_> = text.split_whitespace().collect();
-        words.windows(2).find_map(|pair| {
-            let [opt, label] = [pair[0], pair[1]];
-            if option_name(opt) != option || !label.starts_with(|c: char| c.is_ascii_uppercase()) {
-                return None;
-            }
-            let label = label.strip_suffix("...").unwrap_or(label);
-            if opt.starts_with('[') {
-                return label.strip_suffix(']').or(Some(label));
-            }
-            Some(label)
-        })
-    })
+    if !option.starts_with('-') {
+        return None;
+    }
+    let mut pairs = USAGE.iter().flat_map(|text| {
+        let words = text.split_whitespace();
+        words.clone().zip(words.skip(1))
+    });
+    let (opt, label) = pairs.find(|(opt, label)| {
+        option_name(opt) == option && label.starts_with(|c: char| c.is_ascii_uppercase())
+    })?;
+    let label = label.strip_suffix("...").unwrap_or(label);
+    if opt.starts_with('[') {
+        return label.strip_suffix(']').or(Some(label));
+    }
+    Some(label)
 }
 ```
 
@@ -93,9 +94,8 @@ VM・イメージ・ネットワークの名前を補完するとき、`completi
 
 ```rust
 // src/commands.rs
-pub fn update(state: &Path, name: &str, options: &UpdateOptions) -> Result<()> {
-    let guard = lock::lifecycle(state, name)?;
-    let vm = Vm::load(state, name)?;
+pub fn update(state: &Path, name: &str, options: &VmFlags) -> Result<()> {
+    let (vm, guard) = locked_vm(state, name)?;
     if vm.running()? {
         return Err(err("stop the VM before updating it"));
     }
@@ -170,7 +170,7 @@ pub fn map<T: Sync, R: Send>(items: &[T], limit: usize, run: impl Fn(&T) -> R + 
 // src/commands.rs
 pub fn delete_all(state: &Path, force: bool) -> Result<()> {
     // Hold every lock, so that no VM starts after the check.
-    let vms = lock_each(state)?.collect::<Result<Vec<_>>>()?;
+    let vms = lock_all(state)?;
     if !force {
         let mut running = vec![];
         for (vm, _) in &vms {
@@ -213,7 +213,7 @@ pub fn delete_all(state: &Path, force: bool) -> Result<()> {
 }
 ```
 
-1. まず `lock_each` によって、辞書順にすべての VM のライフサイクルロックをまとめて取得し、`vms` ベクタに保持します。これで完了するまでどの VM も勝手に起動・変更されなくなります。
+1. まず `lock_all` によって、辞書順にすべての VM のライフサイクルロックをまとめて取得し、`vms` ベクタに保持します。これで完了するまでどの VM も勝手に起動・変更されなくなります。
 2. `-f` なしの場合は全 VM の `running()` を検査し、1台でも動いていれば何も消さずに戻ります。
 3. 時間のかかる停止処理（`release`）だけを `parallel::map`（並列数はホスト CPU 数の半分 `parallel_stops()`）で並列実行します。
 4. ディレクトリ削除と `networks.conf` からの離脱（`remove`）は順番に行い、得られたネットワーク変更 `Change { before, after }` を `Change::then` で1つの大きな差分（最初の `before` と最後の `after`）に畳み込み（`reduce`）ます。そして全ロック `vms` を解放した後に、1回だけ `change.sync(state)` を呼ぶことで、万一削除に失敗して生き残った VM がいた場合でも `/etc/hosts` の更新を1回で済ませています。

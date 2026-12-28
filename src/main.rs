@@ -1,3 +1,13 @@
+/// std's, except that a closed stdout does not panic (see `sys::write_stdout`).
+macro_rules! print {
+    ($($arg:tt)*) => {
+        crate::sys::write_stdout(format_args!($($arg)*)).expect("write to stdout")
+    };
+}
+macro_rules! println {
+    ($($arg:tt)*) => { print!("{}\n", format_args!($($arg)*)) };
+}
+
 mod action;
 mod args;
 mod atomic_dir;
@@ -17,12 +27,13 @@ mod network;
 mod parallel;
 mod ssh;
 mod sys;
+mod transfer;
 mod usage;
 mod vm;
 mod vmm;
 mod wait;
 
-use args::{Args, CreateOptions, ImageCommand, NetworkCommand, UpdateOptions};
+use args::{Args, CreateOptions, ImageCommand, NetworkCommand, VmFlags};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -172,7 +183,7 @@ fn command(action: &str, mut args: Args) -> Result<()> {
         }
         "update" => {
             let name = args.required("NAME")?;
-            commands::update(&state, &name, &UpdateOptions::parse(&mut args)?)
+            commands::update(&state, &name, &VmFlags::update(&mut args)?)
         }
         "start" => {
             let name = args.required("NAME")?;
@@ -187,6 +198,8 @@ fn command(action: &str, mut args: Args) -> Result<()> {
             (Some(name), force) => commands::delete(&state, &name, force),
             (None, force) => commands::delete_all(&state, force),
         },
+        "export" => commands::export(&state, &args.last("NAME")?),
+        "import" => commands::import(&config_dir, &state, &args.last("NAME")?),
         "stats" => {
             let name = args.required("NAME")?;
             let (interval, count) = args.stats()?;

@@ -33,7 +33,7 @@ On Linux and macOS, one `omvm __nat` child per VM provides user-mode NAT. libkru
 
 `/omvm-init` configures `eth0`, the default route, and `/etc/resolv.conf` without DHCP. IPv6 is not used. Set [`OMVM_NAT_SUBNET`](usage.md#environment-variables) to change the subnet. The MTU is 65520. The gateway also answers for the subnet's other addresses and forwards them to the host's network, so a host network that overlaps the subnet stays reachable except at the guest and gateway addresses.
 
-The guest cannot connect directly to the host’s loopback. The gateway handles standard DNS queries on TCP and UDP port 53. It answers A and AAAA queries for names in the host’s `/etc/hosts` from that file. Other queries go to the name servers in the host’s `/etc/resolv.conf` on Linux, and to the system resolver on macOS, which follows per-domain DNS settings such as a VPN’s. If the system resolver finds no record of the queried type, the answer is NXDOMAIN only when the name has no IPv4 or IPv6 address either. It caches UDP responses until their TTL expires. It does not expose a NAT control API. ICMP echo to destinations outside the gateway requires the host to allow unprivileged ping sockets.
+New flows to the host's own addresses, such as its loopback and LAN addresses, and to the guest's own address are dropped with Communication Administratively Prohibited. The gateway handles standard DNS queries on TCP and UDP port 53. It answers A queries for `host.omvm.internal` with the gateway address, and A and AAAA queries for names in the host’s `/etc/hosts` from that file. Other queries go to the name servers in the host’s `/etc/resolv.conf` on Linux, and to the system resolver on macOS, which follows per-domain DNS settings such as a VPN’s. If the system resolver finds no record of the queried type, the answer is NXDOMAIN only when the name has no IPv4 or IPv6 address either. It caches UDP responses until their TTL expires. It does not expose a NAT control API. ICMP echo to destinations outside the gateway requires the host to allow unprivileged ping sockets.
 
 Each guest port keeps one host port for every destination: TCP connections from a guest port share a host port, and a guest UDP port receives datagrams only from the addresses and ports it sent to. A UDP mapping expires after 5 minutes without traffic, and an ICMP echo identifier after 60 seconds. When the outbound UDP table is full, a new guest port replaces the least recently used mapping. UDP datagrams and ICMP echo leave with the guest's TTL less one and its DF bit.
 
@@ -47,6 +47,10 @@ On a stopped VM, use `omvm update NAME --remove-port HOST/udp` to remove a UDP m
 
 Use inclusive ranges of the same length to forward several ports at once. For example, `-p 5000-5001:6000-6001/udp` maps `5000` to `6000` and `5001` to `6001`. Ranges also work for TCP. To remove both UDP mappings, use `--remove-port 5000-5001/udp`. Each range can contain up to 1024 ports.
 
+### Host ports
+
+`--host-port PORT` (or `PORT/tcp`) and `--host-port PORT/udp` let the guest reach `127.0.0.1:PORT` on the host at the gateway, `host.omvm.internal:PORT`. Ranges such as `--host-port 8000-8001` work as for `-p`. Remove a host port from a stopped VM with `omvm update NAME --remove-host-port PORT[/udp]`.
+
 ## vsock
 
 libkrun connects guest vsock ports to Unix sockets on the host. From the guest, the host is CID 2. socat does the relaying in the guest.
@@ -56,7 +60,7 @@ libkrun connects guest vsock ports to Unix sockets on the host. From the guest, 
 | 22 | `<VM>/ssh.sock` | Host | SSH. The guest's socat relays to sshd on `127.0.0.1:22` |
 | 6002 | `<VM>/ctl.sock` | Host | Stop requests |
 | 6003 | `<VM>/freeze.sock` | Host | Freezing `overlay.img` to save an image |
-| 6001 | `SSH_AUTH_SOCK` | Guest | SSH agent (`--ssh-agent`), relayed from the guest's `/run/ssh-agent.sock` |
+| 6001 | `<VM>/agent.sock` | Guest | SSH agent (`--ssh-agent`), relayed from the guest's `/run/ssh-agent.sock` to the host's `SSH_AUTH_SOCK` |
 | 6004 | `<VM>/action.sock` | Guest | Host actions (`--actions`) |
 
 For ports the host connects to, libkrun creates the socket. For ports the guest connects to, it connects to an existing socket (the SSH agent or the worker's server for host actions).
@@ -76,7 +80,7 @@ eth1 ─ virtio-net ─ libkrun ─ socket pair ─ omvm-lan ═ Unix datagrams 
 
 A VM has a NIC for each of its private networks, in addition to the NAT NIC if enabled. `/omvm-init` finds each by its MAC address (`02:00:` followed by the four bytes of the IPv4 address) and configures its MTU and address, with only its subnet's route. sshd listens on `127.0.0.1` and on the NAT address if present, not on private addresses.
 
-The worker's `omvm-lan` thread forwards the frames itself, so nothing needs root privileges or runs apart from the VMs' workers: no TAP device, bridge, daemon, or host IP routing is involved. It sends a frame to the worker of the VM with the destination MAC address on the same network, and broadcasts to the running workers on that network. Frames for unknown addresses are dropped, and so is a frame whose source MAC address is not the NIC's. A worker never forwards between its own networks. Frames that a busy or stopped receiver cannot take are dropped.
+The worker's `omvm-lan` thread forwards the frames itself, so nothing needs root privileges or runs apart from the VMs' workers: no TAP device, bridge, daemon, or host IP routing is involved. It sends a frame to the worker of the VM with the destination MAC address on the same network, and broadcasts to the running workers on that network. Frames for unknown addresses are dropped, and so are a frame whose source MAC address is not the NIC's and an ARP packet whose sender is not the NIC's own MAC and IPv4 address. A worker never forwards between its own networks. Frames that a busy or stopped receiver cannot take are dropped.
 
 Workers send each other the frames as datagrams between their `<VM>/net.sock` sockets. The socket pairs to libkrun are datagram sockets too, on both OSes. A receiver passes on only frames from the socket of the VM with the source MAC address.
 

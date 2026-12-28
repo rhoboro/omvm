@@ -93,6 +93,8 @@ pub fn relay_ready(ready: Ready) -> Result<()> {
 }
 
 const RELAY_CHUNK: usize = 256 * 1024;
+/// OpenSSH's window is 2 MiB per channel.
+const MAX_PENDING: usize = 64 << 20;
 
 /// A plain read/write loop. On Linux, io::copy splices between pipes and sockets,
 /// which stalled SSH's handshake through this proxy.
@@ -107,17 +109,18 @@ fn relay(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
 }
 
 /// `relay` that keeps reading `from` while `to` is full, holding what it read in memory.
-/// SSH's channel windows bound how much the guest sends unread. Until `to` fills, it
-/// makes the same calls as `relay`; a reader thread instead slowed bulk transfers.
+/// A guest that keeps to SSH's channel windows stays far below `MAX_PENDING`. Until `to`
+/// fills, it makes the same calls as `relay`; a reader thread instead slowed bulk transfers.
 fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Result<()> {
     set_nonblocking(&to)?;
     let mut buf = vec![0; RELAY_CHUNK];
     let mut pending = Vec::new();
     let mut sent = 0;
     let mut open = true;
-    while open || sent < pending.len() {
-        let (mut readable, mut writable) = (true, false);
-        if sent < pending.len() {
+    while open || !pending.is_empty() {
+        let (readable, writable) = if pending.is_empty() {
+            (true, false)
+        } else {
             // poll(2) skips a negative descriptor.
             let fd = if open { from.as_raw_fd() } else { -1 };
             let mut fds = [
@@ -125,14 +128,11 @@ fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Re
                 sys::pollfd(to.as_raw_fd(), libc::POLLOUT),
             ];
             sys::poll(&mut fds, None)?;
-            (readable, writable) = (fds[0].revents != 0, fds[1].revents != 0);
-        }
+            (fds[0].revents != 0, fds[1].revents != 0)
+        };
         if writable {
             sent += write_some(&mut to, &pending[sent..])?;
-            if sent == pending.len() {
-                pending.clear();
-                sent = 0;
-            } else if sent >= RELAY_CHUNK && sent * 2 >= pending.len() {
+            if sent == pending.len() || (sent >= RELAY_CHUNK && sent * 2 >= pending.len()) {
                 pending.drain(..sent);
                 sent = 0;
             }
@@ -140,13 +140,16 @@ fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Re
         if readable {
             let n = from.read(&mut buf)?;
             open = n > 0;
-            let written = if sent == pending.len() && open {
+            let written = if pending.is_empty() && open {
                 write_some(&mut to, &buf[..n])?
             } else {
                 0
             };
             if written < n {
                 pending.extend_from_slice(&buf[written..n]);
+                if pending.len() - sent > MAX_PENDING {
+                    return Err(io::Error::other("the guest sent too much unread data"));
+                }
             }
         }
     }
@@ -196,11 +199,10 @@ fn agent_has_keys(socket: &Path) -> Result<()> {
     let mut prefix = [0u8; 5];
     stream.read_exact(&mut prefix)?;
     let len = u32::from_be_bytes(prefix[0..4].try_into().unwrap());
-    if prefix[4] != IDENTITIES_ANSWER || len < 5 {
-        return Err(err("the agent has no identities"));
-    }
     let mut count = [0u8; 4];
-    stream.read_exact(&mut count)?;
+    if prefix[4] == IDENTITIES_ANSWER && len >= 5 {
+        stream.read_exact(&mut count)?;
+    }
     if u32::from_be_bytes(count) == 0 {
         return Err(err("the agent has no identities"));
     }
@@ -221,13 +223,14 @@ fn ssh_path(path: &Path) -> Result<String> {
     Ok(text.to_owned())
 }
 
-/// `ProxyCommand` passes `config_dir` to the VMs it starts.
-pub fn write_config(vm: &Vm, config_dir: &Path) -> Result<()> {
-    Ok(file::replace(&config_path(vm), &config(vm, config_dir)?)?)
+/// `ProxyCommand` passes `config_dir` to the VMs it starts. `dir` is the VM's directory or
+/// its staging directory.
+pub fn write_config(vm: &Vm, dir: &Path, config_dir: &Path) -> Result<()> {
+    Ok(file::replace(&config_path(dir), &config(vm, config_dir)?)?)
 }
 
-fn config_path(vm: &Vm) -> PathBuf {
-    vm.dir().join("ssh_config")
+fn config_path(dir: &Path) -> PathBuf {
+    dir.join("ssh_config")
 }
 
 /// This binary by the path it was invoked with. Linux resolves `current_exe` to the
@@ -253,6 +256,8 @@ fn invoked(arg0: &OsStr, path: &OsStr) -> Option<PathBuf> {
 /// The VM's only SSH client settings: omvm and external clients both use this host block.
 /// It is rewritten only on start, so later releases must accept its `__proxy` call.
 /// AES-GCM comes first: with AES instructions, it moves data faster than ChaCha20.
+/// macOS's /etc/ssh/crypto.conf puts ecdh-sha2-nistp256 first; removing it restores
+/// OpenSSH's post-quantum default without naming algorithms older clients lack.
 fn config(vm: &Vm, config_dir: &Path) -> Result<String> {
     let alias = vm.ssh_alias();
     let executable = ssh_path(&invoked_executable()?)?;
@@ -270,6 +275,7 @@ fn config(vm: &Vm, config_dir: &Path) -> Result<String> {
     IdentitiesOnly yes
     PreferredAuthentications publickey
     Ciphers ^aes128-gcm@openssh.com,aes256-gcm@openssh.com
+    KexAlgorithms -ecdh-sha2-nistp256
     ForwardAgent no
     StrictHostKeyChecking yes
     HostKeyAlias {alias}
@@ -313,7 +319,8 @@ pub fn forward(vm: &Vm, port: NonZeroU16) -> Result<Infallible> {
     exec(
         client("ssh", vm)
             .args(["-nNT", "-o", "ExitOnForwardFailure=yes", "-L"])
-            .arg(format!("127.0.0.1:{port}:127.0.0.1:{port}"))
+            // A server in the guest may listen only on ::1.
+            .arg(format!("127.0.0.1:{port}:localhost:{port}"))
             .arg(vm.ssh_alias()),
     )
 }
@@ -356,7 +363,7 @@ fn client(program: &str, vm: &Vm) -> Command {
     let mut cmd = Command::new(program);
     // OpenSSH runs ProxyCommand through $SHELL -c; avoid user login shells such as zsh.
     cmd.env("SHELL", "/bin/sh");
-    cmd.arg("-F").arg(config_path(vm));
+    cmd.arg("-F").arg(config_path(&vm.dir()));
     // With ProxyCommand, ConnectTimeout lasts until the banner, so it covers starting the VM.
     let connect_timeout = format!("ConnectTimeout={}", vm::START_TIMEOUT.as_secs() + 5);
     for opt in [
@@ -426,6 +433,16 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_that_ignores_ssh_windows_is_cut_off() {
+        let (mut guest, host) = UnixStream::pair().unwrap();
+        let (_ssh, proxy) = UnixStream::pair().unwrap();
+        let relay = thread::spawn(move || relay_buffered(&host, proxy));
+        let chunk = vec![0; 1 << 20];
+        assert!((0..2 * MAX_PENDING / chunk.len()).any(|_| guest.write_all(&chunk).is_err()));
+        assert!(relay.join().unwrap().is_err());
+    }
+
+    #[test]
     fn ssh_command_reads_only_the_vm_config() {
         let vm = crate::vm::scratch("ssh command");
         let cmd = command(&vm, true);
@@ -448,6 +465,7 @@ mod tests {
             "Host vm.omvm\n".to_owned(),
             format!(" __proxy \"{state}\" \"/tmp/omvm config\" vm\n"),
             format!("    IdentityFile \"{dir}/id_ed25519\"\n"),
+            "    KexAlgorithms -ecdh-sha2-nistp256\n".to_owned(),
             "    StrictHostKeyChecking yes\n".to_owned(),
             "    HostKeyAlias vm.omvm\n".to_owned(),
             format!("    UserKnownHostsFile \"{dir}/known_hosts\"\n"),
@@ -459,7 +477,6 @@ mod tests {
 
     #[test]
     fn agent_probe_checks_identity_count() {
-        use std::os::unix::net::UnixListener;
         let dir = crate::scratch("agent-probe");
         for (name, reply, expected) in [
             ("one", &[0, 0, 0, 5, 12, 0, 0, 0, 1][..], true),
@@ -468,13 +485,12 @@ mod tests {
         ] {
             let path = dir.join(name);
             let listener = UnixListener::bind(&path).unwrap();
-            let reply = reply.to_vec();
             let server = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut req = [0u8; 5];
                 stream.read_exact(&mut req).unwrap();
                 assert_eq!(req, [0, 0, 0, 1, 11]);
-                stream.write_all(&reply).unwrap();
+                stream.write_all(reply).unwrap();
             });
             assert_eq!(agent_has_keys(&path).is_ok(), expected, "{name}");
             server.join().unwrap();

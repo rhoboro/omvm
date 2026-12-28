@@ -35,8 +35,7 @@ YAML
     guest -- docker rm -f omvm-e2e-exec >/dev/null
 
     step 'Start Docker again on start and keep the named volume'
-    omvm stop "$vm"
-    omvm start "$vm"
+    restart_vm "$vm"
     wait_docker
     local response
     response=$(guest -- docker run --rm -v omvm-e2e_data:/data omvm-e2e:local /busybox.static cat /data/persist)

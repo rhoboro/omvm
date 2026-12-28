@@ -32,15 +32,15 @@ graph LR
     end
 
     GApp <--> GStack
-    GStack <==>|L2 フレーム<br/>(UnixDatagram)| Wire
+    GStack <-->|"L2 フレーム<br/>(UnixDatagram)"| Wire
     Wire <--> Tcp
     Wire <--> Udp
     Wire <--> Icmp
     Tcp <--> Dns
     Udp <--> Dns
-    Tcp <==>|バイトストリーム| HSock
-    Udp <==>|データグラム| HSock
-    Icmp <==>|ICMP Echo / ERRQUEUE| HSock
+    Tcp <-->|バイトストリーム| HSock
+    Udp <-->|データグラム| HSock
+    Icmp <-->|ICMP Echo / ERRQUEUE| HSock
 ```
 
 1. ゲスト側に対しては「L2/L3/L4 のパケット処理（ゲートウェイ `10.0.2.2`）」として振る舞い、ホスト側に対しては「通常のソケット API を呼ぶアプリケーション」として振る舞います。
@@ -248,8 +248,8 @@ Linux には `setsockopt(fd, IPPROTO_IP, IP_RECVERR, 1)` という機能があ�
 
 ゲストの `/etc/resolv.conf` はゲートウェイ `10.0.2.2` を指しています。`crates/omvm-nat/src/dns/` は、UDP と TCP の 53 番ポートでゲストからの DNS クエリを受け付け、以下の3段階で高速かつ正確に解決します。
 
-1. ホストの `/etc/hosts` の参照（`dns/hosts.rs`）：
-   ホストの `/etc/hosts` に書かれている開発用のホスト名（A / AAAA レコード）があれば、外部に問い合わせることなくその場で応答を組み立てて返します（ファイル更新時刻 `mtime` と inode を監視し、変更されたときだけ再パースします）。
+1. ローカルの名前（`dns/hosts.rs`）：
+   `host.omvm.internal` はゲートウェイのアドレスに解決します。ホストの `/etc/hosts` に書かれている開発用のホスト名（A / AAAA レコード）があれば、外部に問い合わせることなくその場で応答を組み立てて返します（ファイル更新時刻 `mtime` と inode を監視し、変更されたときだけ再パースします）。
 2. TTL 連動キャッシュ（`dns/cache.rs`、UDP クエリ用）：
    一度解決した応答は、レコードの最小 TTL の範囲内でメモリ上にキャッシュします。次回同じ質問が来た際は、クエリ ID を書き換えて残りの経過時間（秒）を各レコードの TTL から減算し、わずか約 33 マイクロ秒で即座に応答します。CNAME チェーンの先にレコードが存在しないネガティブ応答（NODATA / NXDOMAIN）も SOA の最小 TTL に従って正しくキャッシュします。
 3. アップストリームへのフォワードと macOS `mDNSResponder` 連携（`dns/system.rs`）：

@@ -1,7 +1,7 @@
 use super::*;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, RawFd};
-use tcp::{ACK, RST, Reply, SYN};
+use tcp::{ACK, RST, SYN, Segment};
 
 const NET: Network = Network {
     guest: Ipv4Addr::new(10, 0, 2, 15),
@@ -46,7 +46,7 @@ fn nat(mappings: &[PortMapping]) -> (Nat, UnixDatagram) {
     guest
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
-    (Nat::new(frames, NET, mappings).unwrap(), guest)
+    (Nat::new(frames, NET, mappings, &[]).unwrap(), guest)
 }
 
 /// A guest UDP frame with this TTL and IP protocol number.
@@ -77,6 +77,61 @@ fn icmp_error(guest: &UnixDatagram) -> ([u8; 2], Ipv4Addr, Vec<u8>) {
     assert_eq!(wire::checksum(&ip[20..]), 0);
     let from = Ipv4Addr::from(<[u8; 4]>::try_from(&ip[12..16]).unwrap());
     ([ip[20], ip[21]], from, ip[28..].to_vec())
+}
+
+/// A UDP socket on host 127.0.0.1, published to the guest, and its address at the gateway.
+fn host_udp(nat: &mut Nat) -> (UdpSocket, SocketAddrV4) {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let port = socket.local_addr().unwrap().port();
+    nat.host_udp.insert(port);
+    (socket, SocketAddrV4::new(NET.gateway, port))
+}
+
+pub(crate) fn segment(seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Segment<'_> {
+    Segment {
+        seq,
+        ack,
+        flags,
+        window: 4096,
+        mss: None,
+        window_scale: None,
+        urgent: 0,
+        payload,
+    }
+}
+
+/// A guest TCP SYN from guest port 5000 to `to`.
+fn guest_syn(to: SocketAddrV4) -> Vec<u8> {
+    let mut frame = Vec::new();
+    let syn = segment(7, 0, SYN, &[]);
+    wire::send_tcp(
+        wire::GATEWAY_MAC,
+        SocketAddrV4::new(NET.guest, 5000),
+        to,
+        syn,
+        &mut frame,
+    );
+    frame[6..12].copy_from_slice(&NET.mac);
+    frame
+}
+
+/// A guest ICMP echo request to `to`.
+fn guest_ping(to: Ipv4Addr) -> Vec<u8> {
+    let mut echo = [8, 0, 0, 0, 0, 1, 0, 1];
+    let sum = wire::checksum(&echo);
+    echo[2..4].copy_from_slice(&sum.to_be_bytes());
+    // A UDP frame without its UDP header.
+    let mut frame = guest_udp(5000, SocketAddrV4::new(to, 9), &[], 64, ICMP);
+    frame.truncate(34);
+    frame.extend_from_slice(&echo);
+    frame[16..18].copy_from_slice(&(20 + echo.len() as u16).to_be_bytes());
+    frame[24..26].fill(0);
+    let sum = wire::checksum(&frame[14..34]);
+    frame[24..26].copy_from_slice(&sum.to_be_bytes());
+    frame
 }
 
 /// A non-loopback address of this host, if it has a route out.
@@ -128,37 +183,23 @@ fn ordinary_udp_capacity_does_not_consume_forward_slots() {
 
 #[test]
 fn one_guest_udp_port_maps_to_one_host_port_open_to_the_peers_it_sent_to() {
-    let Some(host) = host_address() else {
-        return;
-    };
     let (mut nat, guest) = nat(&[]);
     let now = Instant::now();
-    let servers: Vec<_> = (0..3)
-        .map(|_| {
-            let server = UdpSocket::bind((host, 0)).unwrap();
-            server
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
-            server
-        })
-        .collect();
+    let servers: Vec<_> = (0..3).map(|_| host_udp(&mut nat)).collect();
     let mut buf = [0; 1500];
     let mut sources = Vec::new();
-    for server in &servers[..2] {
-        let SocketAddr::V4(to) = server.local_addr().unwrap() else {
-            unreachable!()
-        };
-        nat.input(&guest_udp(5000, to, b"out", 64, UDP), now);
+    for (server, to) in &servers[..2] {
+        nat.input(&guest_udp(5000, *to, b"out", 64, UDP), now);
         sources.push(server.recv_from(&mut buf).unwrap().1);
     }
     assert_eq!(sources[0], sources[1]);
-    servers[2].send_to(b"stranger", sources[0]).unwrap();
-    servers[1].send_to(b"in", sources[0]).unwrap();
+    servers[2].0.send_to(b"stranger", sources[0]).unwrap();
+    servers[1].0.send_to(b"in", sources[0]).unwrap();
     std::thread::sleep(Duration::from_millis(20));
     nat.receive_udp(5000, 0, now, &mut buf);
     let n = guest.recv(&mut buf).unwrap();
-    let (source, dest, payload) = wire::udp(host, NET.guest, &buf[34..n]).unwrap();
-    assert_eq!(source, servers[1].local_addr().unwrap().port());
+    let (source, dest, payload) = wire::udp(NET.gateway, NET.guest, &buf[34..n]).unwrap();
+    assert_eq!(source, servers[1].1.port());
     assert_eq!((dest, payload), (5000, b"in".as_slice()));
     guest.set_nonblocking(true).unwrap();
     assert!(guest.recv(&mut buf).is_err());
@@ -180,20 +221,32 @@ fn the_gateway_rejects_unserved_ports_and_protocols_and_expiring_ttl() {
         assert_eq!((got, from), (kind, NET.gateway));
         assert_eq!(quote, frame[14..]);
     }
+    let (_server, host) = host_udp(&mut nat);
+    for ttl in [0, 1] {
+        let frame = guest_udp(5000, host, b"x", ttl, UDP);
+        nat.input(&frame, now);
+        let (got, from, quote) = icmp_error(&guest);
+        assert_eq!((got, from), ([11, 0], NET.gateway));
+        assert_eq!(quote, frame[14..]);
+    }
     assert!(nat.udp.is_empty());
 }
 
 #[test]
-fn a_full_udp_table_replaces_the_least_recently_used_mapping() {
-    let Some(host) = host_address() else {
-        return;
+fn forwarded_flows_skip_host_ports_at_the_gateway() {
+    let flows = HashMap::<Flow, ()>::new();
+    let port = |host_ports| {
+        allocate(&mut 49152, NET.gateway, 8000, &flows, &host_ports).map(|flow| flow.peer.port())
     };
-    let server = UdpSocket::bind((host, 0)).unwrap();
-    server
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
-    let to = SocketAddrV4::new(host, server.local_addr().unwrap().port());
+    assert_eq!(port(HashSet::new()), Some(49152));
+    assert_eq!(port(HashSet::from([49152, 49153])), Some(49154));
+    assert_eq!(port((49152..=u16::MAX).collect()), None);
+}
+
+#[test]
+fn a_full_udp_table_replaces_the_least_recently_used_mapping() {
     let (mut nat, _guest) = nat(&[]);
+    let (server, to) = host_udp(&mut nat);
     nat.flow_limit = 2;
     let now = Instant::now();
     for (i, port) in [5000, 5001, 5000, 5002].into_iter().enumerate() {
@@ -213,17 +266,11 @@ fn a_full_udp_table_replaces_the_least_recently_used_mapping() {
 #[cfg(target_os = "linux")]
 #[test]
 fn queued_udp_error_does_not_drop_the_next_datagram_to_another_peer() {
-    let Some(host) = host_address() else {
-        return;
-    };
     let (mut nat, guest) = nat(&[]);
     let now = Instant::now();
-    let server = UdpSocket::bind((host, 0)).unwrap();
+    let (server, second) = host_udp(&mut nat);
     server.set_nonblocking(true).unwrap();
-    let closed = UdpSocket::bind((host, 0)).unwrap();
-    let address = |socket: &UdpSocket| SocketAddrV4::new(host, socket.local_addr().unwrap().port());
-    let first = address(&closed);
-    let second = address(&server);
+    let (closed, first) = host_udp(&mut nat);
     nat.udp.insert(5000, Udp::open(now).unwrap());
     drop(closed);
 
@@ -261,10 +308,10 @@ fn host_errors_reach_the_guest_with_its_own_ports() {
     std::thread::sleep(Duration::from_millis(50));
     nat.receive_udp(5000, libc::POLLERR, now, &mut [0; 64]);
     let (kind, from, quote) = icmp_error(&guest);
-    assert_eq!((kind, from), ([3, 3], *target.ip()));
+    assert_eq!((kind, from), ([3, 3], NET.gateway));
     assert_eq!(
         quote[12..20],
-        [NET.guest.octets(), target.ip().octets()].concat()
+        [NET.guest.octets(), NET.gateway.octets()].concat()
     );
     assert_eq!(
         quote[20..26],
@@ -274,35 +321,13 @@ fn host_errors_reach_the_guest_with_its_own_ports() {
 
 #[test]
 fn a_refused_host_connection_resets_the_guest() {
-    let Some(host) = host_address() else {
-        return;
-    };
-    let closed = TcpListener::bind((host, 0)).unwrap();
-    let SocketAddr::V4(to) = closed.local_addr().unwrap() else {
-        unreachable!()
-    };
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = closed.local_addr().unwrap().port();
     drop(closed);
     let (mut nat, guest) = nat(&[]);
-    let mut frame = Vec::new();
-    let syn = Reply {
-        seq: 7,
-        ack: 0,
-        flags: SYN,
-        window: 4096,
-        mss: None,
-        window_scale: None,
-        urgent: 0,
-        payload: &[],
-    };
-    wire::send_tcp(
-        wire::GATEWAY_MAC,
-        SocketAddrV4::new(NET.guest, 5000),
-        to,
-        syn,
-        &mut frame,
-    );
-    frame[6..12].copy_from_slice(&NET.mac);
-    nat.input(&frame, Instant::now());
+    nat.host_tcp.insert(port);
+    let to = SocketAddrV4::new(NET.gateway, port);
+    nat.input(&guest_syn(to), Instant::now());
     std::thread::sleep(Duration::from_millis(50));
     let flow = Flow {
         peer: to,
@@ -317,6 +342,33 @@ fn a_refused_host_connection_resets_the_guest() {
     assert!(!nat.tcp.ordinary.contains_key(&flow));
     let mut buf = [0; 1500];
     let n = guest.recv(&mut buf).unwrap();
-    let (_, _, reset) = wire::tcp(host, NET.guest, &buf[34..n]).unwrap();
+    let (_, _, reset) = wire::tcp(NET.gateway, NET.guest, &buf[34..n]).unwrap();
     assert_eq!((reset.flags, reset.ack), (RST | ACK, 8));
+}
+
+#[test]
+fn the_host_and_the_guest_itself_are_unreachable_except_for_host_ports() {
+    let (mut nat, guest) = nat(&[]);
+    let now = Instant::now();
+    let mut targets = vec![NET.guest];
+    targets.extend(host_address());
+    for ip in targets {
+        let to = SocketAddrV4::new(ip, 9);
+        let ping = guest_ping(ip);
+        for frame in [guest_udp(5000, to, b"x", 64, UDP), guest_syn(to), ping] {
+            nat.input(&frame, now);
+            let (kind, from, quote) = icmp_error(&guest);
+            assert_eq!((kind, from), ([3, 13], NET.gateway), "{ip}");
+            assert_eq!(quote, frame[14..]);
+        }
+    }
+    assert!(nat.udp.is_empty() && nat.tcp.ordinary.is_empty() && nat.pings.is_empty());
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let to = SocketAddrV4::new(NET.gateway, listener.local_addr().unwrap().port());
+    nat.input(&guest_syn(to), now);
+    let mut buf = [0; 1500];
+    let n = guest.recv(&mut buf).unwrap();
+    let (_, _, reset) = wire::tcp(NET.gateway, NET.guest, &buf[34..n]).unwrap();
+    assert_eq!(reset.flags & RST, RST);
 }

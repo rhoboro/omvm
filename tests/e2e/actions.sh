@@ -1,26 +1,17 @@
 # shellcheck shell=bash
-wait_for_action_check() {
-    local why=$1 attempt
-    shift
-    for attempt in {1..100}; do
-        if "$@"; then return; fi
-        sleep 0.1
-    done
-    fail "$why"
-}
 action_process_gone() { ! action_process_alive "$1"; }
 assert_action_gone() {
     local tag=$1 role
     for role in leader child monitor; do
         [[ -s $action_pids/$tag.$role.pid ]] || fail "host action process did not report a PID: $tag.$role"
-        wait_for_action_check "host action process survived: $tag.$role" action_process_gone "$action_pids/$tag.$role.pid"
+        poll action_process_gone "$action_pids/$tag.$role.pid" || fail "host action process survived: $tag.$role"
     done
 }
 wait_for_action_job() {
     local tag=$1 role
     shift
     for role in leader child monitor "$@"; do
-        wait_for_action_check "host action process did not start: $tag.$role" action_process_alive "$action_pids/$tag.$role.pid"
+        poll action_process_alive "$action_pids/$tag.$role.pid" || fail "host action process did not start: $tag.$role"
     done
 }
 start_action_for_shutdown() {
@@ -96,6 +87,14 @@ PYTHON
     mv "$running_bin.new" "$running_bin"
     assert_eq host "$(on "$copy" -- omvm-action id </dev/null)" 'action after binary replacement'
 
+    step 'Deliver SIGTERM to a host action'
+    # shellcheck disable=SC2016 # Expanded by the action.
+    printf '#!/bin/sh\nkill "$$"\necho survived\n' >"$actions/terminate"
+    chmod +x "$actions/terminate"
+    local terminated=0
+    on "$copy" -- omvm-action terminate </dev/null || terminated=$?
+    assert_eq 143 "$terminated" 'exit status of an action that got SIGTERM'
+
     step 'List four occupied action slots, refuse a fifth, and cancel by ID'
     local i name rows id job status actual worker monitor fd jobs=()
     assert_eq '' "$(omvm action list "$copy")" 'initial active actions'
@@ -165,9 +164,7 @@ PYTHON
     assert_eq '' "$(omvm action list "$copy")" 'active actions after guest Ctrl-C'
 
     step 'Time out an action using the saved VM setting'
-    omvm stop "$copy"
-    omvm update "$copy" --action-timeout 3
-    omvm start "$copy"
+    restart_vm "$copy" --action-timeout 3
     status=0
     # --preserve-status prevents the test watchdog from supplying a synthetic 124.
     on "$copy" -- timeout --preserve-status 20 omvm-action lifecycle-job hold deadline </dev/null || status=$?
@@ -176,9 +173,7 @@ PYTHON
     assert_eq '' "$(omvm action list "$copy")" 'active actions after timeout'
 
     step 'Kill the worker externally and verify EOF cleanup and daemon survival'
-    omvm stop "$copy"
-    omvm update "$copy" --action-timeout 0
-    omvm start "$copy"
+    restart_vm "$copy" --action-timeout 0
     (
         status=0
         on "$copy" -- omvm-action lifecycle-job escape crash </dev/null || status=$?
@@ -200,7 +195,7 @@ PYTHON
     if ! [[ $worker =~ ^[1-9][0-9]*$ ]] || ((worker <= 1)); then fail "invalid worker PID: $worker"; fi
     kill -KILL "$worker"
     # Check before deleting the VM so only the lost worker can trigger cleanup.
-    wait_for_action_check 'SSH did not disconnect promptly after worker SIGKILL' test -s "$scratch/crash-ssh-status"
+    poll test -s "$scratch/crash-ssh-status" || fail 'SSH did not disconnect promptly after worker SIGKILL'
     wait "$crash_ssh_job"
     unset crash_ssh_job
     assert_eq 255 "$(<"$scratch/crash-ssh-status")" 'SSH status after worker SIGKILL'

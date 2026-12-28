@@ -77,14 +77,11 @@ impl FromStr for Subnet {
             ))
         };
         let (ip, prefix) = text.split_once('/').ok_or_else(invalid)?;
-        let ip: Ipv4Addr = ip.parse().map_err(|_| invalid())?;
-        let prefix: u8 = prefix
-            .parse()
-            .ok()
-            .filter(|&p| p <= 32)
-            .ok_or_else(invalid)?;
-        let subnet = Self::new(ip, prefix);
-        if u32::from(ip) & subnet.host_bits() != 0 {
+        let subnet = Self::new(
+            ip.parse().map_err(|_| invalid())?,
+            prefix.parse().map_err(|_| invalid())?,
+        );
+        if subnet.prefix > 32 || subnet.first() & subnet.host_bits() != 0 {
             return Err(invalid());
         }
         Ok(subnet)
@@ -119,6 +116,13 @@ pub struct Member {
     pub net: String,
     pub vm: String,
     pub ip: Ipv4Addr,
+}
+
+fn vm_names<'a>(members: impl Iterator<Item = &'a Member>) -> impl Iterator<Item = &'a str> {
+    members
+        .map(|m| m.vm.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
 }
 
 /// An address a VM left, held until no running guest can have its old name.
@@ -337,12 +341,10 @@ impl Networks {
                 .any(|m| applied(&m.vm).is_some_and(|g| g < r.generation))
         });
         let generation = self.generation + 1;
-        let (stay, leave): (Vec<Member>, Vec<Member>) = self
+        let leaving = self
             .members
-            .drain(..)
-            .partition(|m| m.vm != vm || nets.contains(&m.net));
-        self.members = stay;
-        self.retired.extend(leave.into_iter().map(|m| Retired {
+            .extract_if(.., |m| m.vm == vm && !nets.contains(&m.net));
+        self.retired.extend(leaving.map(|m| Retired {
             net: m.net,
             ip: m.ip,
             generation,
@@ -377,13 +379,11 @@ impl Networks {
             .map(|m| m.net.as_str())
             .chain(self.retired.iter().map(|r| r.net.as_str()))
             .collect();
-        let vms: BTreeSet<&str> = self
+        let affected = self
             .members
             .iter()
-            .filter(|m| nets.contains(m.net.as_str()))
-            .map(|m| m.vm.as_str())
-            .collect();
-        vms.into_iter().collect()
+            .filter(|m| nets.contains(m.net.as_str()));
+        vm_names(affected).collect()
     }
 
     /// The `/etc/hosts` lines of VM `vm`, by address: each VM it shares a network with,
@@ -412,7 +412,7 @@ impl Networks {
 mod tests {
     use super::*;
 
-    const NAT: Subnet = Subnet::new(Ipv4Addr::new(10, 0, 2, 0), 24);
+    const NAT: Subnet = crate::vmm::NatSubnet::DEFAULT.subnet();
 
     fn nets(names: &[&str]) -> Vec<String> {
         names.iter().map(|&n| n.into()).collect()
@@ -451,24 +451,16 @@ mod tests {
     #[test]
     fn subnets_are_private_and_do_not_overlap() {
         let mut n = Networks::default();
-        assert_eq!(
-            n.create("net1", None, NAT).unwrap().to_string(),
-            "172.16.0.0/24"
-        );
-        assert_eq!(
-            n.create("net2", None, NAT).unwrap().to_string(),
-            "172.16.1.0/24"
-        );
+        let given = "192.168.77.0/28";
         let nat = "172.16.2.0/24".parse().unwrap();
-        assert_eq!(
-            n.create("net3", None, nat).unwrap().to_string(),
-            "172.16.3.0/24"
-        );
-        let given = Some("192.168.77.0/28".parse().unwrap());
-        assert_eq!(
-            n.create("net4", given, NAT).unwrap().to_string(),
-            "192.168.77.0/28"
-        );
+        for (name, subnet, nat, expected) in [
+            ("net1", None, NAT, "172.16.0.0/24"),
+            ("net2", None, NAT, "172.16.1.0/24"),
+            ("net3", None, nat, "172.16.3.0/24"),
+            ("net4", Some(given.parse().unwrap()), NAT, given),
+        ] {
+            assert_eq!(n.create(name, subnet, nat).unwrap().to_string(), expected);
+        }
         for (name, subnet) in [
             ("net1", None),
             ("NET1", None),
@@ -527,31 +519,37 @@ retired net1 172.30.50.14 6
         assert_eq!(n.of("a").count(), 0);
     }
 
-    #[test]
-    fn freed_addresses_are_taken_again() {
+    fn three_members() -> Networks {
         let mut n = Networks::default();
         n.create("net1", None, NAT).unwrap();
         for vm in ["a", "b", "c"] {
             n.set(vm, &nets(&["net1"]), stopped).unwrap();
         }
+        n
+    }
+
+    #[test]
+    fn freed_addresses_are_taken_again() {
+        let mut n = three_members();
         n.set("a", &[], stopped).unwrap();
         n.set("d", &nets(&["net1"]), stopped).unwrap();
         assert_eq!(ip(&n, "net1", "d").to_string(), "172.16.0.1");
+        remove_network(n);
+    }
+
+    fn remove_network(mut n: Networks) {
         assert!(n.delete("net1").is_err());
         for vm in ["b", "c", "d"] {
             n.set(vm, &[], stopped).unwrap();
         }
         n.delete("net1").unwrap();
         assert!(n.subnets.is_empty());
+        assert!(n.retired.is_empty());
     }
 
     #[test]
     fn left_addresses_wait_for_running_guests() {
-        let mut n = Networks::default();
-        n.create("net1", None, NAT).unwrap();
-        for vm in ["a", "b", "c"] {
-            n.set(vm, &nets(&["net1"]), stopped).unwrap();
-        }
+        let mut n = three_members();
         n.generation = 5;
         n.set("a", &[], stopped).unwrap();
         // c runs with names older than generation 6.
@@ -562,12 +560,7 @@ retired net1 172.30.50.14 6
         assert_eq!(ip(&n, "net1", "e").to_string(), "172.16.0.1");
         assert!(n.retired.is_empty());
         n.set("e", &[], stopped).unwrap();
-        n.delete("net1").unwrap_err();
-        for vm in ["b", "c", "d"] {
-            n.set(vm, &[], stopped).unwrap();
-        }
-        n.delete("net1").unwrap();
-        assert!(n.retired.is_empty());
+        remove_network(n);
     }
 
     #[test]

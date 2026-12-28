@@ -209,12 +209,10 @@ To prevent stale name resolution from ever pointing at a newly assigned VM, `Net
                 .any(|m| applied(&m.vm).is_some_and(|g| g < r.generation))
         });
         let generation = self.generation + 1;
-        let (stay, leave): (Vec<Member>, Vec<Member>) = self
+        let leaving = self
             .members
-            .drain(..)
-            .partition(|m| m.vm != vm || nets.contains(&m.net));
-        self.members = stay;
-        self.retired.extend(leave.into_iter().map(|m| Retired {
+            .extract_if(.., |m| m.vm == vm && !nets.contains(&m.net));
+        self.retired.extend(leaving.map(|m| Retired {
             net: m.net,
             ip: m.ip,
             generation,
@@ -239,7 +237,7 @@ graph LR
         KrunB <-->|virtio-net| GuestB["eth1 (02:00:ac:10:00:02)"]
     end
 
-    LanA <==>|Unix datagrams| LanB
+    LanA <-->|Unix datagrams| LanB
 ```
 
 Let us examine `forward_guest_frame` and `forward_peer_frame` in `src/vmm/lan.rs`:
@@ -247,7 +245,9 @@ Let us examine `forward_guest_frame` and `forward_peer_frame` in `src/vmm/lan.rs
 ```rust
 // src/vmm/lan.rs
     fn forward_guest_frame(&mut self, port: usize, frame: &[u8]) {
-        if frame.len() < ETHERNET_HEADER || frame[6..12] != self.ports[port].mac {
+        let mac = self.ports[port].mac;
+        if frame.len() < ETHERNET_HEADER || frame[6..12] != mac || claims_other_address(frame, mac)
+        {
             return;
         }
         let destination: Mac = frame[..6].try_into().expect("six bytes");
@@ -255,25 +255,19 @@ Let us examine `forward_guest_frame` and `forward_peer_frame` in `src/vmm/lan.rs
         if broadcast || self.peers.get(&destination).is_none_or(|p| p.port != port) {
             self.refresh();
         }
-        let mut gone = vec![];
-        let mut send = |key: &Mac, peer: &Peer| {
-            // Busy or stopped peers lose the frame.
-            if let Err(e) = self.socket.send_to(frame, &peer.socket)
-                && !busy(&e)
-                && !Vm::load(&self.state, &peer.vm).is_ok_and(|vm| vm.running().unwrap_or(true))
-            {
-                gone.push(*key);
-            }
+        // Busy or stopped peers lose the frame. Forget only stopped peers.
+        let send_and_forget = |peer: &Peer| {
+            peer.port == port
+                && self.socket.send_to(frame, &peer.socket).is_err_and(|e| {
+                    !busy(&e)
+                        && !Vm::load(&self.state, &peer.vm)
+                            .is_ok_and(|vm| vm.running().unwrap_or(true))
+                })
         };
         if broadcast {
-            for (key, peer) in self.peers.iter().filter(|(_, p)| p.port == port) {
-                send(key, peer);
-            }
-        } else if let Some(peer) = self.peers.get(&destination).filter(|p| p.port == port) {
-            send(&destination, peer);
-        }
-        for key in gone {
-            self.peers.remove(&key);
+            self.peers.retain(|_, peer| !send_and_forget(peer));
+        } else if self.peers.get(&destination).is_some_and(send_and_forget) {
+            self.peers.remove(&destination);
         }
     }
 
@@ -301,7 +295,7 @@ Let us examine `forward_guest_frame` and `forward_peer_frame` in `src/vmm/lan.rs
     }
 ```
 
-- Egress anti-spoofing and isolation (`forward_guest_frame`): Every Ethernet frame has a 14-byte header (`[0..6]` destination MAC, `[6..12]` source MAC, `[12..14]` EtherType). If the source MAC (`frame[6..12]`) does not match the NIC's assigned MAC (`self.ports[port].mac`), the frame is dropped. Broadcast/multicast frames (`destination[0] & 1 == 1`, such as ARP requests) are sent to all running peers on the same `port` (network); unicast frames are sent only to the matching peer on that `port`. A worker on multiple networks never bridges frames between them.
+- Egress anti-spoofing and isolation (`forward_guest_frame`): Every Ethernet frame has a 14-byte header (`[0..6]` destination MAC, `[6..12]` source MAC, `[12..14]` EtherType). If the source MAC (`frame[6..12]`) does not match the NIC's assigned MAC (`self.ports[port].mac`), the frame is dropped. An ARP packet that claims another MAC or IPv4 address (`claims_other_address`) is dropped as well. Broadcast/multicast frames (`destination[0] & 1 == 1`, such as ARP requests) are sent to all running peers on the same `port` (network); unicast frames are sent only to the matching peer on that `port`. A worker on multiple networks never bridges frames between them.
 - Ingress sender verification (`forward_peer_frame`): When a datagram arrives on `<VM>/net.sock`, `recv_from` reports the sender's Unix socket path (`from.as_pathname()`). The router verifies that this path matches the expected `<peer-VM>/net.sock` for the frame's source MAC (`frame[6..12]`) before delivering the frame to the guest.
 - Peer discovery without a daemon: When a worker starts, it sends an empty 0-byte datagram (`&[]`) to every running peer's `net.sock`, prompting the receiver to call `reload`. If that datagram is lost, `refresh` also reloads `networks.conf` (at most once per second) whenever a broadcast frame, an unknown destination MAC, or a frame from an unknown peer arrives.
 

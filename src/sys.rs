@@ -1,13 +1,23 @@
 //! poll(2) for the modules that wait on several descriptors, buffer sizes for datagram
 //! sockets, socket calls that tolerate a closed peer on macOS, passing a descriptor to one
-//! child only, and exit statuses as a shell reports them.
-use std::io;
+//! child only, output to stdout, and exit statuses as a shell reports them.
+use std::fmt;
+use std::io::{self, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
+
+/// Writes to stdout. One whose reader has gone, as after `| head`, takes no more output
+/// but does not stop the command.
+pub fn write_stdout(text: fmt::Arguments) -> io::Result<()> {
+    match io::stdout().write_fmt(text) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
 
 /// A process's exit status as a shell reports it: 128 plus the signal that ended it.
 pub fn status_code(status: ExitStatus) -> i32 {

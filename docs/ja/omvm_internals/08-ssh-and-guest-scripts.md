@@ -54,6 +54,7 @@ fn config(vm: &Vm, config_dir: &Path) -> Result<String> {
     IdentitiesOnly yes
     PreferredAuthentications publickey
     Ciphers ^aes128-gcm@openssh.com,aes256-gcm@openssh.com
+    KexAlgorithms -ecdh-sha2-nistp256
     ForwardAgent no
     StrictHostKeyChecking yes
     HostKeyAlias {alias}
@@ -73,6 +74,8 @@ fn config(vm: &Vm, config_dir: &Path) -> Result<String> {
   ローカル VM でよくある悩みは、同名で VM を作り直したときに `~/.ssh/known_hosts` のホスト鍵不一致エラーが出ることです。といって `StrictHostKeyChecking no` にすると毎回警告が出たりセキュリティ機能が弱まったりします。`omvm` は `create` 時にホスト鍵ペアもホスト側で事前生成し、VM ディレクトリ内の専用 `known_hosts` に書き込んで `UserKnownHostsFile` でそこだけを参照させます。これにより、ユーザーの `~/.ssh/known_hosts` を一切汚さずに、`StrictHostKeyChecking yes` で初回から確認プロンプトなしの厳密な検証が行えます。
 - 暗号スイートの優先順位（`Ciphers ^aes128-gcm@openssh.com,...`）：
   OpenSSH の既定では `chacha20-poly1305` が優先されることがありますが、Apple シリコンや現代の x86_64 CPU はハードウェアの AES 暗号命令を備えているため、`aes128-gcm` を先頭（`^`）に置くことで `omvm cp` のスループットを向上させています。
+- `ecdh-sha2-nistp256` の除外（`KexAlgorithms -ecdh-sha2-nistp256`）：
+  macOS は `/etc/ssh/crypto.conf` で `KexAlgorithms ^ecdh-sha2-nistp256` を指定しているため、`ssh <VM>.omvm` ではポスト量子の鍵交換ではなくこれが選ばれます。外すと OpenSSH の既定の順序に戻り、OpenSSH 10.0 以降は `mlkem768x25519-sha256`、9.x は `sntrup761x25519-sha512` が選ばれます。`^mlkem768x25519-sha256` と書かないのは、この名前を知らない古いクライアントが設定エラーになるためです。`omvm ssh`、`run`、`cp` は `-F` を渡すので `/etc/ssh` を読まず、もとから影響を受けません。
 - `ForwardAgent no`：
   OpenSSH 標準の `-A`（エージェント転送）は使いません。`omvm` の `--ssh-agent` 機能は、SSH セッションごとにソケットを作るのではなく、vsock（ポート 6001）を通じてゲストの固定パス `/run/ssh-agent.sock` に常時中継するため、SSH 接続のありなしに関わらず（たとえば `start.d` フックやコンテナ内からでも）一貫してエージェントを利用できます。
 
@@ -107,7 +110,7 @@ fn client(program: &str, vm: &Vm) -> Command {
     let mut cmd = Command::new(program);
     // OpenSSH runs ProxyCommand through $SHELL -c; avoid user login shells such as zsh.
     cmd.env("SHELL", "/bin/sh");
-    cmd.arg("-F").arg(config_path(vm));
+    cmd.arg("-F").arg(config_path(&vm.dir()));
     // ...
 ```
 
@@ -123,30 +126,28 @@ OpenSSH から `omvm __proxy STATE CONFIG NAME` が呼ばれたときの処理�
 // src/commands/remote.rs
 pub fn proxy(state: &Path, config_dir: &Path, name: &str) -> Result<()> {
     let vm = Vm::load(state, name)?;
+    let socket = vm.ssh_socket();
     // Without the lock, which unrelated commands may hold for long, for a VM that answers.
-    if let Some(ready) = ssh::connect_ready(&vm.ssh_socket()) {
+    if let Some(ready) = ssh::connect_ready(&socket) {
         return ssh::relay_ready(ready);
     }
-    // A VM that another command is starting runs before its guest answers, and that
-    // command holds the lock until SSH answers.
     let guard = lock::lifecycle(state, name)?;
-    let stopped = !vm.running()?;
-    if stopped {
-        lifecycle::start(&vm, false, config_dir, &guard)?;
+    // The command that held the lock may have started the VM, perhaps in rescue mode.
+    if let Some(ready) = ssh::connect_ready(&socket) {
+        drop(guard);
+        return ssh::relay_ready(ready);
     }
+    lifecycle::start(&vm, false, config_dir, &guard)?;
     drop(guard);
-    if stopped {
-        // Its own SSH connection, which uses none of this command's stdio.
-        network::sync::record_boot(&vm);
-    }
-    ssh::relay_guest(&vm.ssh_socket())
+    network::sync::record_boot(&vm);
+    ssh::relay_guest(&socket)
 }
 ```
 
 1. ファストパス（ロックなし接続）：
    まずライフサイクルロックを取らずに `ssh::connect_ready(&vm.ssh_socket())` を試みます。`<VM>/ssh.sock` に接続でき、かつゲストの `sshd` から最初のバイト列（グリーティングバナー `SSH-2.0-...`）が返ってくれば、VM はすでに起動完了しています。そのまま `ssh::relay_ready(ready)` へ進むため、他の処理とロックで競合することなく最短時間で接続できます。
 2. スローパス（自動起動）：
-   ソケットが存在しないか接続が拒否された場合（VM が停止中、または別のプロセスがちょうど起動中）、ライフサイクルロック `guard` を取得します。まだ停止中（`!vm.running()?`）であれば、その場で `lifecycle::start` を呼んで VM を起動し、ロックを解放してから `ssh::relay_guest` で中継に入ります。これが「停止中の VM でも `ssh <VM名>.omvm` や Zed から繋ぐだけで自動的に起動する」仕組みの正体です。
+   ソケットが存在しないか接続が拒否された場合は、ライフサイクルロック `guard` を取得してもう一度接続します。ロックを持っていたコマンドが VM を起動した可能性があるためです。それでも応答がなければ、`lifecycle::start` で VM を起動します。ワーカーが `SIGTERM` を受けた後など、自ら停止中の VM はまだ起動中と判定されるため、`start` は停止を待ってから起動します。その後ロックを解放し、`ssh::relay_guest` で中継に入ります。
 
 続いて、8.1節で説明した「Ctrl-Z による vsock 全体ストール問題」を防ぐ `relay_ready` と `relay_buffered`（`src/ssh.rs`）を見てみましょう。
 
@@ -190,9 +191,10 @@ fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Re
     let mut pending = Vec::new();
     let mut sent = 0;
     let mut open = true;
-    while open || sent < pending.len() {
-        let (mut readable, mut writable) = (true, false);
-        if sent < pending.len() {
+    while open || !pending.is_empty() {
+        let (readable, writable) = if pending.is_empty() {
+            (true, false)
+        } else {
             // poll(2) skips a negative descriptor.
             let fd = if open { from.as_raw_fd() } else { -1 };
             let mut fds = [
@@ -200,14 +202,11 @@ fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Re
                 sys::pollfd(to.as_raw_fd(), libc::POLLOUT),
             ];
             sys::poll(&mut fds, None)?;
-            (readable, writable) = (fds[0].revents != 0, fds[1].revents != 0);
-        }
+            (fds[0].revents != 0, fds[1].revents != 0)
+        };
         if writable {
             sent += write_some(&mut to, &pending[sent..])?;
-            if sent == pending.len() {
-                pending.clear();
-                sent = 0;
-            } else if sent >= RELAY_CHUNK && sent * 2 >= pending.len() {
+            if sent == pending.len() || (sent >= RELAY_CHUNK && sent * 2 >= pending.len()) {
                 pending.drain(..sent);
                 sent = 0;
             }
@@ -215,13 +214,16 @@ fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Re
         if readable {
             let n = from.read(&mut buf)?;
             open = n > 0;
-            let written = if sent == pending.len() && open {
+            let written = if pending.is_empty() && open {
                 write_some(&mut to, &buf[..n])?
             } else {
                 0
             };
             if written < n {
                 pending.extend_from_slice(&buf[written..n]);
+                if pending.len() - sent > MAX_PENDING {
+                    return Err(io::Error::other("the guest sent too much unread data"));
+                }
             }
         }
     }
@@ -232,11 +234,11 @@ fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Re
 この関数の動きは非常に洗練されています。
 
 1. 出力先 `to`（`ssh` へのパイプ）を `O_NONBLOCK`（ノンブロッキングモード）に設定します。
-2. 通常時（`ssh` が順調にデータを読んでいる間、`sent == pending.len()`）は、`poll(2)` システムコールすら呼ばず、`from.read(&mut buf)` と `write_some(&mut to, &buf[..n])` だけをループします。そのため、大容量転送（`omvm cp`）のときにも余計なシステムコールや別スレッド間のコピーコストが一切発生しません。
+2. 通常時（`ssh` が順調にデータを読んでいる間、`pending` が空のとき）は、`poll(2)` システムコールすら呼ばず、`from.read(&mut buf)` と `write_some(&mut to, &buf[..n])` だけをループします。そのため、大容量転送（`omvm cp`）のときにも余計なシステムコールや別スレッド間のコピーコストが一切発生しません。
 3. もし `ssh` が `Ctrl-Z` などで読むのを止め、パイプが満杯になって `write` が `WouldBlock` を返したら、書ききれなかったデータをメモリ上のベクタ `pending` に退避します。
 4. `pending` に未送信データがある間だけは `sys::poll` を使い、`to` が再び書き込み可能（`POLLOUT`）になるのを待ちつつ、ゲスト `from` から新しいデータが届けば（`POLLIN`）ブロックせずに読み取って `pending` に追記し続けます。
 
-「もしゲストが無限に出力を出し続けたら、`pending` がホストのメモリを食い潰してしまうのではないか？」と疑問に思うかもしれません。しかし、ここを通っているのは「SSH プロトコル」のパケットです。SSH プロトコル自身に「チャネルウィンドウ（約 2 MiB）」というフロー制御機構があり、ホストの `ssh` クライアントが `WINDOW_ADJUST` パケットを返さない限り、ゲストの `sshd` は最大約 2 MiB 送った時点で送信を自動的にピタリと止めます。つまり、`__proxy` がその数 MiB 分だけパイプから吸い出して `pending` に抱えてあげれば、ゲストの `sshd` は自主的に黙り、`libkrun` の vsock バッファは空に保たれ、他の SSH 接続や `omvm stop` は何事もなかったかのように快適に動き続けるのです。
+「もしゲストが無限に出力を出し続けたら、`pending` がホストのメモリを食い潰してしまうのではないか？」と疑問に思うかもしれません。しかし、ここを通っているのは「SSH プロトコル」のパケットです。SSH プロトコル自身に「チャネルウィンドウ（約 2 MiB）」というフロー制御機構があり、ホストの `ssh` クライアントが `WINDOW_ADJUST` パケットを返さない限り、ゲストの `sshd` は最大約 2 MiB 送った時点で送信を自動的にピタリと止めます。つまり、`__proxy` がその数 MiB 分だけパイプから吸い出して `pending` に抱えてあげれば、ゲストの `sshd` は自主的に黙り、`libkrun` の vsock バッファは空に保たれ、他の SSH 接続や `omvm stop` は何事もなかったかのように快適に動き続けるのです。ウィンドウを守らないゲストに備え、`pending` が `MAX_PENDING`（64 MiB）を超えると接続を切ります。
 
 ## 8.4 SSH エージェントプロトコルの直接クエリ（`agent_has_keys`）
 
@@ -258,11 +260,10 @@ fn agent_has_keys(socket: &Path) -> Result<()> {
     let mut prefix = [0u8; 5];
     stream.read_exact(&mut prefix)?;
     let len = u32::from_be_bytes(prefix[0..4].try_into().unwrap());
-    if prefix[4] != IDENTITIES_ANSWER || len < 5 {
-        return Err(err("the agent has no identities"));
-    }
     let mut count = [0u8; 4];
-    stream.read_exact(&mut count)?;
+    if prefix[4] == IDENTITIES_ANSWER && len >= 5 {
+        stream.read_exact(&mut count)?;
+    }
     if u32::from_be_bytes(count) == 0 {
         return Err(err("the agent has no identities"));
     }

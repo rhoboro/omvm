@@ -2,7 +2,7 @@
 
 use super::{
     ACK, FIN, MAX_BUFFER, MAX_RECV_BUFFER, Phase, RST, Reply, SYN, Segment, Tcp, URG, WINDOW_SCALE,
-    receive_mss, scale_window, segment_mss, seq_after, sequence_len,
+    receive_mss, scale_window, seq_after, sequence_len,
 };
 use std::time::Instant;
 
@@ -37,15 +37,11 @@ impl Tcp {
             }
             return true;
         }
-        if segment.flags & RST != 0 {
-            if segment.seq == self.rcv_nxt {
-                self.phase = Phase::Closed;
-                return false;
-            }
-            self.emit_ack(&mut send);
-            return true;
+        if segment.flags & RST != 0 && segment.seq == self.rcv_nxt {
+            self.phase = Phase::Closed;
+            return false;
         }
-        if segment.flags & SYN != 0 {
+        if segment.flags & (RST | SYN) != 0 {
             self.emit_ack(&mut send);
             return true;
         }
@@ -94,13 +90,7 @@ impl Tcp {
         if segment.flags & SYN == 0 {
             return true;
         }
-        self.rcv_nxt = segment.seq.wrapping_add(1);
-        self.rcv_adv.set(self.rcv_nxt);
-        self.snd_wl1 = segment.seq;
-        self.snd_wl2 = segment.ack;
-        self.mss = segment_mss(self.mtu, segment.mss);
-        self.peer_scale = segment.window_scale;
-        self.peer_window = usize::from(segment.window);
+        self.receive_syn(segment);
         if !has_ack {
             // Simultaneous open: answer with SYN-ACK and wait for the ACK.
             if let Some(flight) = self.flights.front_mut() {

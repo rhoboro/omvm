@@ -58,18 +58,7 @@ PY
     step 'Discard a failed overlay resize without publishing a VM or changing the image'
     local source_before
     source_before=$(cksum <"$OMVM_HOME/.images/e2e-base/overlay.img")
-    mkdir "$scratch/image-resize-bin"
-    cat >"$scratch/image-resize-bin/resize2fs" <<'RESIZE'
-#!/bin/sh
-: > "$1"
-exit 42
-RESIZE
-    chmod +x "$scratch/image-resize-bin/resize2fs"
-    if PATH="$scratch/image-resize-bin:$PATH" omvm create "$copy" --image e2e-base \
-        --mem "${shared_mem}M" --disk 1 --overlay 3 >"$scratch/image-resize-error" 2>&1; then
-        fail 'create with a failed overlay resize unexpectedly succeeded'
-    fi
-    grep -q 'resize2fs.*42' "$scratch/image-resize-error" || fail "wrong resize error: $(cat "$scratch/image-resize-error")"
+    check_resize_failure create "$copy" --image e2e-base --mem "${shared_mem}M" --disk 1 --overlay 3
     [[ ! -e $OMVM_HOME/$copy ]] || fail 'failed resize published a VM'
 
     step 'Retry creation with a larger overlay'

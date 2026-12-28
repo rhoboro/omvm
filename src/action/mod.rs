@@ -108,9 +108,8 @@ struct Service {
 }
 
 fn serve(listener: UnixListener, service: Service) {
+    // One reference for the listener and one per connection being served.
     let service = Arc::new(service);
-    // Each connection being served holds a clone until it ends.
-    let connections = Arc::new(());
     thread::spawn(move || {
         for stream in listener.incoming() {
             let stream = match stream {
@@ -121,12 +120,9 @@ fn serve(listener: UnixListener, service: Service) {
                 }
             };
             // Counted from accept, as requests that never finish also take a thread.
-            // The listener holds one more clone.
-            let full = Arc::strong_count(&connections) > MAX_RUNNING;
-            let connection = connections.clone();
+            let full = Arc::strong_count(&service) > MAX_RUNNING;
             let service = service.clone();
             let serve = move || {
-                let _connection = connection;
                 if let Err(e) = run(stream, full, &service) {
                     eprintln!("omvm: action: {e}");
                 }
@@ -178,10 +174,10 @@ struct Requests(Mutex<Tokens>);
 #[derive(Default)]
 struct Tokens {
     open: BTreeMap<String, Open>,
-    /// Oldest first.
-    finished: VecDeque<Finished>,
-    /// Oldest first.
-    early: VecDeque<EarlyCancel>,
+    /// Exit statuses not yet taken by clients, oldest token first.
+    finished: VecDeque<(String, i32)>,
+    /// Guest cancellations received before the action started, oldest token first.
+    early: VecDeque<(String, Instant)>,
 }
 
 /// A request whose action has not finished.
@@ -195,18 +191,6 @@ enum Open {
     },
 }
 
-/// The exit status of an action whose client has not asked for it yet.
-struct Finished {
-    token: String,
-    code: i32,
-}
-
-/// A guest cancellation that arrived before its action started.
-struct EarlyCancel {
-    token: String,
-    at: Instant,
-}
-
 impl Requests {
     fn lock(&self) -> MutexGuard<'_, Tokens> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -214,7 +198,7 @@ impl Requests {
 
     fn reserve(&self, token: &str) -> bool {
         let mut tokens = self.lock();
-        if tokens.open.contains_key(token) || tokens.finished.iter().any(|f| f.token == token) {
+        if tokens.open.contains_key(token) || tokens.finished.iter().any(|(id, _)| id == token) {
             return false;
         }
         tokens.open.insert(token.to_owned(), Open::Reserved);
@@ -227,7 +211,7 @@ impl Requests {
         if let Some(i) = tokens
             .early
             .iter()
-            .position(|c| c.token == token && c.at.elapsed() < REQUEST_TIMEOUT)
+            .position(|(id, at)| id == token && at.elapsed() < REQUEST_TIMEOUT)
         {
             tokens.early.remove(i);
             control.shutdown(Shutdown::Write)?;
@@ -247,10 +231,7 @@ impl Requests {
             return Ok(true);
         }
         if guest {
-            let cancel = EarlyCancel {
-                token: token.to_owned(),
-                at: Instant::now(),
-            };
+            let cancel = (token.to_owned(), Instant::now());
             push_bounded(&mut tokens.early, cancel, KEPT_CANCELS);
         }
         Ok(false)
@@ -270,18 +251,13 @@ impl Requests {
     fn put(&self, token: String, code: i32) {
         let mut tokens = self.lock();
         tokens.open.remove(&token);
-        push_bounded(
-            &mut tokens.finished,
-            Finished { token, code },
-            KEPT_STATUSES,
-        );
+        push_bounded(&mut tokens.finished, (token, code), KEPT_STATUSES);
     }
 
     fn take(&self, token: &str) -> Option<i32> {
         let mut tokens = self.lock();
-        let at = tokens.finished.iter().position(|f| f.token == token)?;
-        let finished = tokens.finished.remove(at)?;
-        Some(finished.code)
+        let at = tokens.finished.iter().position(|(id, _)| id == token)?;
+        tokens.finished.remove(at).map(|(_, code)| code)
     }
 }
 
@@ -463,17 +439,21 @@ mod tests {
         assert!(!requests.cancel("id", false).unwrap());
     }
 
-    #[test]
-    fn a_cancellation_is_read_after_the_guest_has_closed() {
-        let service = Service {
-            home: PathBuf::new(),
-            actions: PathBuf::new(),
+    fn test_service(actions: &Path) -> Service {
+        Service {
+            home: actions.to_owned(),
+            actions: actions.to_owned(),
             vm: "vm".into(),
             timeout: 0,
-            executable: PathBuf::new(),
+            executable: actions.join("never-starts"),
             requests: Arc::default(),
             path: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_cancellation_is_read_after_the_guest_has_closed() {
+        let service = test_service(Path::new(""));
         let (mut guest, host) = UnixStream::pair().unwrap();
         write!(guest, "{CANCEL_VERSION}\0id\0").unwrap();
         drop(guest);
@@ -499,15 +479,7 @@ mod tests {
             fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let service = Service {
-            home: actions.clone(),
-            actions: actions.clone(),
-            vm: "vm".into(),
-            timeout: 0,
-            executable: actions.join("never-starts"),
-            requests: Arc::default(),
-            path: Default::default(),
-        };
+        let service = test_service(&actions);
         let send = |message: &str, full| {
             let (mut guest, host) = UnixStream::pair().unwrap();
             guest.write_all(message.as_bytes()).unwrap();

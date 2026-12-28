@@ -15,12 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const CONFIG: &str = "config";
-const GUEST_CONFIG: &str = "guest-config";
-const CLIENT_KEY: &str = "id_ed25519";
-const PROVISIONED: &str = "provisioned";
-/// The longest socket name, whose path length `create` checks.
-const FREEZE_SOCKET: &str = "freeze.sock";
+pub const CONFIG: &str = "config";
+pub const GUEST_CONFIG: &str = "guest-config";
+pub const CLIENT_KEY: &str = "id_ed25519";
+pub const PROVISIONED: &str = "provisioned";
 /// How long to let a `locked` probe finish before trying its lock again.
 const PROBE_INTERVAL: Duration = Duration::from_millis(1);
 /// How long a VM may take to start, until its sshd answers.
@@ -187,7 +185,12 @@ impl Vm {
 
     /// Host end of the guest's overlay disk freezes, created by the worker.
     pub fn freeze_socket(&self) -> PathBuf {
-        self.dir().join(FREEZE_SOCKET)
+        self.dir().join("freeze.sock")
+    }
+
+    /// Where the worker takes the guest's SSH agent requests.
+    pub fn agent_socket(&self) -> PathBuf {
+        self.dir().join("agent.sock")
     }
 
     /// Where the worker takes the guest's host action requests.
@@ -206,11 +209,12 @@ impl Vm {
     }
 
     /// The sockets that the worker creates in the VM directory, except the NAT's.
-    pub fn sockets(&self) -> [PathBuf; 6] {
+    pub fn sockets(&self) -> [PathBuf; 7] {
         [
             self.ssh_socket(),
             self.control_socket(),
             self.freeze_socket(),
+            self.agent_socket(),
             self.action_socket(),
             self.action_control_socket(),
             self.network_socket(),
@@ -272,6 +276,18 @@ impl Vm {
         Ok(lease.map_or(Ok(false), |lease| lock::held(&lease))?)
     }
 
+    /// The host key never changes, so the generated ssh_config can pin it. `dir` is the
+    /// VM's staging directory.
+    pub fn write_known_hosts(&self, dir: &Path) -> Result<()> {
+        let key = dir.join(GUEST_CONFIG).join("ssh_host_ed25519_key.pub");
+        let key = fs::read_to_string(key)?;
+        fs::write(
+            dir.join("known_hosts"),
+            format!("{} {}\n", self.ssh_alias(), key.trim()),
+        )
+        .map_err(Into::into)
+    }
+
     /// The VM directory itself, which is locked while init.sh runs.
     pub fn open_dir(&self) -> io::Result<File> {
         File::open(self.dir())
@@ -295,7 +311,11 @@ impl NewVm {
         if vm.dir().exists() {
             return Err(err(format!("VM {name} already exists")));
         }
-        if vm.freeze_socket().as_os_str().len() > MAX_SOCKET_PATH {
+        if vm
+            .sockets()
+            .iter()
+            .any(|path| path.as_os_str().len() > MAX_SOCKET_PATH)
+        {
             return Err(err(
                 "VM path is too long for its sockets; use a shorter name or OMVM_HOME",
             ));
@@ -311,11 +331,20 @@ impl NewVm {
         _guard: &LifecycleGuard,
         shared: &StateGuard,
     ) -> Result<Vm> {
+        eprintln!("{}: preparing guest disks", self.vm.name());
+        self.publish(shared, |vm, dir| {
+            prepare(vm, dir, config, storage_gib, &base, shared)
+        })
+    }
+
+    /// Makes the VM's directory from the staging directory that `fill` fills.
+    pub fn publish(
+        self,
+        shared: &StateGuard,
+        fill: impl FnOnce(&Vm, &Path) -> Result<()>,
+    ) -> Result<Vm> {
         let vm = self.vm;
-        eprintln!("{}: preparing guest disks", vm.name());
-        atomic_dir::publish(&vm.dir(), shared, |dir| {
-            prepare(&vm, dir, config, storage_gib, &base, shared)
-        })?;
+        atomic_dir::publish(&vm.dir(), shared, |dir| fill(&vm, dir))?;
         Ok(vm)
     }
 }
@@ -342,38 +371,31 @@ fn prepare(
         )
     };
     // Independent processes: running them together takes about a third of the time.
-    let mut jobs: Vec<Job> = vec![
-        // omvm logs in with its own key so the host agent only signs for guest processes.
-        Box::new(|| keygen(&client_key)),
-        Box::new(|| keygen(&host_key_path)),
-        Box::new(|| Disk::Storage.create_from_template(state, dir, storage_gib, shared)),
-    ];
+    let prepare = |first: Job, second: Job| {
+        run_parallel(&[
+            // omvm logs in with its own key so the host agent only signs for guest processes.
+            &|| keygen(&client_key),
+            &|| keygen(&host_key_path),
+            &|| Disk::Storage.create_from_template(state, dir, storage_gib, shared),
+            first,
+            second,
+        ])
+    };
     match base {
-        Base::Fresh(base_dir, overlay_gib) => {
-            jobs.push(Box::new(move || {
-                Disk::Overlay.create_from_template(state, dir, *overlay_gib, shared)
-            }));
-            jobs.push(Box::new(move || base::copy(base_dir, dir)));
-        }
-        Base::Image(image, overlay_gib) => {
-            jobs.push(Box::new(move || base::copy(image, dir)));
-            jobs.push(Box::new(move || {
-                copy_overlay(image, dir)?;
-                if let Some(size) = overlay_gib {
-                    Disk::Overlay.resize_unpublished(dir, *size)?;
-                }
-                Ok(())
-            }));
-        }
-    }
-    run_parallel(&jobs)?;
+        Base::Fresh(path, size) => prepare(
+            &|| Disk::Overlay.create_from_template(state, dir, *size, shared),
+            &|| base::copy(path, dir),
+        ),
+        Base::Image(image, size) => prepare(&|| base::copy(image, dir), &|| {
+            copy_overlay(image, dir)?;
+            if let Some(size) = size {
+                Disk::Overlay.resize_unpublished(dir, *size)?;
+            }
+            Ok(())
+        }),
+    }?;
     fs::rename(client_key.with_extension("pub"), cfg.join("key.pub"))?;
-    // The host key never changes, so the generated ssh_config can pin it.
-    let host_key = fs::read_to_string(host_key_path.with_extension("pub"))?;
-    fs::write(
-        dir.join("known_hosts"),
-        format!("{} {}\n", vm.ssh_alias(), host_key.trim()),
-    )?;
+    vm.write_known_hosts(dir)?;
     save_config(dir, config)
 }
 
@@ -381,7 +403,7 @@ fn save_config(dir: &Path, config: &Config) -> Result<()> {
     Ok(file::save(&dir.join(CONFIG), &config.text())?)
 }
 
-type Job<'a> = Box<dyn Fn() -> Result<()> + Sync + 'a>;
+type Job<'a> = &'a (dyn Fn() -> Result<()> + Sync);
 
 /// Runs `jobs` on their own threads and returns the first error.
 fn run_parallel(jobs: &[Job]) -> Result<()> {

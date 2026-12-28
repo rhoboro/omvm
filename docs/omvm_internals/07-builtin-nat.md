@@ -28,15 +28,15 @@ graph LR
     end
 
     GApp <--> GStack
-    GStack <==>|L2 frames<br/>(UnixDatagram)| Wire
+    GStack <-->|"L2 frames<br/>(UnixDatagram)"| Wire
     Wire <--> Tcp
     Wire <--> Udp
     Wire <--> Icmp
     Tcp <--> Dns
     Udp <--> Dns
-    Tcp <==>|byte stream| HSock
-    Udp <==>|datagrams| HSock
-    Icmp <==>|ICMP Echo / ERRQUEUE| HSock
+    Tcp <-->|byte stream| HSock
+    Udp <-->|datagrams| HSock
+    Icmp <-->|ICMP Echo / ERRQUEUE| HSock
 ```
 
 A user-space NAT without `root` privileges cannot open raw IP sockets (`SOCK_RAW`) on the host interface. Instead, it operates as a protocol translator between two worlds:
@@ -237,8 +237,8 @@ When `poll` reports `POLLERR` on a UDP, Ping, or connecting TCP socket, `host_er
 
 The virtual gateway (`10.0.2.2:53`) serves DNS over both UDP and TCP in three stages:
 
-1. Host `/etc/hosts` lookup (`dns/hosts.rs`):
-   Queries for `A` or `AAAA` records matching entries in the host's `/etc/hosts` are answered immediately (reloading `/etc/hosts` only when its `dev`, `ino`, or `mtime` changes).
+1. Local names (`dns/hosts.rs`):
+   `host.omvm.internal` resolves to the gateway address. Queries for `A` or `AAAA` records matching entries in the host's `/etc/hosts` are answered immediately (reloading `/etc/hosts` only when its `dev`, `ino`, or `mtime` changes).
 2. In-memory TTL cache for UDP (`dns/cache.rs`):
    Responses from upstream resolvers are cached until their minimum record TTL expires (including CNAME chains and negative NODATA/NXDOMAIN responses with SOA records). Subsequent queries are answered in ~33 µs with decremented TTLs.
 3. Upstream resolution and macOS `mDNSResponder` integration (`dns/system.rs`):

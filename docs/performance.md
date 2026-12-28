@@ -19,24 +19,53 @@ This page records how omvm was made fast: what was adopted, its trade-offs, and 
 
 | Command | Median (ms) | Min (ms) | Max (ms) |
 | --- | ---: | ---: | ---: |
-| `omvm ssh` | 42 | 36 | 49 |
-| `omvm ssh` to a stopped VM (starts it) | 176 | 168 | 182 |
-| `omvm run` | 41 | 35 | 46 |
-| `omvm exec NAME -- omvm-action id` (first host action) | 136 | 132 | 181 |
-| `omvm exec NAME -- omvm-action id` (second host action) | 49 | 42 | 58 |
-| `omvm cp` 256 MiB host to VM | 588 | 546 | 684 |
-| `omvm cp` 256 MiB VM to host | 374 | 368 | 380 |
+| `omvm ssh` | 41 | 35 | 48 |
+| `omvm ssh` to a stopped VM (starts it) | 169 | 162 | 175 |
+| `omvm run` | 39 | 34 | 45 |
+| `omvm exec NAME -- omvm-action id` (first host action) | 134 | 128 | 351 |
+| `omvm exec NAME -- omvm-action id` (second host action) | 48 | 38 | 57 |
+| `omvm cp` 256 MiB host to VM | 610 | 554 | 661 |
+| `omvm cp` 256 MiB VM to host | 373 | 362 | 380 |
 | `omvm list` | 3 | 3 | 3 |
-| `omvm stop` after use | 124 | 67 | 135 |
-| `omvm stop` 1 s after `omvm start` | 56 | 49 | 122 |
-| `omvm start` | 121 | 117 | 126 |
-| `omvm create --image` | 142 | 140 | 182 |
-| `omvm delete -f` | 13 | 6 | 22 |
-| `omvm image create` | 83 | 59 | 112 |
-| `omvm create --no-image` | 124 | 120 | 137 |
-| `omvm stop` (minimal) | 11 | 10 | 15 |
-| `omvm start` (minimal) | 109 | 108 | 111 |
-| `omvm image delete` | 14 | 14 | 31 |
+| `omvm stop` after use | 130 | 74 | 139 |
+| `omvm stop` 1 s after `omvm start` | 59 | 51 | 129 |
+| `omvm start` | 119 | 117 | 123 |
+| `omvm create --image` | 148 | 142 | 189 |
+| `omvm delete -f` | 20 | 19 | 32 |
+| `omvm image create` | 97 | 71 | 116 |
+| `omvm create --no-image` | 124 | 120 | 158 |
+| `omvm stop` (minimal) | 14 | 10 | 15 |
+| `omvm start` (minimal) | 111 | 110 | 112 |
+| `omvm delete -f` (minimal) | 6 | 6 | 7 |
+| `omvm image delete` | 14 | 13 | 16 |
+
+## v0.6.0
+
+### Figures
+
+Up to v0.5.0, the `omvm delete -f` row combined the VM with Docker and the minimal VM.
+
+| Command | Median (ms) | Min (ms) | Max (ms) |
+| --- | ---: | ---: | ---: |
+| `omvm ssh` | 41 | 35 | 48 |
+| `omvm ssh` to a stopped VM (starts it) | 169 | 162 | 175 |
+| `omvm run` | 39 | 34 | 45 |
+| `omvm exec NAME -- omvm-action id` (first host action) | 134 | 128 | 351 |
+| `omvm exec NAME -- omvm-action id` (second host action) | 48 | 38 | 57 |
+| `omvm cp` 256 MiB host to VM | 610 | 554 | 661 |
+| `omvm cp` 256 MiB VM to host | 373 | 362 | 380 |
+| `omvm list` | 3 | 3 | 3 |
+| `omvm stop` after use | 130 | 74 | 139 |
+| `omvm stop` 1 s after `omvm start` | 59 | 51 | 129 |
+| `omvm start` | 119 | 117 | 123 |
+| `omvm create --image` | 148 | 142 | 189 |
+| `omvm delete -f` | 20 | 19 | 32 |
+| `omvm image create` | 97 | 71 | 116 |
+| `omvm create --no-image` | 124 | 120 | 158 |
+| `omvm stop` (minimal) | 14 | 10 | 15 |
+| `omvm start` (minimal) | 111 | 110 | 112 |
+| `omvm delete -f` (minimal) | 6 | 6 | 7 |
+| `omvm image delete` | 14 | 13 | 16 |
 
 ## v0.5.0
 

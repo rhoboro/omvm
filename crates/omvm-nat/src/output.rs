@@ -204,14 +204,8 @@ mod tests {
             out.batch_ack(
                 flow,
                 Reply {
-                    seq: 1,
-                    ack,
-                    flags: ACK,
                     window: 65535,
-                    mss: None,
-                    window_scale: None,
-                    urgent: 0,
-                    payload: &[],
+                    ..crate::tests::segment(1, ack, ACK, &[])
                 },
                 true,
             );

@@ -169,7 +169,7 @@ fn launch(vm: &Vm, lease: &WorkerLease, rescue: bool, config_dir: &Path) -> Resu
     } else {
         file::remove_if_exists(&vm.rescue())?;
     }
-    ssh::write_config(vm, config_dir)?;
+    ssh::write_config(vm, &vm.dir(), config_dir)?;
     let fd = lease.prepare_worker_fd()?;
     let log_file = File::create(vm.console_log())?;
     let (executable, binary) = binary::link_executable(vm)?;
@@ -204,7 +204,7 @@ Once spawned, `wait_for_ssh` waits for the guest's `sshd` greeting (`"SSH-"`) on
 #[derive(Default)]
 struct Probe {
     stream: Option<UnixStream>,
-    received: Vec<u8>,
+    matched: usize,
 }
 
 impl Probe {
@@ -214,36 +214,32 @@ impl Probe {
         greeting: &[u8; N],
         timeout: Duration,
     ) -> bool {
+        use io::ErrorKind::{TimedOut, WouldBlock};
         if self.stream.is_none() {
             self.stream = UnixStream::connect(socket).ok();
-            self.received.clear();
+            self.matched = 0;
         }
         let Some(mut stream) = self.stream.as_ref() else {
             return false;
         };
+        let remaining = &greeting[self.matched..];
         let mut buf = [0; N];
         let read = sys::set_read_timeout(stream, timeout)
-            .and_then(|()| stream.read(&mut buf[..N - self.received.len()]));
-        let open = match read {
-            Ok(0) => false,
-            Ok(n) => {
-                self.received.extend_from_slice(&buf[..n]);
-                greeting.starts_with(&self.received)
+            .and_then(|()| stream.read(&mut buf[..remaining.len()]));
+        match read {
+            Ok(n) if n > 0 && remaining.starts_with(&buf[..n]) => {
+                self.matched += n;
+                return self.matched == N;
             }
-            Err(e) => matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ),
-        };
-        if !open {
-            self.stream = None;
+            Err(e) if matches!(e.kind(), WouldBlock | TimedOut) => {}
+            _ => self.stream = None,
         }
-        open && self.received == greeting
+        false
     }
 }
 ```
 
-Notice that when `stream.read` times out after `PROBE_TIMEOUT` (200 ms), `open` evaluates to `true`, so `self.stream` is kept open across polling iterations. As we saw in Chapter 3, the guest's `socat` SSH relay forks a process for each incoming connection that retries `127.0.0.1:22` every 1 ms. Keeping a single connection open from the host ensures only one retrying `socat` child runs inside the guest, preventing connection storms from starving a 1-vCPU guest during boot.
+Notice that when `stream.read` times out after `PROBE_TIMEOUT` (200 ms), `self.stream` is kept open across polling iterations. As we saw in Chapter 3, the guest's `socat` SSH relay forks a process for each incoming connection that retries `127.0.0.1:22` every 1 ms. Keeping a single connection open from the host ensures only one retrying `socat` child runs inside the guest, preventing connection storms from starving a 1-vCPU guest during boot.
 
 ### Handing Off to the Provisioning Lock (`claim_provision`)
 

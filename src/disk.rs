@@ -204,6 +204,51 @@ pub fn clone(from: &Path, to: &Path) -> Result<()> {
     check_command(copy.arg(from).arg(to))
 }
 
+/// Frees the blocks of zeros in `path`. APFS allocates small holes that a write past the
+/// end of a file leaves, as tar does when it extracts a sparse file.
+#[cfg(target_os = "macos")]
+pub fn punch_zeros(path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    static ZEROS: [u8; 4096] = [0; 4096];
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let fd = file.as_raw_fd();
+    let punch = |start, end| {
+        let hole = libc::fpunchhole_t {
+            fp_flags: 0,
+            reserved: 0,
+            fp_offset: start,
+            fp_length: end - start,
+        };
+        // SAFETY: `file` keeps the descriptor open, and F_PUNCHHOLE only reads `hole`.
+        if start < end && unsafe { libc::fcntl(fd, libc::F_PUNCHHOLE, &hole) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    let mut buffer = vec![0; 1 << 20];
+    let mut offset = 0;
+    loop {
+        // SAFETY: `file` keeps the descriptor open.
+        offset = unsafe { libc::lseek(fd, offset, libc::SEEK_DATA) };
+        if offset < 0 {
+            return Ok(());
+        }
+        let read = file.read_at(&mut buffer, offset as u64)?;
+        let mut zeros = offset;
+        for block in buffer[..read].chunks(ZEROS.len()) {
+            let end = offset + ZEROS.len() as libc::off_t;
+            // Also keeps a block that was read only in part.
+            if block != ZEROS {
+                punch(zeros, offset)?;
+                zeros = end;
+            }
+            offset = end;
+        }
+        punch(zeros, offset)?;
+    }
+}
+
 fn e2fs_command(program: &str) -> Command {
     let mut cmd = Command::new(program);
     if cfg!(target_os = "macos") {

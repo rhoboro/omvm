@@ -8,7 +8,7 @@ This final chapter covers the user-facing CLI parser and shell completion genera
 
 ### Type-Safe Option Parsing (`src/args.rs`)
 
-`SharedFlags::parse` reads the options shared by `create` and `update`. It delegates command-specific options to `CreateOptions::parse` (e.g. `--image`) or `UpdateOptions::parse` (e.g. `--remove-port`).
+`VmFlags::parse` reads the options of both `create` and `update`. Its `Command` argument decides which command-specific options it accepts, such as `--image` or `--remove-port`. `CreateOptions::parse` then fills in the defaults for `create`.
 
 ```rust
 // src/args.rs
@@ -62,20 +62,21 @@ pub fn canonical(option: &str) -> &str {
 
 /// The placeholder after `option` in USAGE, if it takes a value.
 pub fn value_label(option: &str) -> Option<&'static str> {
-    USAGE.iter().find_map(|text| {
-        let words: Vec<_> = text.split_whitespace().collect();
-        words.windows(2).find_map(|pair| {
-            let [opt, label] = [pair[0], pair[1]];
-            if option_name(opt) != option || !label.starts_with(|c: char| c.is_ascii_uppercase()) {
-                return None;
-            }
-            let label = label.strip_suffix("...").unwrap_or(label);
-            if opt.starts_with('[') {
-                return label.strip_suffix(']').or(Some(label));
-            }
-            Some(label)
-        })
-    })
+    if !option.starts_with('-') {
+        return None;
+    }
+    let mut pairs = USAGE.iter().flat_map(|text| {
+        let words = text.split_whitespace();
+        words.clone().zip(words.skip(1))
+    });
+    let (opt, label) = pairs.find(|(opt, label)| {
+        option_name(opt) == option && label.starts_with(|c: char| c.is_ascii_uppercase())
+    })?;
+    let label = label.strip_suffix("...").unwrap_or(label);
+    if opt.starts_with('[') {
+        return label.strip_suffix(']').or(Some(label));
+    }
+    Some(label)
 }
 ```
 
@@ -89,9 +90,8 @@ pub fn value_label(option: &str) -> Option<&'static str> {
 
 ```rust
 // src/commands.rs
-pub fn update(state: &Path, name: &str, options: &UpdateOptions) -> Result<()> {
-    let guard = lock::lifecycle(state, name)?;
-    let vm = Vm::load(state, name)?;
+pub fn update(state: &Path, name: &str, options: &VmFlags) -> Result<()> {
+    let (vm, guard) = locked_vm(state, name)?;
     if vm.running()? {
         return Err(err("stop the VM before updating it"));
     }
@@ -161,7 +161,7 @@ Without `-f`, `omvm delete --all` must refuse to delete anything if any VM is ru
 // src/commands.rs
 pub fn delete_all(state: &Path, force: bool) -> Result<()> {
     // Hold every lock, so that no VM starts after the check.
-    let vms = lock_each(state)?.collect::<Result<Vec<_>>>()?;
+    let vms = lock_all(state)?;
     if !force {
         let mut running = vec![];
         for (vm, _) in &vms {
@@ -204,7 +204,7 @@ pub fn delete_all(state: &Path, force: bool) -> Result<()> {
 }
 ```
 
-`lock_each` acquires the lifecycle lock for every VM in sorted name order before checking `vm.running()`, ensuring no VM can start between the check and the deletion. With `-f`, VMs are stopped in parallel (`parallel_stops()` = half the host's CPU count), removed in order, and their network changes are folded via `.reduce(Change::then)` into a single `Change` synced once after all lifecycle locks are dropped.
+`lock_all` acquires the lifecycle lock for every VM in sorted name order before checking `vm.running()`, ensuring no VM can start between the check and the deletion. With `-f`, VMs are stopped in parallel (`parallel_stops()` = half the host's CPU count), removed in order, and their network changes are folded via `.reduce(Change::then)` into a single `Change` synced once after all lifecycle locks are dropped.
 
 ## 10.3 Absorbing Linux and macOS Syscall Differences (`src/sys.rs`)
 

@@ -2,17 +2,20 @@
 mod display;
 mod remote;
 
-use crate::args::{CreateOptions, ImageChoice, ImageCommand, NetworkCommand, UpdateOptions};
+use crate::args::{CreateOptions, ImageChoice, ImageCommand, NetworkCommand, VmFlags};
 use crate::config::Config;
 use crate::disk::Disk;
 use crate::network::{self, Change, Networks};
 use crate::vm::{self, Base, NewVm, Vm};
 use crate::vmm::{self, NatSubnet};
-use crate::{Result, atomic_dir, base, err, guest_script, image, lifecycle, lock, parallel, ssh};
+use crate::{
+    Result, atomic_dir, base, err, guest_script, image, lifecycle, lock, parallel, ssh, transfer,
+};
 pub use display::list;
 pub use remote::{copy, exec, proxy, run, ssh, stats};
 use std::error::Error;
 use std::path::Path;
+use std::process::Stdio;
 
 /// Builds the base, or rebuilds it with current packages.
 pub fn init(state: &Path) -> Result<()> {
@@ -99,9 +102,14 @@ fn join(vm: &Vm, nets: &[String]) -> Result<Option<Change>> {
     Ok((change.after.members != change.before.members).then_some(change))
 }
 
-pub fn start(config_dir: &Path, state: &Path, name: &str, rescue: bool) -> Result<()> {
+/// Load after locking: the VM may be deleted or replaced while we wait.
+fn locked_vm(state: &Path, name: &str) -> Result<(Vm, lock::LifecycleGuard)> {
     let guard = lock::lifecycle(state, name)?;
-    let vm = Vm::load(state, name)?;
+    Ok((Vm::load(state, name)?, guard))
+}
+
+pub fn start(config_dir: &Path, state: &Path, name: &str, rescue: bool) -> Result<()> {
+    let (vm, guard) = locked_vm(state, name)?;
     // Report a broken configuration here rather than in the worker log.
     vm.config()?;
     let init = guest_script::init(config_dir)?;
@@ -128,15 +136,15 @@ fn start_and_claim<'a>(
 }
 
 pub fn stop(state: &Path, name: &str, force: bool) -> Result<()> {
-    let guard = lock::lifecycle(state, name)?;
-    lifecycle::stop(&Vm::load(state, name)?, force, &guard)
+    let (vm, guard) = locked_vm(state, name)?;
+    lifecycle::stop(&vm, force, &guard)
 }
 
 /// Stops every running VM, a few at a time, and prints each name.
 /// A VM that fails to stop does not keep the others running.
 pub fn stop_all(state: &Path, force: bool) -> Result<()> {
-    let results = parallel::map(&vm::list(state)?, parallel_stops(), |vm| {
-        stop_if_running(state, vm.name(), force).map_err(|e| format!("{} ({e})", vm.name()))
+    let results = parallel::map(&vm::names(state)?, parallel_stops(), |name| {
+        stop_if_running(state, name, force).map_err(|e| format!("{name} ({e})"))
     });
     failed(
         "could not stop",
@@ -172,9 +180,8 @@ fn failed(message: &str, failures: impl IntoIterator<Item = String>) -> Result<(
     Err(err(format!("{message}: {}", failures.join(", "))))
 }
 
-pub fn update(state: &Path, name: &str, options: &UpdateOptions) -> Result<()> {
-    let guard = lock::lifecycle(state, name)?;
-    let vm = Vm::load(state, name)?;
+pub fn update(state: &Path, name: &str, options: &VmFlags) -> Result<()> {
+    let (vm, guard) = locked_vm(state, name)?;
     if vm.running()? {
         return Err(err("stop the VM before updating it"));
     }
@@ -201,7 +208,7 @@ pub fn update(state: &Path, name: &str, options: &UpdateOptions) -> Result<()> {
 /// report the disk resizes already committed.
 fn apply_update(
     vm: &Vm,
-    options: &UpdateOptions,
+    options: &VmFlags,
     changed: Option<&Config>,
     guard: &lock::LifecycleGuard,
 ) -> Result<Option<Change>> {
@@ -286,9 +293,20 @@ pub fn image(state: &Path, command: ImageCommand) -> Result<()> {
     }
 }
 
-pub fn delete(state: &Path, name: &str, force: bool) -> Result<()> {
+pub fn export(state: &Path, name: &str) -> Result<()> {
+    let (vm, guard) = locked_vm(state, name)?;
+    transfer::export(&vm, Stdio::inherit(), &guard)
+}
+
+pub fn import(config_dir: &Path, state: &Path, name: &str) -> Result<()> {
     let guard = lock::lifecycle(state, name)?;
-    let vm = Vm::load(state, name)?;
+    let new_vm = NewVm::new(state, name, &guard)?;
+    let shared = lock::state(state)?;
+    transfer::import(new_vm, Stdio::inherit(), config_dir, &shared)
+}
+
+pub fn delete(state: &Path, name: &str, force: bool) -> Result<()> {
+    let (vm, guard) = locked_vm(state, name)?;
     release(&vm, force, &guard)?;
     let change = remove(&vm)?;
     drop(guard);
@@ -300,7 +318,7 @@ pub fn delete(state: &Path, name: &str, force: bool) -> Result<()> {
 /// running. A VM that fails to stop or to be deleted does not keep the others.
 pub fn delete_all(state: &Path, force: bool) -> Result<()> {
     // Hold every lock, so that no VM starts after the check.
-    let vms = lock_each(state)?.collect::<Result<Vec<_>>>()?;
+    let vms = lock_all(state)?;
     if !force {
         let mut running = vec![];
         for (vm, _) in &vms {
@@ -368,15 +386,17 @@ fn remove(vm: &Vm) -> Result<Option<Change>> {
     Ok(change)
 }
 
-/// Locks each VM as it is reached, skipping VMs deleted meanwhile. The name order
+/// Locks all VMs, skipping VMs deleted meanwhile. The name order
 /// prevents deadlocks between callers that hold several locks.
-fn lock_each(state: &Path) -> Result<impl Iterator<Item = Result<(Vm, lock::LifecycleGuard)>>> {
-    Ok(vm::list(state)?
-        .into_iter()
-        .filter_map(move |vm| match lock::lifecycle(state, vm.name()) {
-            Ok(guard) => Vm::load(state, vm.name()).ok().map(|vm| Ok((vm, guard))),
-            Err(e) => Some(Err(e)),
-        }))
+fn lock_all(state: &Path) -> Result<Vec<(Vm, lock::LifecycleGuard)>> {
+    let mut vms = Vec::new();
+    for name in vm::names(state)? {
+        let guard = lock::lifecycle(state, &name)?;
+        if let Ok(vm) = Vm::load(state, &name) {
+            vms.push((vm, guard));
+        }
+    }
+    Ok(vms)
 }
 
 fn print_started(vm: &Vm) {

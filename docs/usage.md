@@ -69,6 +69,18 @@ omvm image create myvm default
 omvm create myvm2 --ssh-agent --actions -p 8081:8080
 ```
 
+### Move a VM to another host
+
+```bash
+omvm stop myvm
+# Send it directly over SSH
+omvm export myvm | ssh other-host omvm import myvm
+
+# Or save it to a file, and import it on the other host
+omvm export myvm > myvm.tar.gz
+omvm import myvm < myvm.tar.gz
+```
+
 ### Clean up a VM
 
 ```bash
@@ -109,6 +121,8 @@ Run `omvm --help` for the options.
 | `image list` | Lists images |
 | `image delete (IMAGE \| --all)` | Deletes an image |
 | `delete (NAME \| --all)` | Deletes a VM. A running VM needs `-f` |
+| `export NAME` | Writes a stopped VM to stdout as tar.gz |
+| `import NAME` | Creates a VM from tar.gz on stdin, without starting it |
 | `network create NAME` | Creates a private network |
 | `network list` | Lists networks and their subnets |
 | `network inspect NAME` | Shows a network's VMs, addresses, and states |
@@ -128,11 +142,13 @@ omvm exec dev -it -- vim notes.txt
 
 `stop --all` and `delete --all` stop VMs in parallel, up to half the host's CPU count at a time. A VM that fails is reported, and the others are still stopped or deleted.
 
+`export` includes the disks, settings, and SSH keys, but not the VM's private networks; join them with `omvm update NAME --network NET`. The importing host needs the same CPU architecture; macOS and Linux can be mixed.
+
 ## Creating and updating VMs
 
-`create` enables NAT by default. Use `--no-nat` to create a VM without external networking, or `--nat` to enable it explicitly. The setting is saved per VM and shown in the `NAT` column of `omvm list`; change it with `omvm update NAME --nat` or `--no-nat` while the VM is stopped. Use `-p HOST:GUEST` for TCP or `-p HOST:GUEST/udp` for UDP. See [port forwarding](network.md#port-forwarding). SSH goes over vsock and works either way.
+`create` enables NAT by default. Use `--no-nat` to create a VM without external networking, or `--nat` to enable it explicitly. The setting is saved per VM and shown in the `NAT` column of `omvm list`; change it with `omvm update NAME --nat` or `--no-nat` while the VM is stopped. Use `-p HOST:GUEST` for TCP or `-p HOST:GUEST/udp` for UDP. See [port forwarding](network.md#port-forwarding). Use [`--host-port PORT`](network.md#host-ports) to let the guest reach the host's `127.0.0.1:PORT`. SSH goes over vsock and works either way.
 
-NAT cannot be disabled while the VM has persistent port mappings. `--no-nat` fails if mappings remain; combine it with `--remove-port` options to remove them in the same update. SSH-based forwarding is unchanged. Private networks are independent of NAT.
+NAT cannot be disabled while the VM has persistent port mappings or host ports. `--no-nat` fails if any remain; combine it with `--remove-port` and `--remove-host-port` options to remove them in the same update. SSH-based forwarding is unchanged. Private networks are independent of NAT.
 
 `create` defaults to 1 vCPU, 1 GiB of memory, a 10 GiB `--disk` (`/storage`, for Docker), and a 20 GiB `--overlay` (the writable layer of the root filesystem, including the home directory).
 
@@ -171,7 +187,7 @@ The guest's sshd does not listen on these networks. See [network.md](network.md#
 
 `create` generates an SSH key for each VM and sets up login as the `ubuntu` user. `ubuntu` can use `sudo` without a password.
 
-A VM with `--ssh-agent` signs with the host's SSH agent (`SSH_AUTH_SOCK`) inside the guest. Any guest process can request signatures from every key in the agent.
+A VM with `--ssh-agent` signs with the host's SSH agent (`SSH_AUTH_SOCK`) inside the guest. Any guest process can list the agent's keys and request signatures from every one of them. Other requests, such as adding or removing keys, are refused.
 
 The setting is saved per VM and shown in the `SSH-AGENT` column of `omvm list`. Change it with `omvm update myvm --ssh-agent` or `--no-ssh-agent`. With the setting on, starting the VM, except with `--rescue`, fails if `ssh-add -L` lists no keys.
 

@@ -23,6 +23,22 @@ pub(super) fn reset_sigchld() -> io::Result<()> {
     Ok(())
 }
 
+/// The worker blocks SIGTERM (see `vmm::stop_on_term`), and children inherit the mask.
+fn unblock_sigterm() -> io::Result<()> {
+    // SAFETY: sigemptyset and sigaddset initialize the set before it is read, and the old
+    // mask is not requested.
+    let rc = unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut())
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    Ok(())
+}
+
 /// libkrun can leave non-CLOEXEC VM disks and sockets in the worker. Close any
 /// inherited descriptors here, before starting threads or launching the script.
 fn close_inherited_fds() -> io::Result<()> {
@@ -79,6 +95,7 @@ pub fn run(input_len: usize, timeout: u32, path: &Path, args: Vec<OsString>) -> 
     }
 
     reset_sigchld()?;
+    unblock_sigterm()?;
     let (finished, notify) = UnixStream::pair()?;
     let mut command = Command::new(path);
     command

@@ -56,15 +56,10 @@ while read -r k v _; do
     esac
 done </proc/self/status
 
-field() { printf '%s\0' "$1"; }
 # A context variable $1, sent only if its value $2 is set.
-context() { [ -z "$2" ] || field "$1=$2"; }
+context() { [ -z "$2" ] || printf '%s\0' "$1=$2"; }
 request() {
-    field "$REQUEST_VERSION"
-    field "$token"
-    field "$name"
-    field "$#"
-    for arg; do field "$arg"; done
+    printf '%s\0' "$REQUEST_VERSION" "$token" "$name" "$#" "$@"
     context OMVM_PWD "$PWD"
     context OMVM_UID "$uid"
     context OMVM_GID "$gid"
@@ -80,8 +75,7 @@ request() {
             context OMVM_GIT_REMOTE_URL "$url"
         fi
     fi
-    printf '\0'
-    field "$input_len"
+    printf '\0%s\0' "$input_len"
 }
 
 # Runs this script as $1 (send, status or cancel) on a new connection. With nofork, socat becomes the script, so

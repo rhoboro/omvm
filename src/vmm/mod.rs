@@ -16,6 +16,7 @@
 //!
 //! `lifecycle::stop` asks the guest to power off over `ctl.sock` and, as a last resort,
 //! kills the worker that holds the lease. `SIGTERM` to the worker makes the same request.
+mod agent;
 mod lan;
 mod nat;
 
@@ -45,7 +46,7 @@ use std::time::Duration;
 
 /// Jumbo MTU reduces the per-frame cost on the NAT and private networks.
 const MTU: u16 = 65520;
-/// Guest vsock port forwarded to the host's `SSH_AUTH_SOCK`.
+/// Guest vsock port relayed to the host's `SSH_AUTH_SOCK` by [`agent`].
 const AGENT_PORT: u32 = 6001;
 /// Guest vsock port bridged to sshd by /omvm-init.
 const SSH_PORT: u32 = 22;
@@ -98,7 +99,7 @@ pub fn worker(dir: &Path, lease: RawFd, config_dir: &Path) -> Result<()> {
         Some(file)
     });
     let vm = Vm::load_dir(dir)?;
-    stop_on_term(vm.control_socket())?;
+    stop_on_term(vm.ssh_socket(), vm.control_socket())?;
     run(&vm, config_dir)
 }
 
@@ -106,9 +107,10 @@ pub fn worker(dir: &Path, lease: RawFd, config_dir: &Path) -> Result<()> {
 /// cache before powering off. On macOS, `loginwindow` sends it to a worker started over
 /// an app's SSH connection when the app quits while it is off under App Background
 /// Activity, and logout and shutdown send it too. Exits at once, as `SIGTERM` would,
-/// if the guest does not accept the request, such as while it boots. Call before
-/// starting any thread: each inherits the blocked `SIGTERM`.
-fn stop_on_term(control: PathBuf) -> Result<()> {
+/// if the guest does not accept the request, such as while it boots. Removes `ssh` first,
+/// so that new connections wait for the next start. Call before starting any thread: each
+/// inherits the blocked `SIGTERM`.
+fn stop_on_term(ssh: PathBuf, control: PathBuf) -> Result<()> {
     // SAFETY: sigemptyset and sigaddset initialize the set before it is read.
     let set = unsafe {
         let mut set = std::mem::zeroed();
@@ -127,6 +129,7 @@ fn stop_on_term(control: PathBuf) -> Result<()> {
             let mut signal = 0;
             // SAFETY: the set is initialized and signal is a valid out pointer.
             unsafe { libc::sigwait(&set, &mut signal) };
+            let _ = fs::remove_file(&ssh);
             if !request_stop(&control) {
                 // SAFETY: _exit skips the exit handlers, which libkrun's threads may race.
                 unsafe { libc::_exit(128 + libc::SIGTERM) };
@@ -157,7 +160,7 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
     let actions = config.actions && !rescue;
     // Bind NAT ports in parallel with libkrun setup.
     let nat = subnet
-        .map(|subnet| nat::launch(&vm.dir(), &config.ports, subnet))
+        .map(|subnet| nat::launch(&vm.dir(), &config, subnet))
         .transpose()?;
 
     let ctx = Context::new()?;
@@ -191,8 +194,9 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
     ctx.map_vsock_port(CONTROL_PORT, &vm.control_socket(), true)?;
     ctx.map_vsock_port(FREEZE_PORT, &vm.freeze_socket(), true)?;
 
-    if let Some(socket) = agent_socket {
-        ctx.map_vsock_port(AGENT_PORT, &socket, false)?;
+    if let Some(host) = agent_socket {
+        agent::serve(&vm.agent_socket(), host)?;
+        ctx.map_vsock_port(AGENT_PORT, &vm.agent_socket(), false)?;
     }
     if actions {
         ctx.map_vsock_port(ACTION_PORT, &vm.action_socket(), false)?;
@@ -255,7 +259,7 @@ fn boot_variables(
 /// Entry point of `omvm __build`: runs guest/omvm-build to fill the base disk in `dir`.
 pub fn builder(dir: &Path) -> Result<()> {
     let subnet = NatSubnet::from_env()?;
-    let nat = nat::launch(dir, &[], subnet)?;
+    let nat = nat::launch(dir, &crate::config::Config::default(), subnet)?;
     let ctx = Context::new()?;
     ctx.set_resources(2, 1024)?;
     set_root(&ctx, dir, guest::BUILD, build_variables(subnet))?;

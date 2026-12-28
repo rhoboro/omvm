@@ -33,14 +33,8 @@ fn tcp_round_trip() {
         src,
         dst,
         Reply {
-            seq: 11,
-            ack: 22,
-            flags: 0x12,
-            window: 4096,
             mss: Some(1460),
-            window_scale: None,
-            urgent: 0,
-            payload: b"hello",
+            ..crate::tests::segment(11, 22, 0x12, b"hello")
         },
         &mut frame,
     ));
@@ -66,14 +60,9 @@ fn tcp_window_scale_option_round_trip() {
         src,
         dst,
         Reply {
-            seq: 1,
-            ack: 2,
-            flags: 0x12,
-            window: 4096,
             mss: Some(1460),
             window_scale: Some(2),
-            urgent: 0,
-            payload: &[],
+            ..crate::tests::segment(1, 2, 0x12, &[])
         },
         &mut packet,
     ));

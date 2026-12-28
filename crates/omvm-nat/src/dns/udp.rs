@@ -3,8 +3,7 @@
 use super::{cache::DnsCache, hosts, wire};
 use std::{
     collections::HashMap,
-    io,
-    net::{SocketAddr, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
     os::fd::{AsRawFd, RawFd},
     time::{Duration, Instant},
 };
@@ -15,8 +14,8 @@ pub(crate) const MAX_DNS_UDP_FDS: usize = 32;
 const RESOLVER_TIMEOUT: Duration =
     Duration::from_secs(if cfg!(target_os = "macos") { 5 } else { 1 });
 
-#[derive(Default)]
 pub(crate) struct DnsUdp {
+    gateway: Ipv4Addr,
     queries: HashMap<u32, Query>,
     cache: DnsCache,
 }
@@ -30,17 +29,16 @@ struct Query {
 }
 
 impl DnsUdp {
-    /// Returns an answer from /etc/hosts or the cache, or forwards the query.
-    pub(crate) fn submit(
-        &mut self,
-        source_port: u16,
-        bytes: &[u8],
-        now: Instant,
-    ) -> Option<Vec<u8>> {
-        self.submit_with_resolvers(source_port, bytes, now, super::resolvers)
+    pub(crate) fn new(gateway: Ipv4Addr) -> Self {
+        Self {
+            gateway,
+            queries: HashMap::new(),
+            cache: DnsCache::default(),
+        }
     }
 
-    fn submit_with_resolvers(
+    /// Returns an answer from /etc/hosts or the cache, or forwards the query.
+    pub(crate) fn submit(
         &mut self,
         source_port: u16,
         bytes: &[u8],
@@ -48,7 +46,7 @@ impl DnsUdp {
         resolvers: impl FnOnce() -> Vec<SocketAddr>,
     ) -> Option<Vec<u8>> {
         let question = wire::question(bytes)?;
-        if let Some(response) = hosts::answer(question) {
+        if let Some(response) = hosts::answer(question, self.gateway) {
             return Some(response);
         }
         if let Some(response) = self.cache.get(bytes, question.len(), now) {
@@ -118,22 +116,17 @@ impl DnsUdp {
 
 fn open_next(resolvers: &mut impl Iterator<Item = SocketAddr>, bytes: &[u8]) -> Option<UdpSocket> {
     resolvers.find_map(|resolver| {
-        let socket = open_udp(resolver).ok()?;
+        let local = if resolver.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = UdpSocket::bind(local).ok()?;
+        crate::sys::prepare_udp(&socket).ok()?;
+        socket.connect(resolver).ok()?;
         socket.send(bytes).ok()?;
         Some(socket)
     })
-}
-
-fn open_udp(target: SocketAddr) -> io::Result<UdpSocket> {
-    let local = if target.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let socket = UdpSocket::bind(local)?;
-    crate::sys::prepare_udp(&socket)?;
-    socket.connect(target)?;
-    Ok(socket)
 }
 
 fn retry(query: &mut Query, now: Instant) -> bool {
@@ -150,7 +143,6 @@ mod tests {
     use super::{DnsUdp, RESOLVER_TIMEOUT};
     use std::{
         net::{Ipv4Addr, SocketAddr, UdpSocket},
-        thread,
         time::{Duration, Instant},
     };
 
@@ -160,90 +152,56 @@ mod tests {
         bytes
     }
 
-    fn answer(mut bytes: Vec<u8>) -> Vec<u8> {
-        bytes[2] |= 0x80;
-        bytes
+    fn resolver() -> (UdpSocket, SocketAddr) {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let addr = socket.local_addr().unwrap();
+        (socket, addr)
     }
 
-    fn local_addr(socket: &UdpSocket) -> SocketAddr {
-        socket.local_addr().unwrap()
+    fn check_response(relay: &mut DnsUdp, resolver: UdpSocket, port: u16, now: Instant) {
+        let mut buffer = [0; 65535];
+        let (length, peer) = resolver.recv_from(&mut buffer).unwrap();
+        assert_eq!(&buffer[..length], query());
+        let mut response = buffer[..length].to_vec();
+        response[2] |= 0x80;
+        resolver.send_to(&response, peer).unwrap();
+
+        let (key, fd) = relay.sockets().next().unwrap();
+        crate::tests::wait_readable(fd);
+        let (guest, length) = relay.ready(key, now, &mut buffer).unwrap();
+        assert_eq!(guest, port);
+        assert_eq!(&buffer[..length], response);
+        assert_eq!(relay.deadline(), None);
     }
 
     #[test]
     fn submits_once_for_identical_retransmit_and_delivers_response() {
-        let resolver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        resolver
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let address = local_addr(&resolver);
-        let responder = thread::spawn(move || {
-            let mut buf = [0; 512];
-            let (length, peer) = resolver.recv_from(&mut buf).unwrap();
-            resolver
-                .send_to(&answer(buf[..length].to_vec()), peer)
-                .unwrap();
-        });
-
+        let (resolver, address) = resolver();
         let now = Instant::now();
         let request = query();
-        let mut relay = DnsUdp::default();
-        relay.submit_with_resolvers(53000, &request, now, || vec![address]);
-        relay.submit_with_resolvers(53000, &request, now + RESOLVER_TIMEOUT, || vec![address]);
+        let mut relay = DnsUdp::new(Ipv4Addr::new(10, 0, 2, 2));
+        relay.submit(53000, &request, now, || vec![address]);
+        relay.submit(53000, &request, now + RESOLVER_TIMEOUT, || vec![address]);
         assert_eq!(relay.sockets().count(), 1);
 
-        let (key, _) = relay.sockets().next().unwrap();
-        let mut buffer = [0; 65535];
-        let result = (0..100).find_map(|_| {
-            let result = relay.ready(key, now, &mut buffer);
-            if result.is_none() {
-                thread::sleep(Duration::from_millis(2));
-            }
-            result
-        });
-        let (port, length) = result.unwrap();
-        assert_eq!(port, 53000);
-        assert_eq!(&buffer[..length], answer(request).as_slice());
-        assert_eq!(relay.deadline(), None);
-        responder.join().unwrap();
+        check_response(&mut relay, resolver, 53000, now);
     }
 
     #[test]
     fn timeout_falls_back_and_returns_actual_secondary_response() {
-        let dead_primary = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let primary_addr = local_addr(&dead_primary);
+        let (dead_primary, primary_addr) = resolver();
         drop(dead_primary);
-
-        let secondary = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        secondary
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let secondary_addr = local_addr(&secondary);
-        let responder = thread::spawn(move || {
-            let mut buf = [0; 512];
-            let (length, peer) = secondary.recv_from(&mut buf).unwrap();
-            let response = answer(buf[..length].to_vec());
-            secondary.send_to(&response, peer).unwrap();
-            response
-        });
-
+        let (secondary, secondary_addr) = resolver();
         let now = Instant::now();
         let request = query();
-        let mut relay = DnsUdp::default();
-        relay.submit_with_resolvers(53001, &request, now, || vec![primary_addr, secondary_addr]);
+        let mut relay = DnsUdp::new(Ipv4Addr::new(10, 0, 2, 2));
+        relay.submit(53001, &request, now, || vec![primary_addr, secondary_addr]);
         let (key, _) = relay.sockets().next().unwrap();
         relay.tick(now + RESOLVER_TIMEOUT);
-
-        let mut buffer = [0; 65535];
-        let result = (0..100).find_map(|_| {
-            let result = relay.ready(key, now + RESOLVER_TIMEOUT, &mut buffer);
-            if result.is_none() {
-                thread::sleep(Duration::from_millis(2));
-            }
-            result
-        });
-        let (port, length) = result.unwrap();
-        assert_eq!(port, 53001);
-        assert_eq!(&buffer[..length], responder.join().unwrap().as_slice());
-        assert_eq!(relay.deadline(), None);
+        assert_eq!(relay.sockets().next().unwrap().0, key);
+        check_response(&mut relay, secondary, 53001, now + RESOLVER_TIMEOUT);
     }
 }

@@ -19,7 +19,7 @@ use std::{
     cell::Cell,
     collections::VecDeque,
     io,
-    net::{SocketAddr, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
     os::fd::{AsRawFd, RawFd},
     time::{Duration, Instant},
 };
@@ -32,7 +32,7 @@ pub(crate) const PSH: u8 = 0x08;
 pub(crate) const ACK: u8 = 0x10;
 pub(crate) const URG: u8 = 0x20;
 
-const MAX_BUFFER: usize = 256 * 1024;
+pub(crate) const MAX_BUFFER: usize = 256 * 1024;
 // With the jumbo MTU, an unscaled window holds only one full segment.
 const MAX_RECV_BUFFER: usize = 1024 * 1024;
 const WINDOW_SCALE: u8 = 4;
@@ -133,38 +133,34 @@ impl Tcp {
         now: Instant,
     ) -> io::Result<Self> {
         let host = HostSocket::connect(target, Some(local), now + CONNECT_TIMEOUT)?;
-        Ok(Self::from_syn(syn, isn, mtu, Some(host), Phase::AwaitHost))
+        let mut tcp = Self::new(Some(host), isn, mtu, Phase::AwaitHost);
+        tcp.receive_syn(syn);
+        Ok(tcp)
     }
 
     pub(crate) fn outbound_dns(
         targets: Vec<SocketAddr>,
+        gateway: Ipv4Addr,
         syn: Segment<'_>,
         isn: u32,
         mtu: u16,
         now: Instant,
     ) -> Self {
         // The gateway terminates TCP locally. Only non-local questions need a resolver.
-        let mut tcp = Self::from_syn(syn, isn, mtu, None, Phase::AckWait);
-        tcp.dns = Some(DnsTcp::new(targets, now));
+        let mut tcp = Self::new(None, isn, mtu, Phase::AckWait);
+        tcp.receive_syn(syn);
+        tcp.dns = Some(DnsTcp::new(targets, gateway, now));
         tcp
     }
 
-    fn from_syn(
-        syn: Segment<'_>,
-        isn: u32,
-        mtu: u16,
-        host: Option<HostSocket>,
-        phase: Phase,
-    ) -> Self {
-        let mut tcp = Self::new(host, isn, mtu, phase);
-        tcp.mss = segment_mss(mtu, syn.mss);
-        tcp.rcv_nxt = syn.seq.wrapping_add(1);
-        tcp.rcv_adv.set(tcp.rcv_nxt);
-        tcp.peer_window = syn.window as usize;
-        tcp.peer_scale = syn.window_scale;
-        tcp.snd_wl1 = syn.seq;
-        tcp.snd_wl2 = syn.ack;
-        tcp
+    fn receive_syn(&mut self, syn: Segment<'_>) {
+        self.mss = segment_mss(self.mtu, syn.mss);
+        self.rcv_nxt = syn.seq.wrapping_add(1);
+        self.rcv_adv.set(self.rcv_nxt);
+        self.peer_window = usize::from(syn.window);
+        self.peer_scale = syn.window_scale;
+        self.snd_wl1 = syn.seq;
+        self.snd_wl2 = syn.ack;
     }
 
     pub(crate) fn inbound(stream: TcpStream, isn: u32, mtu: u16) -> io::Result<Self> {

@@ -1,18 +1,23 @@
-//! Local A and AAAA answers from the host's /etc/hosts.
+//! Local A and AAAA answers for the host's name and from the host's /etc/hosts.
 
 use super::wire::{self, Record};
 use super::{A, AAAA, IN};
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Mutex;
 
 /// A version of /etc/hosts: its device, inode, size and modification time.
 type Version = (u64, u64, u64, i64, i64);
 
-/// The response to an A or AAAA query for a name in /etc/hosts. A name without an address
-/// of the asked family gets an empty answer, as from the host's resolver.
-pub(super) fn answer(question: &[u8]) -> Option<Vec<u8>> {
+const HOST_NAME: &str = "host.omvm.internal";
+
+/// The response to an A or AAAA query for the host's name or a name in /etc/hosts. A name
+/// without an address of the asked family gets an empty answer, as from the host's resolver.
+pub(super) fn answer(question: &[u8], gateway: Ipv4Addr) -> Option<Vec<u8>> {
+    if let Some(response) = answer_from(&format!("{gateway} {HOST_NAME}"), question) {
+        return Some(response);
+    }
     // The file is read again only when it changes, as seen in its identity, size and
     // modification time.
     static HOSTS: Mutex<Option<(Version, String)>> = Mutex::new(None);
@@ -117,5 +122,17 @@ mod tests {
 
         assert!(answer_from(HOSTS, &query(b"\x09commented\x00", A)).is_none());
         assert!(answer_from(HOSTS, &query(b"\x05build\x00", 15)).is_none());
+    }
+
+    #[test]
+    fn the_host_name_is_the_gateway() {
+        let gateway = Ipv4Addr::new(10, 0, 2, 2);
+        let name = b"\x04Host\x04omvm\x08internal\x00";
+        let response = answer(&query(name, A), gateway).unwrap();
+        assert_eq!(&response[6..8], &[0, 1]);
+        assert_eq!(&response[response.len() - 4..], &gateway.octets());
+        let empty = answer(&query(name, AAAA), gateway).unwrap();
+        assert_eq!(&empty[6..8], &[0, 0]);
+        assert!(answer(&query(name, 15), gateway).is_none_or(|r| r[6..8] == [0, 0]));
     }
 }

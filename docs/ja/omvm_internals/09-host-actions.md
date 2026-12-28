@@ -138,10 +138,10 @@ connect() {
 #[derive(Default)]
 struct Tokens {
     open: BTreeMap<String, Open>,
-    /// Oldest first.
-    finished: VecDeque<Finished>,
-    /// Oldest first.
-    early: VecDeque<EarlyCancel>,
+    /// Exit statuses not yet taken by clients, oldest token first.
+    finished: VecDeque<(String, i32)>,
+    /// Guest cancellations received before the action started, oldest token first.
+    early: VecDeque<(String, Instant)>,
 }
 
 enum Open {
@@ -159,9 +159,9 @@ enum Open {
 
 1. `Open::Reserved`：リクエストヘッダを受信し、トークンの重複がないことを確認して予約した状態（まだ標準入力を読み取っている最中で、`__action_monitor` は起動していない）。
 2. `Open::Running { name, control }`：`__action_monitor` を起動し、キャンセル通知用の制御ソケット `control` を保持している状態。`omvm action list` に表示されるのはこの状態のアクションです。
-3. `Finished { token, code }`：アクションが終了し、ゲストからの 2 本目の接続（`STATUS_VERSION`）で終了コードが回収されるのを待っている状態（最大 `KEPT_STATUSES = 64` 件まで保持し、回収されると削除される）。
+3. `finished` キュー：アクションが終了し、ゲストからの 2 本目の接続（`STATUS_VERSION`）で終了コードが回収されるのを待っている状態（最大 `KEPT_STATUSES = 64` 件まで保持し、回収されると削除される）。
 
-ここで `early: VecDeque<EarlyCancel>` というキューがある理由を考えてみましょう。
+ここで `early` というキューがある理由を考えてみましょう。
 
 ゲスト側でユーザーがアクションを実行し、その直後に素早く `Ctrl-C` を押したとします。ゲストの `omvm-action` は `INT` トラップで別接続を開き、`CANCEL_VERSION` と `token` をホストへ送ります。もし第1接続（リクエスト本体、特に大きな標準入力を伴う場合）の処理よりも先に、第2接続（キャンセル要求）のスレッドが `requests.cancel(&token, true)` に到達したらどうなるでしょうか。
 
@@ -207,6 +207,7 @@ pub fn run(input_len: usize, timeout: u32, path: &Path, args: Vec<OsString>) -> 
     }
 
     reset_sigchld()?;
+    unblock_sigterm()?;
     let (finished, notify) = UnixStream::pair()?;
     let mut command = Command::new(path);
     command

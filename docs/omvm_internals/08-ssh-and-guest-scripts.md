@@ -52,6 +52,7 @@ fn config(vm: &Vm, config_dir: &Path) -> Result<String> {
     IdentitiesOnly yes
     PreferredAuthentications publickey
     Ciphers ^aes128-gcm@openssh.com,aes256-gcm@openssh.com
+    KexAlgorithms -ecdh-sha2-nistp256
     ForwardAgent no
     StrictHostKeyChecking yes
     HostKeyAlias {alias}
@@ -71,6 +72,8 @@ Every directive in this block serves a specific purpose:
   `omvm create` generates both the client key (`id_ed25519`) and the guest's host key (`ssh_host_ed25519_key`), writing the public host key into `<VM>/known_hosts`. Setting `StrictHostKeyChecking yes` and `UserKnownHostsFile "<VM>/known_hosts"` verifies the host key strictly on first login with zero prompts, and deleting and recreating a VM with the same name never triggers a "REMOTE HOST IDENTIFICATION HAS CHANGED" error in the user's global `~/.ssh/known_hosts`.
 - Prioritizing AES-GCM (`Ciphers ^aes128-gcm@openssh.com,...`):
   OpenSSH defaults to `chacha20-poly1305@openssh.com` first, but on Apple silicon and modern x86_64 CPUs with hardware AES instructions, `aes128-gcm` is significantly faster for bulk transfers (`omvm cp`).
+- Dropping `ecdh-sha2-nistp256` (`KexAlgorithms -ecdh-sha2-nistp256`):
+  macOS's `/etc/ssh/crypto.conf` sets `KexAlgorithms ^ecdh-sha2-nistp256`, so `ssh <VM>.omvm` negotiates it instead of a post-quantum key exchange. Removing it restores OpenSSH's default order: `mlkem768x25519-sha256` from OpenSSH 10.0, `sntrup761x25519-sha512` on 9.x. Prepending `mlkem768x25519-sha256` instead would make older clients reject the config as an unknown algorithm. `omvm ssh`, `run`, and `cp` pass `-F`, so they never read `/etc/ssh`.
 - `ForwardAgent no`:
   Instead of forwarding the SSH agent over individual SSH sessions, `omvm`'s `--ssh-agent` option exposes the host agent on a dedicated vsock port (`6001` -> `/run/ssh-agent.sock`), making it available to `start.d` hooks and containers even when no SSH session is open.
 
@@ -105,7 +108,7 @@ fn client(program: &str, vm: &Vm) -> Command {
     let mut cmd = Command::new(program);
     // OpenSSH runs ProxyCommand through $SHELL -c; avoid user login shells such as zsh.
     cmd.env("SHELL", "/bin/sh");
-    cmd.arg("-F").arg(config_path(vm));
+    cmd.arg("-F").arg(config_path(&vm.dir()));
     // ...
 ```
 
@@ -119,28 +122,26 @@ When OpenSSH spawns `omvm __proxy STATE CONFIG NAME`, `commands::proxy` runs:
 // src/commands/remote.rs
 pub fn proxy(state: &Path, config_dir: &Path, name: &str) -> Result<()> {
     let vm = Vm::load(state, name)?;
+    let socket = vm.ssh_socket();
     // Without the lock, which unrelated commands may hold for long, for a VM that answers.
-    if let Some(ready) = ssh::connect_ready(&vm.ssh_socket()) {
+    if let Some(ready) = ssh::connect_ready(&socket) {
         return ssh::relay_ready(ready);
     }
-    // A VM that another command is starting runs before its guest answers, and that
-    // command holds the lock until SSH answers.
     let guard = lock::lifecycle(state, name)?;
-    let stopped = !vm.running()?;
-    if stopped {
-        lifecycle::start(&vm, false, config_dir, &guard)?;
+    // The command that held the lock may have started the VM, perhaps in rescue mode.
+    if let Some(ready) = ssh::connect_ready(&socket) {
+        drop(guard);
+        return ssh::relay_ready(ready);
     }
+    lifecycle::start(&vm, false, config_dir, &guard)?;
     drop(guard);
-    if stopped {
-        // Its own SSH connection, which uses none of this command's stdio.
-        network::sync::record_boot(&vm);
-    }
-    ssh::relay_guest(&vm.ssh_socket())
+    network::sync::record_boot(&vm);
+    ssh::relay_guest(&socket)
 }
 ```
 
 1. Lock-free fast path: If the VM is already up and `<VM>/ssh.sock` immediately sends its SSH banner (`ssh::connect_ready`), `proxy` enters `relay_ready` without acquiring the lifecycle lock at all.
-2. Auto-start slow path: If the socket is absent or refuses the connection, `proxy` acquires the lifecycle lock `guard`. If the VM is stopped (`!vm.running()?`), it boots the VM with `lifecycle::start` (without running `init.sh`), drops the lock, records any private network `/etc/hosts` generation, and relays the connection.
+2. Auto-start slow path: If the socket is absent or refuses the connection, `proxy` acquires the lifecycle lock `guard` and tries again, as the command that held the lock may have started the VM. If there is still no answer, `lifecycle::start` boots the VM (without running `init.sh`). A VM that is stopping by itself, such as after `SIGTERM` to its worker, still counts as running, so `start` waits for it to stop before booting it. `proxy` then drops the lock, records any private network `/etc/hosts` generation, and relays the connection.
 
 Now let us look at how `relay_ready` and `relay_buffered` in `src/ssh.rs` solve the `Ctrl-Z` vsock stall described in Section 8.1:
 
@@ -184,9 +185,10 @@ fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Re
     let mut pending = Vec::new();
     let mut sent = 0;
     let mut open = true;
-    while open || sent < pending.len() {
-        let (mut readable, mut writable) = (true, false);
-        if sent < pending.len() {
+    while open || !pending.is_empty() {
+        let (readable, writable) = if pending.is_empty() {
+            (true, false)
+        } else {
             // poll(2) skips a negative descriptor.
             let fd = if open { from.as_raw_fd() } else { -1 };
             let mut fds = [
@@ -194,14 +196,11 @@ fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Re
                 sys::pollfd(to.as_raw_fd(), libc::POLLOUT),
             ];
             sys::poll(&mut fds, None)?;
-            (readable, writable) = (fds[0].revents != 0, fds[1].revents != 0);
-        }
+            (fds[0].revents != 0, fds[1].revents != 0)
+        };
         if writable {
             sent += write_some(&mut to, &pending[sent..])?;
-            if sent == pending.len() {
-                pending.clear();
-                sent = 0;
-            } else if sent >= RELAY_CHUNK && sent * 2 >= pending.len() {
+            if sent == pending.len() || (sent >= RELAY_CHUNK && sent * 2 >= pending.len()) {
                 pending.drain(..sent);
                 sent = 0;
             }
@@ -209,13 +208,16 @@ fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Re
         if readable {
             let n = from.read(&mut buf)?;
             open = n > 0;
-            let written = if sent == pending.len() && open {
+            let written = if pending.is_empty() && open {
                 write_some(&mut to, &buf[..n])?
             } else {
                 0
             };
             if written < n {
                 pending.extend_from_slice(&buf[written..n]);
+                if pending.len() - sent > MAX_PENDING {
+                    return Err(io::Error::other("the guest sent too much unread data"));
+                }
             }
         }
     }
@@ -223,9 +225,9 @@ fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Re
 }
 ```
 
-- When `ssh` is reading normally (`sent == pending.len()`), `relay_buffered` does not even call `poll(2)`: it blocks in `from.read(&mut buf)` and writes directly to `to`, matching the speed of a plain read/write loop.
+- When `ssh` is reading normally (`pending` is empty), `relay_buffered` does not even call `poll(2)`: it blocks in `from.read(&mut buf)` and writes directly to `to`, matching the speed of a plain read/write loop.
 - If `ssh` is suspended (`Ctrl-Z`) and the `to` pipe fills up, `write_some` gets `WouldBlock` and appends the unwritten bytes to `pending` in memory. While `pending` is non-empty, `relay_buffered` uses `sys::poll` to keep draining `from` (`<VM>/ssh.sock`) into `pending` while waiting for `to` to become writable (`POLLOUT`).
-- Because the stream is an SSH session, the guest's `sshd` will send at most one SSH channel window (~2 MiB) before pausing to wait for an SSH `WINDOW_ADJUST` message from the client. Draining that ~2 MiB into `pending` keeps `<VM>/ssh.sock` empty and leaves the VM's other vsock connections completely unaffected.
+- Because the stream is an SSH session, the guest's `sshd` will send at most one SSH channel window (~2 MiB) before pausing to wait for an SSH `WINDOW_ADJUST` message from the client. Draining that ~2 MiB into `pending` keeps `<VM>/ssh.sock` empty and leaves the VM's other vsock connections completely unaffected. A guest that ignores the window is disconnected once `pending` exceeds `MAX_PENDING` (64 MiB).
 
 ## 8.4 Querying the SSH Agent Protocol Directly (`agent_has_keys`)
 
@@ -245,11 +247,10 @@ fn agent_has_keys(socket: &Path) -> Result<()> {
     let mut prefix = [0u8; 5];
     stream.read_exact(&mut prefix)?;
     let len = u32::from_be_bytes(prefix[0..4].try_into().unwrap());
-    if prefix[4] != IDENTITIES_ANSWER || len < 5 {
-        return Err(err("the agent has no identities"));
-    }
     let mut count = [0u8; 4];
-    stream.read_exact(&mut count)?;
+    if prefix[4] == IDENTITIES_ANSWER && len >= 5 {
+        stream.read_exact(&mut count)?;
+    }
     if u32::from_be_bytes(count) == 0 {
         return Err(err("the agent has no identities"));
     }

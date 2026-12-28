@@ -35,6 +35,7 @@ OMVM_BIN=$PWD/target/release/omvm tests/e2e.sh [グループ...]
 | `network` | プライベートネットワーク：名前、VM 間の TCP・UDP、起動中のゲストへの反映 |
 | `docker` | Docker Compose（`OMVM_E2E_IMAGE` がなければ外部ネットワークを使用） |
 | `image` | イメージ、`default` イメージ |
+| `transfer` | `export`、`import` |
 | `update` | リソースとポートの変更 |
 | `scripts` | `run`、ホストアクション（`OMVM_E2E_IMAGE` がなければ外部ネットワークを使用） |
 | `lifecycle` | `init.sh`、フック、壊れた VM の削除、レスキュー |
