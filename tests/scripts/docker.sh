@@ -33,7 +33,7 @@ mountpoint -q /var/lib/containerd || mount --bind /storage/containerd /var/lib/c
 echo 1 > /proc/sys/net/ipv4/ip_forward
 # While stopping, dockerd checks on a containerd it started only once a second.
 setsid containerd </dev/null >/tmp/containerd.log 2>&1 &
-setsid dockerd --containerd=/run/containerd/containerd.sock \
+setsid flock -o /run/dockerd.lock dockerd --containerd=/run/containerd/containerd.sock \
     --firewall-backend=nftables </dev/null >/tmp/dockerd.log 2>&1 &
 HOOK
 sudo tee /etc/omvm/stop.d/docker >/dev/null <<'HOOK'
@@ -42,10 +42,13 @@ sudo tee /etc/omvm/stop.d/docker >/dev/null <<'HOOK'
 pids=$(pidof dockerd) || exit 0
 # shellcheck disable=SC2086 # One argument per PID.
 kill -TERM $pids
-for _ in $(seq 1 240); do
-    pidof dockerd >/dev/null || exit 0
-    sleep 0.05
-done
+if flock -w 12 /run/dockerd.lock true; then
+    # A dockerd that an older start hook started holds no lock.
+    for _ in $(seq 1 240); do
+        pidof dockerd >/dev/null || exit 0
+        sleep 0.05
+    done
+fi
 echo 'dockerd did not stop within 12s' >&2
 exit 1
 HOOK

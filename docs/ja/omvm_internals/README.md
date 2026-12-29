@@ -4,9 +4,9 @@
 
 本書は、ローカル開発用の軽量な仮想マシンマネージャーである One More VM（`omvm`）の設計と実装を、ソースコードの抜粋とともに解説する技術書です。
 
-`omvm` は Linux（KVM）と macOS（Apple シリコンの Hypervisor.framework）の両方で動作し、約 120 ミリ秒で Ubuntu の仮想マシンを起動します。外部クレートへの依存はシステムコールを呼び出すための `libc` のみであり、常駐の管理デーモンや外部のネットワークプロキシに頼らず、単一の実行バイナリと数本のシェルスクリプトですべての機能を構成しています。
+`omvm` は Linux（KVM）と macOS（Apple シリコンの Hypervisor.framework）の両方で動作し、Ubuntu の仮想マシンを起動します。外部クレートへの依存はシステムコールを呼び出すための `libc` のみであり、常駐の管理デーモンや外部のネットワークプロキシに頼らず、単一の実行バイナリと数本のシェルスクリプトですべての機能を構成しています。
 
-本書では、Rust のワークスペース（本体および `omvm-libkrun`、`omvm-nat`、`omvm-pin` クレート）とゲスト側のシェルスクリプトがどのように協調し、仮想化、ファイルシステム、ユーザー空間 TCP/IP NAT、プライベートネットワーク、プロセス管理、排他制御を実現しているのかを順を追って紐解きます。システムプログラミングに馴染みが薄い読者でも読み進められるよう、各章の冒頭や要所で OS や Linux カーネル、ネットワークプロトコルの基礎知識もあわせて解説します。
+本書では、Rust のワークスペース（本体および `omvm-sansio-action`、`omvm-libkrun`、`omvm-sansio-model`、`omvm-nat`、`omvm-pin`、`omvm-sansio-netstack` クレート）とゲスト側のシェルスクリプトがどのように協調し、仮想化、ファイルシステム、ユーザー空間 TCP/IP NAT、プライベートネットワーク、プロセス管理、排他制御を実現しているのかを順を追って紐解きます。システムプログラミングに馴染みが薄い読者でも読み進められるよう、各章の冒頭や要所で OS や Linux カーネル、ネットワークプロトコルの基礎知識もあわせて解説します。
 
 ## 章構成
 
@@ -49,7 +49,7 @@
 8. [第8章 vsock 経由の SSH 接続とゲストスクリプト — `src/ssh.rs`, `src/guest_script.rs`](08-ssh-and-guest-scripts.md)
    - `AF_VSOCK`（Virtual Socket）と OpenSSH の `ProxyCommand`
    - 停止中 VM のオンデマンド自動起動
-   - `libkrun` の vsock ストール問題を防ぐノンブロッキング中継（`relay_buffered`）
+   - `libkrun` 1.x の vsock ストール問題を防ぐノンブロッキング中継（`relay_buffered`）
    - SSH エージェントプロトコルの直接クエリと、ゲストスクリプトの直列化実行
 9. [第9章 ホストアクションの仕組みとプロセス制御 — `src/action/`, `guest/omvm-action`](09-host-actions.md)
    - 最小権限の原則とホスト・ゲスト間 RPC
@@ -80,17 +80,18 @@
 | `src/image.rs` | VM イメージの保存・一覧・削除 | 第4章 |
 | `src/transfer.rs` | VM の tar.gz での書き出し（標準出力）と取り込み（標準入力） | – |
 | `src/lock.rs` | `flock` による状態ロック・ライフサイクルロックと解放待機 | 第5章 |
-| `src/vm.rs`, `src/config.rs`, `src/name.rs` | VM ディレクトリ管理、設定ファイルのパース、名前の検証 | 第1章、第4章、第5章 |
+| `src/vm.rs`, `crates/omvm-sansio-model/src/config.rs`, `src/name.rs` | VM ディレクトリ管理、設定ファイルのパース、名前の検証 | 第1章、第4章、第5章 |
 | `src/lifecycle/binary.rs` | 実行バイナリの `.bin/` へのハードリンクとピン留め | 第5章 |
 | `src/lifecycle/mod.rs` | VM の起動・停止・凍結・プロビジョニングロックの引き継ぎ | 第5章 |
 | `crates/omvm-pin/` | Linux（`pidfd`）と macOS（`audit_token_t`）のプロセス特定と強制終了 | 第5章 |
 | `src/vmm/nat.rs` | `omvm __nat` 子プロセスの起動とライフタイム同期 | 第6章 |
-| `src/network/`, `guest/omvm-hosts` | プライベートネットワークの構成管理と `/etc/hosts` の同期 | 第6章 |
+| `crates/omvm-sansio-model/src/network.rs`, `src/network/`, `guest/omvm-hosts` | プライベートネットワークの構成管理と `/etc/hosts` の同期 | 第6章 |
 | `src/vmm/lan.rs` | プライベートネットワークの L2 フレーム転送スレッド（`omvm-lan`） | 第6章 |
 | `crates/omvm-nat/` | 組み込みユーザーモード IPv4 NAT（ARP、IPv4、TCP、UDP、ICMP、DNS） | 第7章 |
+| `crates/omvm-sansio-netstack/` | I/O を行わないパケット処理、TCP 状態管理、DNS キャッシュ | 第7章 |
 | `src/ssh.rs` | `ssh_config` 生成、プロキシ中継（`__proxy` / `__ssh_relay`）、エージェント確認 | 第8章 |
 | `src/guest_script.rs` | `init.sh` と `omvm run` の SSH 経由実行 | 第8章 |
-| `src/action/`, `guest/omvm-action` | ホストアクションのサーバー、プロトコル、監視プロセス、ゲストクライアント | 第9章 |
+| `crates/omvm-sansio-action/`, `src/action/`, `guest/omvm-action` | ホストアクションのサーバー、プロトコル、監視プロセス、ゲストクライアント | 第9章 |
 | `src/args.rs`, `src/completion.rs` | CLI 引数パーサ、シェル補完生成 | 第10章 |
 | `src/commands.rs` | 各サブコマンドのオーケストレーション | 第10章 |
 | `src/sys.rs`, `src/wait.rs`, `src/parallel.rs` | システムコール補助、ポーリング待機、スレッドプール並列実行 | 第5章、第6章、第10章 |

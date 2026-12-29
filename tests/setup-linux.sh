@@ -5,12 +5,12 @@
 set -eu
 src=$(cd "$(dirname "$0")/.." && pwd)
 [ -c /dev/kvm ] || { echo '/dev/kvm is missing; create the VM with --nested on a supported host' >&2; exit 1; }
-LIBKRUNFW=5.6.4
-LIBKRUN=1.19.8
-LIBKRUN_SHA=8896c71117462f868f41d26efd157c3270091814eaab3af27ca70c6857a85eb2
+LIBKRUNFW=6.1.1
+LIBKRUN=2.0.0
+LIBKRUN_SHA=8c9537beca68a4877122781fc7844e48449bd23007d01a1809f1fd08270da128
 case "$(uname -m)" in
-    x86_64) LIBKRUNFW_SHA=25a5554137dcc11dd71246627264f67539154ee783aa8450acfa79139e802e64 ;;
-    aarch64) LIBKRUNFW_SHA=c031d9b582b766b921701e2427c0feb318e63c38207796ef196b613f311de98e ;;
+    x86_64) LIBKRUNFW_SHA=bbe49a97488feeda3fbec9fed5cac2193ee022e352ab2745f709ed64d5d622db ;;
+    aarch64) LIBKRUNFW_SHA=025c0b6459acaa2d737193e075dbab98f33051b3e269168dc689560904439e17 ;;
     *) echo 'unsupported architecture for libkrunfw' >&2; exit 1 ;;
 esac
 sudo apt-get update
@@ -24,6 +24,7 @@ if [ ! -x ~/.cargo/bin/cargo ]; then
 fi
 # shellcheck disable=SC1090 # Created by rustup.
 . ~/.cargo/env
+
 # Downloads $1 to $2 and checks its SHA-256 $3.
 fetch() {
     curl -fsSL --retry 2 "$1" -o "$2"
@@ -38,7 +39,9 @@ if [ ! -e "/usr/lib/$(uname -m)-linux-gnu/libkrunfw.so.$LIBKRUNFW" ]; then
     # Copy only the library: extracting into /usr would hand /usr/lib to the archive's owner.
     sudo cp -P "$build"/lib/*/libkrunfw.so* "/usr/lib/$(uname -m)-linux-gnu/"
 fi
-if [ ! -e "/usr/lib/libkrun.so.$LIBKRUN" ]; then
+if [ ! -e "/usr/lib/libkrun.so.$LIBKRUN" ] || [ ! -e /usr/lib/libkrun_init.so.0 ]; then
+    # libkrun builds its guest init for musl.
+    rustup target add "$(uname -m)-unknown-linux-musl"
     fetch "https://github.com/libkrun/libkrun/archive/refs/tags/v$LIBKRUN.tar.gz" "$build/libkrun.tar.gz" "$LIBKRUN_SHA"
     tar -xzf "$build/libkrun.tar.gz" -C "$build"
     make -C "$build/libkrun-$LIBKRUN" BLK=1 NET=1

@@ -2,7 +2,7 @@
 
 [English](../performance.md) | 日本語
 
-omvm の高速化について、採用した施策とそのトレードオフ、試して採用しなかったものを記録します。特に断りがなければ、数値は Apple M5・macOS・libkrun 1.19.8 での計測値です。
+omvm の高速化について、採用した施策とそのトレードオフ、試して採用しなかったものを記録します。特に断りがなければ、数値は Apple M5・macOS での計測値です。libkrun は v0.6.0 までが 1.19.8、それより後が 2.0.0 です。
 
 ## 方針
 
@@ -19,25 +19,61 @@ omvm の高速化について、採用した施策とそのトレードオフ、
 
 | コマンド | 中央値（ms） | 最小（ms） | 最大（ms） |
 | --- | ---: | ---: | ---: |
-| `omvm ssh` | 41 | 35 | 48 |
-| 停止中の VM への `omvm ssh`（自動で起動） | 169 | 162 | 175 |
-| `omvm run` | 39 | 34 | 45 |
-| `omvm exec NAME -- omvm-action id`（最初のホストアクション） | 134 | 128 | 351 |
-| `omvm exec NAME -- omvm-action id`（2回目のホストアクション） | 48 | 38 | 57 |
-| `omvm cp` 256 MiB（ホストから VM） | 610 | 554 | 661 |
-| `omvm cp` 256 MiB（VM からホスト） | 373 | 362 | 380 |
+| `omvm ssh` | 49 | 34 | 80 |
+| 停止中の VM への `omvm ssh`（自動で起動） | 113 | 108 | 118 |
+| `omvm run` | 42 | 32 | 64 |
+| `omvm exec NAME -- omvm-action id`（最初のホストアクション） | 138 | 126 | 351 |
+| `omvm exec NAME -- omvm-action id`（2回目のホストアクション） | 46 | 39 | 64 |
+| `omvm cp` 256 MiB（ホストから VM） | 608 | 587 | 619 |
+| `omvm cp` 256 MiB（VM からホスト） | 407 | 385 | 414 |
 | `omvm list` | 3 | 3 | 3 |
-| `omvm stop`（使用後） | 130 | 74 | 139 |
-| `omvm stop`（`omvm start` の 1 秒後） | 59 | 51 | 129 |
-| `omvm start` | 119 | 117 | 123 |
-| `omvm create --image` | 148 | 142 | 189 |
-| `omvm delete -f` | 20 | 19 | 32 |
-| `omvm image create` | 97 | 71 | 116 |
-| `omvm create --no-image` | 124 | 120 | 158 |
-| `omvm stop`（最小構成） | 14 | 10 | 15 |
-| `omvm start`（最小構成） | 111 | 110 | 112 |
-| `omvm delete -f`（最小構成） | 6 | 6 | 7 |
-| `omvm image delete` | 14 | 13 | 16 |
+| `omvm stop`（使用後） | 84 | 81 | 89 |
+| `omvm stop`（`omvm start` の 1 秒後） | 53 | 49 | 56 |
+| `omvm start` | 58 | 56 | 63 |
+| `omvm create --image` | 79 | 76 | 121 |
+| `omvm delete -f` | 19 | 19 | 21 |
+| `omvm image create` | 25 | 18 | 29 |
+| `omvm create --no-image` | 63 | 58 | 72 |
+| `omvm stop`（最小構成） | 15 | 12 | 28 |
+| `omvm start`（最小構成） | 50 | 49 | 56 |
+| `omvm delete -f`（最小構成） | 7 | 6 | 7 |
+| `omvm image delete` | 14 | 13 | 34 |
+
+## v0.7.0
+
+### 数値
+
+| コマンド | 中央値（ms） | 最小（ms） | 最大（ms） |
+| --- | ---: | ---: | ---: |
+| `omvm ssh` | 49 | 34 | 80 |
+| 停止中の VM への `omvm ssh`（自動で起動） | 113 | 108 | 118 |
+| `omvm run` | 42 | 32 | 64 |
+| `omvm exec NAME -- omvm-action id`（最初のホストアクション） | 138 | 126 | 351 |
+| `omvm exec NAME -- omvm-action id`（2回目のホストアクション） | 46 | 39 | 64 |
+| `omvm cp` 256 MiB（ホストから VM） | 608 | 587 | 619 |
+| `omvm cp` 256 MiB（VM からホスト） | 407 | 385 | 414 |
+| `omvm list` | 3 | 3 | 3 |
+| `omvm stop`（使用後） | 84 | 81 | 89 |
+| `omvm stop`（`omvm start` の 1 秒後） | 53 | 49 | 56 |
+| `omvm start` | 58 | 56 | 63 |
+| `omvm create --image` | 79 | 76 | 121 |
+| `omvm delete -f` | 19 | 19 | 21 |
+| `omvm image create` | 25 | 18 | 29 |
+| `omvm create --no-image` | 63 | 58 | 72 |
+| `omvm stop`（最小構成） | 15 | 12 | 28 |
+| `omvm start`（最小構成） | 50 | 49 | 56 |
+| `omvm delete -f`（最小構成） | 7 | 6 | 7 |
+| `omvm image delete` | 14 | 13 | 34 |
+
+### 施策
+
+効果は、libkrun 2.0.0 で各施策の前後を10回か15回ずつ計った中央値の比較です。
+
+| 分類 | 施策 | 効果 | トレードオフ |
+| --- | --- | --- | --- |
+| 起動 | 起動用ルートを読み取り専用にし、libkrun 2.0 のキャッシュ方針 `Always` で共有して、ゲストがファイルを開き直してもデータのキャッシュを使い続けるようにする | `start` が 76 ms → 59 ms、`start`（最小構成）が 65 ms → 50 ms。入れ子の KVM 上の Linux で `start`（最小構成）が 3,203 ms → 2,161 ms | なし。VM の動作中に起動用ルートを変更するものはない |
+| 起動 | Linux で、カーネルが対応していれば libkrun 2.0 にゲストメモリの透過的ヒュージページを使わせる | 入れ子の KVM 上の x86_64 で `start`（最小構成）が 1,334 ms → 1,224 ms | 起動後のワーカーの常駐メモリが約 10 MiB 増える |
+| 停止 | Docker の開始フックで dockerd を `flock` 経由で起動し、停止フックでは dockerd の終了を 50 ms 間隔で確認する代わりにロックの解放を待つ | `start` の1秒後の `stop` が 111 ms → 53 ms、使用後の `stop` が 139 ms → 84 ms（30回） | dockerd の動作中、待機するプロセスが1つ増える |
 
 ## v0.6.0
 
@@ -284,7 +320,6 @@ Ubuntu ベースは、以前の Alpine ベースより少し遅くなります�
 | バナー確認のソケットを OpenSSH に引き渡す | 遅くなった |
 | ホストの確認を 10 ms より短い間隔にする、中継を nice で動かす | 短縮なし |
 | 停止時のプロセスの終了確認を 50 ms から 10 ms 間隔にする | 短縮なし |
-| Docker の停止フックでの dockerd の終了確認を 50 ms から 10 ms 間隔にする | 中央値は変わらず（58 ms）。時間の大半は dockerd 自身の停止処理 |
 | `rcu_expedited`、`pci=off`、`acpi=off`、`ia32_emulation=0` などのカーネルパラメータ | 短縮なし、またはばらつきの範囲内 |
 | `CONFIG_DEFERRED_STRUCT_PAGE_INIT` | 短縮なし。処理が後に移るだけ |
 | virtio-fs の DAX、free page reporting の無効化 | 短縮なし |
@@ -300,3 +335,6 @@ Ubuntu ベースは、以前の Alpine ベースより少し遅くなります�
 | ホストアクションのクライアントで、`git` を実行する前にシェルのテストで Git リポジトリを判定する | リポジトリの外で `git` の exec が1回減る。Git のリポジトリ探索の一部を作り直すことになる |
 | SSH 中継の再試行を 10 ms 間隔にする | 入れ子の KVM 上では `start` の同時実行が速くなった。macOS では `sshd` が待ち受けてから中継が接続するまで最大 10 ms 遅れ、停止中の VM への `ssh NAME.omvm` が 169 ms → 183 ms |
 | `stop --all` で、ホストの CPU 数以上の台数を並行して停止する | 4 CPU の入れ子の KVM 上の Linux で、最小構成の VM を全台同時に止めると、4台の `stop --all` が 1,074 ms → 1,299 ms、8台が 2,062 ms → 5,375 ms |
+| x86_64 の Linux で、virtio-MMIO の代わりに libkrun 2.0 の virtio-PCI を使う | 入れ子の KVM 上で、ゲスト内の 4 KiB の直接読み出しが 50 MB/s → 37 MB/s。`omvm-init` が中継を起動した後に `/dev/vsock` が現れ、停止要求がゲストに届かなかった |
+| libkrun 2.0 の virtio-blk の並列読み出し | 入れ子の KVM 上の Linux で `start` は変わらなかった（3,203 ms と 3,217 ms） |
+| x86_64 で invariant TSC を公開し、ゲストのクロックソースを `kvm-clock` から `tsc` にする | `start` も、ゲスト内の `clock_gettime`（約 30 ns）も変わらなかった |

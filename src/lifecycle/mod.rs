@@ -2,7 +2,7 @@ mod binary;
 pub use binary::sweep_stale_binaries;
 
 use crate::{
-    Result, VERSION, err, file, guest, guest_script, lock, ssh, sys,
+    Result, VERSION, err, file, guest, guest_script, lock, network, ssh, sys,
     vm::{self, Vm, WorkerLease},
     vmm, wait,
 };
@@ -98,11 +98,16 @@ pub fn start(vm: &Vm, rescue: bool, config_dir: &Path, guard: &lock::LifecycleGu
         if let Some((mut worker, _binary)) = new_worker {
             let _ = worker.kill();
             let _ = worker.wait();
+            // The worker may have logged its error after the last SSH probe.
+            progress.echo(vm.name());
         } else if !vm.running()? {
             // It was stopping by itself, such as after SIGTERM to its worker.
             return start(vm, rescue, config_dir, guard);
         }
         return Err(err(format!("{e}; see {}", console.display())));
+    }
+    if booting && !rescue {
+        network::sync::record_boot(vm, guard);
     }
     Ok(())
 }
@@ -115,14 +120,16 @@ pub struct Provision<'a> {
     worker: libc::pid_t,
 }
 
-/// Hands off from the lifecycle lock to the directory lock, which `stop` and `image
+/// Starts the VM and hands off to the directory lock, which `stop` and `image
 /// create` respect, and returns it if `init` has yet to run in the VM. The lifecycle
 /// lock is released on return either way.
-pub fn claim_provision<'a>(
+pub fn start_and_claim<'a>(
     vm: &'a Vm,
+    config_dir: &Path,
     init: &'a str,
     guard: lock::LifecycleGuard,
 ) -> Result<Option<Provision<'a>>> {
+    start(vm, false, config_dir, &guard)?;
     if vm.provisioned().is_file() {
         return Ok(None);
     }
@@ -243,8 +250,7 @@ impl Probe {
     }
 }
 
-/// Echoes the guest bootstrap's `omvm-init: ` lines from the console log while
-/// the host waits, so a slow first boot shows what it is doing.
+/// Echoes guest boot progress and worker errors while the host waits for SSH.
 struct Progress {
     log: Option<File>,
     pending: Vec<u8>,
@@ -273,8 +279,7 @@ impl Progress {
         }
     }
 
-    /// The complete `omvm-init: ` lines logged since the last read, without the prefix,
-    /// made printable.
+    /// Return complete messages once, without their prefixes or control characters.
     fn read(&mut self) -> Vec<String> {
         let Some(log) = &mut self.log else {
             return Vec::new();
@@ -288,9 +293,11 @@ impl Progress {
             return lines;
         };
         for line in self.pending[..=end].split_inclusive(|&b| b == b'\n') {
-            if let Some(text) = String::from_utf8_lossy(line)
-                .trim_end()
+            let line = String::from_utf8_lossy(line);
+            let line = line.trim_end();
+            if let Some(text) = line
                 .strip_prefix(guest::INIT_PROGRESS)
+                .or_else(|| line.strip_prefix(crate::ERROR_PREFIX))
             {
                 lines.push(guest::printable(text));
             }
@@ -309,14 +316,15 @@ pub fn stop(vm: &Vm, force: bool, guard: &lock::LifecycleGuard) -> Result<()> {
             "init.sh is running; wait for it or use stop -f to interrupt it",
         ));
     }
-    let result = shut_down(vm);
-    if result.is_ok() || !vm.running()? {
-        return vmm::wait_for_nat(&vm.dir());
+    if let Err(e) = shut_down(vm)
+        && vm.running()?
+    {
+        if force {
+            return kill(vm, guard);
+        }
+        return Err(err(format!("{e}; use stop -f as a last resort")));
     }
-    if !force {
-        return result.map_err(|e| err(format!("{e}; use stop -f as a last resort")));
-    }
-    kill(vm, guard)
+    vmm::wait_for_nat(&vm.dir())
 }
 
 /// Asks the guest's bootstrap to power off and waits for it.
@@ -466,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn progress_shows_complete_bootstrap_lines_once() {
+    fn progress_shows_complete_guest_and_worker_messages_once() {
         let vm = vm("progress");
         let log = vm.console_log();
         fs::write(&log, "omvm-init: earlier\n").unwrap();
@@ -485,6 +493,11 @@ mod tests {
             .write_all(b"omvm-init: \x1b]0;title\x07a\x1b[2Jb\xc2\x9bc\n")
             .unwrap();
         assert_eq!(running.read(), ["]0;titlea[2Jbc"]);
+        append.write_all(b"omvm: load libkrun").unwrap();
+        assert!(running.read().is_empty());
+        append.write_all(b"fw 6: missing\n").unwrap();
+        assert_eq!(running.read(), ["load libkrunfw 6: missing"]);
+        assert!(running.read().is_empty());
         fs::remove_dir_all(vm.state()).unwrap();
     }
 

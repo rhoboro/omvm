@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 /// Opens a shared library and keeps it loaded until the process exits:
 /// libkrun may still run threads after an error, so the handle is never closed.
+/// The symbols are global: libkrun_init finds libkrun's in the process's namespace.
 pub fn open(path: &CStr) -> Result<*mut c_void> {
     // SAFETY: path is NUL-terminated.
-    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
     if !handle.is_null() {
         return Ok(handle);
     }

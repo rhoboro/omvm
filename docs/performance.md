@@ -2,7 +2,7 @@
 
 English | [日本語](ja/performance.md)
 
-This page records how omvm was made fast: what was adopted, its trade-offs, and what was tried and dropped. Unless noted, figures were measured on an Apple M5 with macOS and libkrun 1.19.8.
+This page records how omvm was made fast: what was adopted, its trade-offs, and what was tried and dropped. Unless noted, figures were measured on an Apple M5 with macOS, up to v0.6.0 with libkrun 1.19.8 and since then with libkrun 2.0.0.
 
 ## Approach
 
@@ -19,25 +19,61 @@ This page records how omvm was made fast: what was adopted, its trade-offs, and 
 
 | Command | Median (ms) | Min (ms) | Max (ms) |
 | --- | ---: | ---: | ---: |
-| `omvm ssh` | 41 | 35 | 48 |
-| `omvm ssh` to a stopped VM (starts it) | 169 | 162 | 175 |
-| `omvm run` | 39 | 34 | 45 |
-| `omvm exec NAME -- omvm-action id` (first host action) | 134 | 128 | 351 |
-| `omvm exec NAME -- omvm-action id` (second host action) | 48 | 38 | 57 |
-| `omvm cp` 256 MiB host to VM | 610 | 554 | 661 |
-| `omvm cp` 256 MiB VM to host | 373 | 362 | 380 |
+| `omvm ssh` | 49 | 34 | 80 |
+| `omvm ssh` to a stopped VM (starts it) | 113 | 108 | 118 |
+| `omvm run` | 42 | 32 | 64 |
+| `omvm exec NAME -- omvm-action id` (first host action) | 138 | 126 | 351 |
+| `omvm exec NAME -- omvm-action id` (second host action) | 46 | 39 | 64 |
+| `omvm cp` 256 MiB host to VM | 608 | 587 | 619 |
+| `omvm cp` 256 MiB VM to host | 407 | 385 | 414 |
 | `omvm list` | 3 | 3 | 3 |
-| `omvm stop` after use | 130 | 74 | 139 |
-| `omvm stop` 1 s after `omvm start` | 59 | 51 | 129 |
-| `omvm start` | 119 | 117 | 123 |
-| `omvm create --image` | 148 | 142 | 189 |
-| `omvm delete -f` | 20 | 19 | 32 |
-| `omvm image create` | 97 | 71 | 116 |
-| `omvm create --no-image` | 124 | 120 | 158 |
-| `omvm stop` (minimal) | 14 | 10 | 15 |
-| `omvm start` (minimal) | 111 | 110 | 112 |
-| `omvm delete -f` (minimal) | 6 | 6 | 7 |
-| `omvm image delete` | 14 | 13 | 16 |
+| `omvm stop` after use | 84 | 81 | 89 |
+| `omvm stop` 1 s after `omvm start` | 53 | 49 | 56 |
+| `omvm start` | 58 | 56 | 63 |
+| `omvm create --image` | 79 | 76 | 121 |
+| `omvm delete -f` | 19 | 19 | 21 |
+| `omvm image create` | 25 | 18 | 29 |
+| `omvm create --no-image` | 63 | 58 | 72 |
+| `omvm stop` (minimal) | 15 | 12 | 28 |
+| `omvm start` (minimal) | 50 | 49 | 56 |
+| `omvm delete -f` (minimal) | 7 | 6 | 7 |
+| `omvm image delete` | 14 | 13 | 34 |
+
+## v0.7.0
+
+### Figures
+
+| Command | Median (ms) | Min (ms) | Max (ms) |
+| --- | ---: | ---: | ---: |
+| `omvm ssh` | 49 | 34 | 80 |
+| `omvm ssh` to a stopped VM (starts it) | 113 | 108 | 118 |
+| `omvm run` | 42 | 32 | 64 |
+| `omvm exec NAME -- omvm-action id` (first host action) | 138 | 126 | 351 |
+| `omvm exec NAME -- omvm-action id` (second host action) | 46 | 39 | 64 |
+| `omvm cp` 256 MiB host to VM | 608 | 587 | 619 |
+| `omvm cp` 256 MiB VM to host | 407 | 385 | 414 |
+| `omvm list` | 3 | 3 | 3 |
+| `omvm stop` after use | 84 | 81 | 89 |
+| `omvm stop` 1 s after `omvm start` | 53 | 49 | 56 |
+| `omvm start` | 58 | 56 | 63 |
+| `omvm create --image` | 79 | 76 | 121 |
+| `omvm delete -f` | 19 | 19 | 21 |
+| `omvm image create` | 25 | 18 | 29 |
+| `omvm create --no-image` | 63 | 58 | 72 |
+| `omvm stop` (minimal) | 15 | 12 | 28 |
+| `omvm start` (minimal) | 50 | 49 | 56 |
+| `omvm delete -f` (minimal) | 7 | 6 | 7 |
+| `omvm image delete` | 14 | 13 | 34 |
+
+### Measures
+
+The effects compare medians of 10 or 15 runs with libkrun 2.0.0 before and after each measure.
+
+| Area | Measure | Effect | Trade-off |
+| --- | --- | --- | --- |
+| Boot | Share the boot root read-only with libkrun 2.0's `Always` cache policy, so that the guest keeps file data across opens | `start` went from 76 ms to 59 ms, and `start` (minimal) from 65 ms to 50 ms. On Linux in nested KVM, `start` (minimal) went from 3,203 ms to 2,161 ms | None. Nothing changes the boot root while the VM runs |
+| Boot | On Linux, ask libkrun 2.0 for transparent huge pages for guest memory when the kernel supports them | On x86_64 in nested KVM, `start` (minimal) went from 1,334 ms to 1,224 ms | The worker's resident memory after boot is about 10 MiB larger |
+| Stop | Start dockerd through `flock` in the Docker start hook, and wait for the lock in the stop hook instead of checking for dockerd's exit every 50 ms | `stop` 1 s after `start` went from 111 ms to 53 ms, and `stop` after use from 139 ms to 84 ms (30 runs) | One more waiting process while dockerd runs |
 
 ## v0.6.0
 
@@ -284,7 +320,6 @@ Private networks pass about 400,000 small frames a second between two VMs with 2
 | Handing the banner probe's socket to OpenSSH | Slower |
 | Polling the host more often than every 10 ms, running the relays with nice | No gain |
 | Checking for process exit at shutdown every 10 ms instead of 50 ms | No gain |
-| Checking for dockerd's exit in the Docker stop hook every 10 ms instead of 50 ms | No change in the median (58 ms); the time is dockerd's own shutdown |
 | `rcu_expedited`, `pci=off`, `acpi=off`, `ia32_emulation=0`, and similar kernel parameters | No gain, or within the variance |
 | `CONFIG_DEFERRED_STRUCT_PAGE_INIT` | No gain; the work moves later |
 | DAX for virtio-fs, free page reporting off | No gain |
@@ -300,3 +335,6 @@ Private networks pass about 400,000 small frames a second between two VMs with 2
 | Detecting a Git repository with shell tests in the host action client before running `git` | One `git` exec fewer outside repositories. Reimplements part of Git's repository discovery |
 | Retrying the SSH relay at 10 ms intervals | Faster concurrent `start`s in nested KVM. On macOS, the relay connects up to 10 ms after `sshd` starts listening: `ssh NAME.omvm` to a stopped VM went from 169 ms to 183 ms |
 | Stopping as many VMs in parallel as the host has CPUs, or more, in `stop --all` | On Linux in nested KVM with 4 CPUs, `stop --all` of 4 minimal VMs, all at once, went from 1,074 ms to 1,299 ms, and of 8 from 2,062 ms to 5,375 ms |
+| libkrun 2.0's virtio-PCI transport on x86_64 Linux instead of virtio-MMIO | In nested KVM, 4 KiB direct reads in the guest went from 50 MB/s to 37 MB/s. `/dev/vsock` appeared after `omvm-init` started its relays, so stop requests did not reach the guest |
+| libkrun 2.0's parallel reads on virtio-blk | No change in `start` on Linux in nested KVM (3,203 ms and 3,217 ms) |
+| Exposing the invariant TSC on x86_64, so that the guest uses `tsc` instead of `kvm-clock` | No change in `start` or in `clock_gettime` in the guest (about 30 ns) |

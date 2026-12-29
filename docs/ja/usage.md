@@ -290,7 +290,7 @@ Claude Code でこれを行うスクリプトは [recipes.md](recipes.md#vm-内�
 
 ## トラブルシュート
 
-- 起動に失敗したら `<状態ディレクトリ>/<VM名>/console.log` を確認します。
+- 起動時のワーカーのエラーは標準エラー出力に表示されます。起動ログ全体は `<状態ディレクトリ>/<VM名>/console.log` で確認できます。
 - macOS で `VmSetup(VmCreate)` が出る場合は、`codesign -d --entitlements - --xml "$(command -v omvm)"` で `com.apple.security.hypervisor` を、`sysctl -n kern.hv_support` で `1` を確認します。
 - `create` が途中で失敗した VM は、`omvm start <VM名>` で再試行するか `omvm delete <VM名> -f` で削除します。
 - 設定が壊れた VM は `omvm list` に `broken` と出ます。`omvm delete <VM名> -f` で削除できます。

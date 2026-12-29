@@ -5,7 +5,7 @@ use crate::wire::{be16, be32};
 const DNS_HEADER_LEN: usize = 12;
 
 /// Validate one standard wire query and return the ID and question for reply matching.
-pub(super) fn question(msg: &[u8]) -> Option<&[u8]> {
+pub fn question(msg: &[u8]) -> Option<&[u8]> {
     if msg.len() < DNS_HEADER_LEN
         || u16_at(msg, 2) & 0xf800 != 0
         || u16_at(msg, 4) != 1
@@ -36,7 +36,7 @@ pub(super) fn question(msg: &[u8]) -> Option<&[u8]> {
 }
 
 /// Checks that a structurally bounded response echoes one query's ID and question.
-pub(super) fn response_matches(question: &[u8], response: &[u8]) -> bool {
+pub fn response_matches(question: &[u8], response: &[u8]) -> bool {
     if response.len() < question.len()
         || u16_at(response, 2) & 0xf800 != 0x8000
         || question[..2] != response[..2]
@@ -129,7 +129,7 @@ pub(super) fn record_ttls(question_len: usize, response: &mut [u8]) -> Option<(V
 }
 
 /// The name, type and class of a question that `question` returned.
-pub(super) fn query_name(question: &[u8]) -> (&[u8], u16, u16) {
+pub fn query_name(question: &[u8]) -> (&[u8], u16, u16) {
     let end = question.len() - 4;
     (
         &question[DNS_HEADER_LEN..end],
@@ -139,22 +139,21 @@ pub(super) fn query_name(question: &[u8]) -> (&[u8], u16, u16) {
 }
 
 /// The largest UDP response that the sender of `query` accepts (RFC 6891 section 6.2.5).
-#[cfg(any(target_os = "macos", test))]
-pub(super) fn udp_limit(query: &[u8], question_len: usize) -> usize {
+pub fn udp_limit(query: &[u8], question_len: usize) -> usize {
     be16(query, question_len + 3).map_or(512, |size| usize::from(size).max(512))
 }
 
-pub(super) struct Record {
+pub struct Record {
     /// In wire form.
-    pub(super) name: Vec<u8>,
-    pub(super) kind: u16,
-    pub(super) class: u16,
-    pub(super) ttl: u32,
-    pub(super) data: Vec<u8>,
+    pub name: Vec<u8>,
+    pub kind: u16,
+    pub class: u16,
+    pub ttl: u32,
+    pub data: Vec<u8>,
 }
 
 /// A response to the query whose question is `question`, copying RD and setting RA.
-pub(super) fn response(question: &[u8], rcode: u8, answers: &[Record]) -> Vec<u8> {
+pub fn response(question: &[u8], rcode: u8, answers: &[Record]) -> Vec<u8> {
     let name = &question[DNS_HEADER_LEN..question.len() - 4];
     let mut out = question.to_vec();
     out[2] = 0x80 | (question[2] & 0x01);
@@ -178,7 +177,7 @@ pub(super) fn response(question: &[u8], rcode: u8, answers: &[Record]) -> Vec<u8
 
 /// The presentation form of an uncompressed wire name, such as "example.com.", with `\.`,
 /// `\\` and `\DDD` escapes.
-pub(super) fn presentation(mut name: &[u8]) -> String {
+pub fn presentation(mut name: &[u8]) -> String {
     let mut out = String::new();
     while let Some((&len, rest)) = name.split_first()
         && len != 0
@@ -206,8 +205,7 @@ pub(super) fn presentation(mut name: &[u8]) -> String {
 }
 
 /// The wire form of a presentation name.
-#[cfg(any(target_os = "macos", test))]
-pub(super) fn wire_name(name: &str) -> Option<Vec<u8>> {
+pub fn wire_name(name: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     if name == "." {
         out.push(0);
@@ -237,7 +235,6 @@ pub(super) fn wire_name(name: &str) -> Option<Vec<u8>> {
     (out.len() <= 255).then_some(out)
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn end_label(label: &mut Vec<u8>, out: &mut Vec<u8>) -> Option<()> {
     let len = u8::try_from(label.len())
         .ok()

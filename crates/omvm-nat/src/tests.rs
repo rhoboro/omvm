@@ -123,14 +123,9 @@ fn guest_ping(to: Ipv4Addr) -> Vec<u8> {
     let mut echo = [8, 0, 0, 0, 0, 1, 0, 1];
     let sum = wire::checksum(&echo);
     echo[2..4].copy_from_slice(&sum.to_be_bytes());
-    // A UDP frame without its UDP header.
+    // Replace the eight-byte UDP header with an echo request of the same size.
     let mut frame = guest_udp(5000, SocketAddrV4::new(to, 9), &[], 64, ICMP);
-    frame.truncate(34);
-    frame.extend_from_slice(&echo);
-    frame[16..18].copy_from_slice(&(20 + echo.len() as u16).to_be_bytes());
-    frame[24..26].fill(0);
-    let sum = wire::checksum(&frame[14..34]);
-    frame[24..26].copy_from_slice(&sum.to_be_bytes());
+    frame[34..].copy_from_slice(&echo);
     frame
 }
 

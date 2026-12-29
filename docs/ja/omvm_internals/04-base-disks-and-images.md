@@ -328,13 +328,8 @@ fn resize_in_place(path: &Path, size_gib: u32) -> Result<()> {
 
 ```rust
 // src/image.rs
-pub fn save(
-    state: &Path,
-    vm: &vm::Vm,
-    name: &str,
-    guard: &LifecycleGuard,
-    shared: &StateGuard,
-) -> Result<()> {
+pub fn save(vm: &vm::Vm, name: &str, guard: &LifecycleGuard, shared: &StateGuard) -> Result<()> {
+    let state = vm.state();
     let dest = path(state, name)?;
     if dest.exists() {
         return Err(err(format!("image {name} already exists")));

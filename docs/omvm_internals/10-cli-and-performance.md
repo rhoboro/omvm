@@ -101,7 +101,7 @@ pub fn update(state: &Path, name: &str, options: &VmFlags) -> Result<()> {
     options.apply(&mut config)?;
     if let Some(nets) = options.networks() {
         // On a copy, which also finds networks without a free address.
-        Networks::load(state)?.set(name, nets, |vm| network::sync::applied(state, vm))?;
+        network::set(state, &mut network::load(state)?, name, nets)?;
     }
     let changed = (config != current).then_some(&config);
     let change = apply_update(&vm, options, changed, &guard)?;
@@ -180,31 +180,20 @@ pub fn delete_all(state: &Path, force: bool) -> Result<()> {
     let released = parallel::map(&vms, parallel_stops(), |(vm, guard)| {
         release(vm, force, guard).map_err(|e| e.to_string())
     });
-    let mut changes = vec![];
+    let mut change = None;
     let mut failures = vec![];
     for ((vm, _), released) in vms.iter().zip(released) {
-        match released.and_then(|()| remove(vm).map_err(|e| e.to_string())) {
-            Ok(removed) => {
-                changes.extend(removed);
-                println!("{}", vm.name());
-            }
+        match released.and_then(|()| remove(vm, &mut change).map_err(|e| e.to_string())) {
+            Ok(()) => println!("{}", vm.name()),
             Err(e) => failures.push(format!("{} ({e})", vm.name())),
         }
     }
     drop(vms);
-    lifecycle::sweep_stale_binaries(state);
-    let synced = changes
-        .into_iter()
-        .reduce(Change::then)
-        .map_or(Ok(()), |change| change.sync(state));
-    match (failed("could not delete", failures), synced) {
-        (Err(deleted), Err(synced)) => Err(err(format!("{deleted}; {synced}"))),
-        (deleted, synced) => deleted.and(synced),
-    }
+    finish_delete(state, failed("could not delete", failures), change)
 }
 ```
 
-`lock_all` acquires the lifecycle lock for every VM in sorted name order before checking `vm.running()`, ensuring no VM can start between the check and the deletion. With `-f`, VMs are stopped in parallel (`parallel_stops()` = half the host's CPU count), removed in order, and their network changes are folded via `.reduce(Change::then)` into a single `Change` synced once after all lifecycle locks are dropped.
+`lock_all` acquires the lifecycle lock for every VM in sorted name order before checking `vm.running()`, ensuring no VM can start between the check and the deletion. With `-f`, VMs stop in parallel. `remove` saves each network departure before deleting the VM directory. Only the initial and final network settings are kept. Once all locks are released, `finish_delete` syncs the saved changes once, even if a directory could not be removed.
 
 ## 10.3 Absorbing Linux and macOS Syscall Differences (`src/sys.rs`)
 

@@ -27,9 +27,10 @@ Rust から C のライブラリを呼び出す場合、最も一般的な方法
 // crates/omvm-libkrun/src/dl.rs
 /// Opens a shared library and keeps it loaded until the process exits:
 /// libkrun may still run threads after an error, so the handle is never closed.
+/// The symbols are global: libkrun_init finds libkrun's in the process's namespace.
 pub fn open(path: &CStr) -> Result<*mut c_void> {
     // SAFETY: path is NUL-terminated.
-    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
     if !handle.is_null() {
         return Ok(handle);
     }
@@ -68,6 +69,8 @@ pub fn file(symbol: *const c_void) -> Result<PathBuf> {
 }
 ```
 
+フラグの `RTLD_GLOBAL` は、ライブラリのシンボルをプロセス全体の名前空間に加えます。omvm が読み込むライブラリは `libkrun` と、ゲスト用 init のライブラリ `libkrun_init` の2つで、`libkrun_init` は自分が呼ぶ `libkrun` の関数をこの名前空間から見つけます。
+
 ここで `dlclose` を呼ぶ Drop 実装がないのは意図的な設計です。コメントにあるとおり、`libkrun` は初期化や起動の途中でエラーを返した場合でも内部でワーカースレッドを走らせ続けている可能性があり、そこで `dlclose` によってコード領域をアンマップするとセグメンテーション違反（SIGSEGV）を引き起こす恐れがあるためです。ワーカープロセスは VM ごとに独立したプロセスであり、エラーが起きればプロセス自体が終了するため、ハンドルを閉じる必要はありません。
 
 また、`symbol` 関数では `*mut c_void`（生ポインタ）をジェネリックな関数ポインタ型 `F`（たとえば `unsafe extern "C" fn(u32) -> i32`）に変換するために `std::mem::transmute_copy` を使っています。Rust ではジェネリック型 `F` に対する直接の `transmute` はサイズ検査の制約でコンパイルできないため、`F: Copy` を制約とした上でポインタのビット表現をコピーしています。
@@ -78,18 +81,19 @@ pub fn file(symbol: *const c_void) -> Result<PathBuf> {
 
 ### 宣言的マクロによる API テーブルの生成
 
-10個以上の C 関数に対して手書きで構造体定義と `dl::symbol` の呼び出しを書くと、関数名のタイプミスやシグネチャの不一致が起きやすくなります。そこで `api!` マクロを使って、C ヘッダに対応する宣言から構造体 `Api` とロード関数を一括生成しています。
+30個を超える C 関数に対して手書きで構造体定義と `dl::symbol` の呼び出しを書くと、関数名のタイプミスやシグネチャの不一致が起きやすくなります。そこで `api!` マクロを使って、C ヘッダに対応する宣言から構造体とロード関数を一括生成しています。
 
 ```rust
 // crates/omvm-libkrun/src/lib.rs
 macro_rules! api {
-    ($(fn $name:ident($($arg:ty),*);)*) => {
-        struct Api { $($name: unsafe extern "C" fn($($arg),*) -> i32,)* }
-        impl Api {
-            /// `handle` must be an open handle to a `SUPPORTED` libkrun.
+    ($api:ident { $($(#[$attr:meta])* fn $name:ident($($arg:ty),*) $(-> $ret:ty)?;)* }) => {
+        struct $api { $($(#[$attr])* $name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)* }
+        impl $api {
+            /// `handle` must be an open handle to the library of a `SUPPORTED` release.
             unsafe fn load(handle: *mut c_void) -> Result<Self> {
-                Ok(Self { $($name:
-                    // SAFETY: names and signatures mirror include/libkrun.h in `SUPPORTED` releases.
+                Ok(Self { $($(#[$attr])* $name:
+                    // SAFETY: names and signatures mirror include/libkrun.h and
+                    // include/libkrun_init.h in `SUPPORTED` releases.
                     unsafe { dl::symbol(handle, concat!(stringify!($name), "\0"),
                         "install libkrun built with NET=1 BLK=1")? },
                 )* })
@@ -97,35 +101,76 @@ macro_rules! api {
         }
     }
 }
-api! {
-    fn krun_set_log_level(u32);
-    fn krun_set_vm_config(u32, u8, u32);
-    fn krun_add_virtiofs3(u32, Str, Str, u64, bool);
-    fn krun_fs_add_overlay_file(u32, Str, Str, *const u8, usize, u32, bool);
-    fn krun_add_disk(u32, Str, Str, bool);
-    fn krun_set_exec(u32, Str, *const Str, *const Str);
-    fn krun_add_net_unixgram(u32, Str, c_int, *const u8, u32, u32);
-    fn krun_disable_implicit_vsock(u32);
-    fn krun_add_vsock(u32, u32);
-    fn krun_add_vsock_port2(u32, u32, Str, bool);
-    fn krun_start_enter(u32);
-    fn krun_set_nested_virt(u32, bool);
-    fn krun_set_balloon_free_page_reporting_mode(u32, u32);
-}
+api!(Krun {
+    fn krun_init_log(c_int, u32, u32, u32, ErrorOut) -> u64;
+    fn krun_error_message(Handle, *const VtableHandle);
+    fn krun_payload_load_krunfw(ErrorOut) -> Handle;
+    fn krun_fs_overlay_add_file(Handle, Bytes, Bytes, u32, bool, ErrorOut) -> u64;
+    fn krun_fs_device_new_read_only(Bytes, Bytes, ErrorOut) -> Handle;
+    fn krun_vsock_device_new(u64, u32, ErrorOut) -> Handle;
+    fn krun_vmm_builder_new() -> Handle;
+    fn krun_vmm_builder_build(Handle, ErrorOut) -> Handle;
+    fn krun_vmm_run_and_exit(Handle, ErrorOut) -> u64;
+    // ...
+});
+api!(Init {
+    fn krun_init_error_message(Handle, *const VtableHandle);
+    fn krun_init_config_builder() -> Handle;
+    fn krun_init_builder_arg(Handle, Bytes);
+    fn krun_init_builder_build(Handle) -> Handle;
+    fn krun_init_config_apply(Handle, Handle, Handle, ErrorOut) -> u64;
+});
 ```
 
 `concat!(stringify!($name), "\0")` によって、コンパイル時に末尾に NUL バイトを付与した文字列リテラルが作られるため、実行時に `CString` をヒープ確保する必要すらありません。
 
-### ファイル名からのバージョン検証
+`api!` はライブラリごとに1回ずつ使い、`Krun` が `libkrun` の関数を、`Init` が `libkrun_init` の関数を持ちます。`#[cfg]` 属性もそのまま引き継ぐため、Linux にしかない関数は macOS では宣言も検索もされません。
 
-`omvm` は `libkrun` 1.19.8 以降の 1.x 系に依存しています（1.19.8 で追加された機能やバグ修正が必要なため）。しかし、`libkrun` の C API にはバージョン番号を返す関数がありません。ではどうやってバージョンを確認しているのでしょうか。
+### エラーオブジェクトから Rust のエラーへの変換
 
-Unix 系の共有ライブラリは、SONAME（`libkrun.so.1` や `libkrun.1.dylib`）というシンボリックリンクの実体として、`libkrun.so.1.19.8` や `libkrun.1.19.8.dylib` のようにフルバージョンを含んだファイル名でインストールされます。`Context::new` はこれに注目し、まずどのバージョンにも存在する `krun_create_ctx` のアドレスを取得し、`dl::file`（内部で `dladdr` と `canonicalize` を呼ぶ）によってシンボリックリンク解決後の実ファイル名を取得してバージョンを検査します。
+libkrun 2 は、VM、ペイロード（カーネル）、各デバイスを、ポインタで指す不透明なオブジェクト（`Handle`）として扱います。失敗しうる関数は最後の引数にエラーオブジェクトの格納先を取り、NULL のハンドルか 0 以外の `KrunResult` で失敗を知らせます。`Outcome` トレイトがこの2通りをまとめ、`checked` が失敗を Rust のエラーに変換します。
 
 ```rust
 // crates/omvm-libkrun/src/lib.rs
-const MIN_VERSION: [u32; 3] = [1, 19, 8];
-const SUPPORTED: &str = "libkrun 1.19.8 or a later 1.x";
+fn checked<T: Outcome>(
+    op: &str,
+    message: unsafe extern "C" fn(Handle, *const VtableHandle),
+    tag: u32,
+    call: impl FnOnce(ErrorOut) -> T,
+) -> Result<T> {
+    let mut error = ptr::null_mut();
+    let outcome = call(&mut error);
+    if !outcome.failed() {
+        return Ok(outcome);
+    }
+    if error.is_null() {
+        return Err(format!("{op}: failed").into());
+    }
+    let mut text = Vec::new();
+    let writer = VtableHandle {
+        type_tag: tag,
+        metadata: 0,
+        vtable: &PUSH_VTABLE,
+        user_data: (&raw mut text).cast(),
+    };
+    // SAFETY: error is the library's live error object and writer outlives the call.
+    unsafe { message(error, &writer) };
+    Err(format!("{op}: {}", String::from_utf8_lossy(&text)).into())
+}
+```
+
+エラーオブジェクトは、メッセージを C の文字列としては公開していません。代わりに `krun_error_message` がメッセージを分割してコールバック `push` に渡し、`push` がそれを `Vec<u8>` に追記します。
+
+### ファイル名からのバージョン検証
+
+`omvm` は `libkrun` 2.0.0 以降の 2.x を必要とします。しかし、`libkrun` の C API にはバージョン番号を返す関数がありません。ではどうやってバージョンを確認しているのでしょうか。
+
+Unix 系の共有ライブラリは、SONAME（`libkrun.so.2` や `libkrun.2.dylib`）というシンボリックリンクの実体として、`libkrun.so.2.0.0` や `libkrun.2.0.0.dylib` のようにフルバージョンを含んだファイル名でインストールされます。`Context::new` はこれに注目し、最初に `krun_vmm_builder_new` を解決して、そのアドレスを `dl::file`（内部で `dladdr` と `canonicalize` を呼ぶ）に渡して、シンボリックリンク解決後の実ファイル名からバージョンを検査します。
+
+```rust
+// crates/omvm-libkrun/src/lib.rs
+const MIN_VERSION: [u32; 3] = [2, 0, 0];
+const SUPPORTED: &str = "libkrun 2.0.0 or a later 2.x";
 
 fn check_version(file: &Path) -> Result<()> {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
@@ -142,40 +187,61 @@ fn check_version(file: &Path) -> Result<()> {
 }
 ```
 
-この検査を `Api::load(handle)` の前に行うことで、古い `libkrun` が入っていた場合に「謎のシンボルが見つからない」という不親切なエラーではなく、「`libkrun.so.1.18.0 is not supported; install libkrun 1.19.8 or a later 1.x`」という的確なエラーメッセージを出力できます。
+この検査は、残りのシンボルを `Krun::load` で読み込む前に行います。1.x しか入っていないなど libkrun 2 がない場合は、その前に SONAME の `dlopen` が失敗し、そのエラーに対応バージョンが入ります。
 
-### `Context` の初期化と `libkrun` 特有の挙動の制御
+### `Context` の初期化
 
-`Context::new` から始まる一連のメソッドには、`libkrun` の内部仕様を熟知した上での重要な設定が並んでいます。
+`Context::new` は2つのライブラリを読み込み、どの VM にも必要なオブジェクトを作ります。
 
 ```rust
 // crates/omvm-libkrun/src/lib.rs
 impl Context {
     pub fn new() -> Result<Self> {
         let handle = dl::open(SONAME).map_err(|e| format!("load {SUPPORTED}: {e}"))?;
-        let create_ctx: unsafe extern "C" fn() -> i32 =
-            unsafe { dl::symbol(handle, "krun_create_ctx\0", &format!("install {SUPPORTED}"))? };
-        check_version(&dl::file(create_ctx as *const c_void)?)?;
-        let api = unsafe { Api::load(handle) }?;
-        // 2 = warnings and errors, written to the worker's console log.
-        checked("log level", unsafe { (api.krun_set_log_level)(2) })?;
-        let id = unsafe { create_ctx() };
-        checked("create libkrun context", id)?;
-        let id = id as u32;
-        // Without a NIC, the implicit vsock would give the guest IP networking via TSI.
-        checked("disable implicit vsock", unsafe {
-            (api.krun_disable_implicit_vsock)(id)
+        // Check the installed version before resolving symbols absent in other releases.
+        // SAFETY: krun_vmm_builder_new has this signature in libkrun's ABI 2.
+        let vmm_builder_new: unsafe extern "C" fn() -> Handle = unsafe {
+            dl::symbol(
+                handle,
+                "krun_vmm_builder_new\0",
+                &format!("install {SUPPORTED}"),
+            )?
+        };
+        check_version(&dl::file(vmm_builder_new as *const c_void)?)?;
+        // SAFETY: the handle came from dlopen and the version check passed.
+        let krun = unsafe { Krun::load(handle) }?;
+        let init = dl::open(INIT_SONAME)
+            .map_err(|e| format!("load libkrun_init from {SUPPORTED}: {e}"))?;
+        // SAFETY: libkrun_init.so.0 comes with libkrun 2.
+        let init = unsafe { Init::load(init) }?;
+        let mut ctx = Self {
+            vmm: unsafe { (krun.krun_vmm_builder_new)() },
+            payload: ptr::null_mut(),
+            devices: unsafe { (krun.krun_mmio_device_manager_new)() },
+            vsock: ptr::null_mut(),
+            nics: Cell::new(0),
+            krun,
+            init,
+        };
+        // Warnings and errors, without colors, written to the worker's console log.
+        const WARN: u32 = 2;
+        const NO_COLOR: u32 = 2;
+        ctx.check("log level", |e| unsafe {
+            (ctx.krun.krun_init_log)(libc::STDERR_FILENO, WARN, NO_COLOR, 0, e)
         })?;
-        checked("add vsock without TSI", unsafe {
-            (api.krun_add_vsock)(id, 0)
+        ctx.payload = ctx.check("load libkrunfw 6", |e| unsafe {
+            (ctx.krun.krun_payload_load_krunfw)(e)
         })?;
-        Ok(Self { api, id })
+        // ... adds the console and the entropy device
+        // No TSI: without a NIC the guest has no IP networking.
+        ctx.vsock = ctx.check("add vsock", |e| unsafe {
+            (ctx.krun.krun_vsock_device_new)(GUEST_CID, 0, e)
+        })?;
+        Ok(ctx)
     }
 ```
 
-ここで `krun_disable_implicit_vsock` を呼んでから `krun_add_vsock(id, 0)` を呼んでいるのには理由があります。`libkrun` には TSI（Transparent Socket Impersonation）という機能があります。これはゲスト内のプログラムが通常の `AF_INET`（TCP/UDP）ソケットを作ったとき、カーネル内でそれを横取りして vsock 経由でホスト側のソケットシステムコールにすり替える仕組みです。
-
-既定の vsock デバイスをそのまま使うと、ユーザーが `omvm create --no-nat` で外部ネットワークを遮断したつもりでも、virtio-net の NIC がないことを検知した `libkrun` が自動で TSI を有効にし、ゲストからホストのネットワークへ抜け道ができてしまいます。さらにホストの `127.0.0.1` にもアクセスできてしまいます。そのため、暗黙の vsock を無効化し、TSI フラグを `0`（無効）にした純粋な vsock デバイスを明示的に追加しています。
+libkrun 2 は渡されたデバイスだけを VM に接続するため、コンソール、エントロピーデバイス、vsock をすべて明示的に追加しています。`krun_vsock_device_new` の第2引数は TSI（Transparent Socket Impersonation）のフラグです。TSI は、ゲスト内のプログラムが作った `AF_INET` ソケットをカーネル内で横取りし、vsock 経由でホスト側のソケットにすり替える仕組みで、ホストの `127.0.0.1` にもアクセスできます。`0` を渡すと、SSH や制御用のソケットには vsock を使いながら、NIC を持たない VM が TSI 経由で IP 通信することを防げます。
 
 その他の主要な設定メソッドも見てみましょう。
 
@@ -185,45 +251,91 @@ impl Context {
     /// page the guest has written to; other hosts already do this and ignore the mode.
     pub fn reclaim_free_memory(&self) -> Result<()> {
         const REPLACE: u32 = 1;
-        checked("enable memory reclaim", unsafe {
-            (self.api.krun_set_balloon_free_page_reporting_mode)(self.id, REPLACE)
-        })
+        let balloon = self.check("enable memory reclaim", |e| unsafe {
+            (self.krun.krun_balloon_device_new)(e)
+        })?;
+        unsafe { (self.krun.krun_balloon_device_set_free_page_reporting_mode)(balloon, REPLACE) };
+        self.add_device(balloon);
+        Ok(())
     }
 
-    /// Adds a read-only file `name` with `data` to the root of the virtio-fs mount `tag`,
-    /// hiding a host file of the same name.
-    pub fn add_file(&self, tag: &str, name: &str, data: &'static [u8], mode: u32) -> Result<()> {
-        let ctag = CString::new(tag)?;
-        let cname = CString::new(name)?;
-        checked(&format!("add {name} to {tag}"), unsafe {
-            (self.api.krun_fs_add_overlay_file)(
-                self.id,
-                ctag.as_ptr(),
-                cname.as_ptr(),
-                data.as_ptr(),
-                data.len(),
-                mode,
+    /// Boots with `dir` as the read-only root over virtio-fs and runs the file `/init`
+    /// with `data`, hiding a host file of the same name, as the workload of libkrun's
+    /// init. The kernel consumes the `kernel_params` it knows.
+    pub fn set_root(
+        &self,
+        dir: &Path,
+        init: &str,
+        data: &'static [u8],
+        kernel_params: &[&str],
+    ) -> Result<()> {
+        let overlay = unsafe { (self.krun.krun_fs_overlay_new)() };
+        self.check(&format!("add {init} to the root"), |e| unsafe {
+            (self.krun.krun_fs_overlay_add_file)(
+                overlay,
+                bytes(init.as_bytes()),
+                bytes(data),
+                0o700,
                 false,
+                e,
             )
-        })
-    }
-
-    pub fn set_init(&self, init: &CStr, kernel_params: &[&CStr]) -> Result<()> {
-        // libkrun reads envp up to its MAX_ARGS length even though the first
-        // null entry terminates it, so back it with a full-size array.
-        let mut envp = [ptr::null(); 4096];
-        for (entry, param) in envp.iter_mut().zip(kernel_params) {
-            *entry = param.as_ptr();
+        })?;
+        let config = unsafe { (self.init.krun_init_config_builder)() };
+        let program = format!("/{init}");
+        unsafe { (self.init.krun_init_builder_arg)(config, bytes(program.as_bytes())) };
+        // Not destroyed: the overlay borrows the config for the life of the VM.
+        let config = unsafe { (self.init.krun_init_builder_build)(config) };
+        checked(
+            "set guest init",
+            self.init.krun_init_error_message,
+            INIT_PUSH_STR,
+            |e| unsafe { (self.init.krun_init_config_apply)(config, overlay, self.payload, e) },
+        )?;
+        for param in kernel_params {
+            unsafe {
+                (self.krun.krun_payload_append_cmdline)(self.payload, bytes(param.as_bytes()))
+            };
         }
-        checked("set guest init", unsafe {
-            (self.api.krun_set_exec)(self.id, init.as_ptr(), ptr::null(), envp.as_ptr())
-        })
+        let root = self.check(&format!("share {}", dir.display()), |e| unsafe {
+            (self.krun.krun_fs_device_new_read_only)(bytes(ROOT_TAG.as_bytes()), path(dir), e)
+        })?;
+        // Nothing changes `dir` while the VM runs, so the guest keeps file data across
+        // opens instead of reading BusyBox again for each command.
+        const ALWAYS: u32 = 2;
+        self.check("cache the root", |e| unsafe {
+            (self.krun.krun_fs_device_set_cache_policy)(root, ALWAYS, e)
+        })?;
+        unsafe { (self.krun.krun_fs_device_set_overlay)(root, overlay) };
+        self.add_device(root);
+        Ok(())
     }
 ```
 
 1. `reclaim_free_memory`：virtio-balloon の Free Page Reporting 機能を有効にします。ゲスト OS 内で大きなファイルを展開したりビルドしたりしてメモリを消費したあと、そのメモリが解放された際、macOS ではこのモード（`REPLACE = 1`）を設定しておかないと、一度書き込まれた物理メモリページがホスト OS に返却されずワーカープロセスの RSS（常駐メモリ量）が膨らんだままになります。
-2. `add_file`（`krun_fs_add_overlay_file`）：ホストのディレクトリを共有する `virtio-fs` のルート直下に、ホストのディスクには書き込まずメモリ上のバイト列（`data`）を仮想的なファイルとして載せる機能です。後述するように、SSH ホスト秘密鍵などを含む起動スクリプト `/omvm-init` をメモリから直接ゲストへ渡すために使われます。
-3. `set_init`（`krun_set_exec`）：ゲストで最初に起動するプログラム（`/omvm-init`）を指定します。ここで第4引数 `envp` に NULL ポインタを渡してしまうと、`libkrun` は「環境変数が指定されなかったので、ホストプロセスの環境変数（`environ`）をすべてゲストに引き継ぐ」という動作をします。そうなると、ホストのシェルに設定されていた API キーやトークンがゲストのカーネルコマンドライン（`/proc/cmdline`、ゲスト内の全ユーザーが読める）に露出してしまいます。それを防ぐため、明示的に空（カーネルパラメータのみ）の配列 `envp` を渡しています。なお、`libkrun` の実装が最初の NULL 要素でループを止めずに固定長 `MAX_ARGS`（4096要素）まで配列を読み取るため、バッファオーバーランが起きないよう `[ptr::null(); 4096]` の固定長配列を用意しています。
+2. `set_root`：起動用ルートを `virtio-fs` で読み取り専用で共有し、その上にオーバーレイを載せます。
+   - `krun_fs_overlay_add_file` は、メモリ上のバイト列（`data`）を、マウントのルート直下の仮想的なファイルとして追加します。後述するように、SSH ホスト秘密鍵などを含む起動スクリプト `/omvm-init` を、ホストのディスクに書き込まずにゲストへ渡すために使われます。
+   - `krun_init_config_apply` は、libkrun の init とその設定を同じオーバーレイに追加し、カーネルがその init を起動するようにします。設定には、ワークロードとして `/omvm-init` を指定しています。
+   - キャッシュ方針 `Always` により、ゲストはファイルを開き直してもデータのキャッシュを使い続けます。起動用ルートは VM の動作中に変わらないため、コマンドのたびに BusyBox を読み直さずに済みます。
+
+`start` は、ペイロードとデバイスを VM に渡して実行に入ります。
+
+```rust
+// crates/omvm-libkrun/src/lib.rs
+    pub fn start(self) -> Result<()> {
+        self.add_device(self.vsock);
+        unsafe {
+            (self.krun.krun_vmm_builder_payload)(self.vmm, self.payload);
+            (self.krun.krun_vmm_builder_devices)(self.vmm, self.devices);
+        }
+        let vmm = self.check("build VM (check hypervisor access)", |e| unsafe {
+            (self.krun.krun_vmm_builder_build)(self.vmm, e)
+        })?;
+        self.check("enter VM", |e| unsafe {
+            (self.krun.krun_vmm_run_and_exit)(vmm, e)
+        })?;
+        Ok(())
+    }
+```
 
 ## 2.4 ワーカーの起動シーケンス（`src/vmm/mod.rs`）
 
@@ -239,7 +351,7 @@ const CONTROL_PORT: u32 = 6002;
 const FREEZE_PORT: u32 = 6003;
 const ACTION_PORT: u32 = 6004;
 /// The crypto self-tests delay every boot by about 40 ms, as in Kata Containers' guests.
-const KERNEL_PARAMS: &[&CStr] = &[c"cryptomgr.notests=1"];
+const KERNEL_PARAMS: &[&str] = &["cryptomgr.notests=1"];
 
 fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
     let config = vm.config()?;
@@ -252,14 +364,14 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
     let actions = config.actions && !rescue;
     // Bind NAT ports in parallel with libkrun setup.
     let nat = subnet
-        .map(|subnet| nat::launch(&vm.dir(), &config.ports, subnet))
+        .map(|subnet| nat::launch(&vm.dir(), &config, subnet))
         .transpose()?;
 
     let ctx = Context::new()?;
     ctx.set_resources(config.cpu, config.mem)?;
     ctx.reclaim_free_memory()?;
     if config.nested {
-        ctx.enable_nested_virt()?;
+        ctx.enable_nested_virt();
     }
 
     let dns = subnet
@@ -280,16 +392,16 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
         ctx.add_disk(disk.name(), &disk.path(&vm.dir()), false)?;
     }
     ctx.add_disk("base", &base::disk(&vm.dir()), true)?;
-    ctx.map_vsock_port(SSH_PORT, &vm.ssh_socket(), true)?;
-    ctx.map_vsock_port(CONTROL_PORT, &vm.control_socket(), true)?;
-    ctx.map_vsock_port(FREEZE_PORT, &vm.freeze_socket(), true)?;
+    ctx.map_vsock_port(SSH_PORT, &vm.ssh_socket(), true);
+    ctx.map_vsock_port(CONTROL_PORT, &vm.control_socket(), true);
+    ctx.map_vsock_port(FREEZE_PORT, &vm.freeze_socket(), true);
 
     if let Some(host) = agent_socket {
         agent::serve(&vm.agent_socket(), host)?;
-        ctx.map_vsock_port(AGENT_PORT, &vm.agent_socket(), false)?;
+        ctx.map_vsock_port(AGENT_PORT, &vm.agent_socket(), false);
     }
     if actions {
-        ctx.map_vsock_port(ACTION_PORT, &vm.action_socket(), false)?;
+        ctx.map_vsock_port(ACTION_PORT, &vm.action_socket(), false);
     }
 
     // The guest names NICs in the order they are added: the NAT's is eth0.
@@ -319,16 +431,19 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
 
 一般的な VM マネージャー（cloud-init など）では、設定ファイルを入れた ISO イメージや FAT ディスク、あるいは追加の `virtio-fs` マウントを用意してゲストに読ませます。しかし、設定用デバイスを1つ増やしてゲスト内で `mount` コマンドを1回余分に実行するだけでも数ミリ秒のオーバーヘッドが生じます。
 
-`omvm` はデバイスを増やす代わりに、コンパイル時に `include_str!("../guest/omvm-init")` でバイナリに埋め込んだシェルスクリプトの1行目（`#!/bin/sh`）の直後に、シェル変数の代入文（`NAME='VALUE'`）を動的に差し込み、それを先ほどの `krun_fs_add_overlay_file` でメモリ上から `/omvm-init` として提供します。
+`omvm` はデバイスを増やす代わりに、コンパイル時に `include_str!("../guest/omvm-init")` でバイナリに埋め込んだシェルスクリプトの1行目（`#!/bin/sh`）の直後に、シェル変数の代入文（`NAME='VALUE'`）を動的に差し込み、それを先ほどの `krun_fs_overlay_add_file` でメモリ上から `/omvm-init` として提供します。
 
 ```rust
 // src/vmm/mod.rs
 fn set_root(ctx: &Context, dir: &Path, script: &str, variables: Variables) -> Result<()> {
-    ctx.share_dir("/dev/root", &base::root(dir))?;
     // libkrun reads the script for the life of the VM, which is the life of this process.
     let init = variables.after_shebang(script).leak();
-    ctx.add_file("/dev/root", "omvm-init", init.as_bytes(), 0o100700)?;
-    ctx.set_init(c"/omvm-init", KERNEL_PARAMS)
+    ctx.set_root(
+        &base::root(dir),
+        "omvm-init",
+        init.as_bytes(),
+        KERNEL_PARAMS,
+    )
 }
 ```
 
@@ -366,7 +481,7 @@ POSIX シェルにおいて、シングルクォート `'...'` の中では `$` 
 
 ## 2.6 macOS の Hypervisor エンタイトルメントとリンカラッパー
 
-Linux では `/dev/kvm` への読み書き権限があればハイパーバイザを利用できますが、macOS で `Hypervisor.framework`（およびそれを使う `libkrun`）を呼び出すには、実行バイナリ自体に `com.apple.security.hypervisor` というエンタイトルメント（権利証明書）を含めてコード署名（`codesign`）を行う必要があります。署名がないバイナリで `krun_start_enter` を呼ぶと、OS に拒否されてエラーになります。
+Linux では `/dev/kvm` への読み書き権限があればハイパーバイザを利用できますが、macOS で `Hypervisor.framework`（およびそれを使う `libkrun`）を呼び出すには、実行バイナリ自体に `com.apple.security.hypervisor` というエンタイトルメント（権利証明書）を含めてコード署名（`codesign`）を行う必要があります。署名がないバイナリでは、VM の作成が OS に拒否されてエラーになります。
 
 Cargo でビルドしただけでこの署名が自動的に行われるよう、`.cargo/config.toml` と `scripts/link-sign.sh` が連携しています。
 

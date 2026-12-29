@@ -8,7 +8,7 @@ use std::{
 const MAX_ENTRIES: usize = 256;
 
 #[derive(Default)]
-pub(super) struct DnsCache {
+pub struct DnsCache {
     entries: HashMap<Vec<u8>, Entry>,
 }
 
@@ -21,7 +21,7 @@ struct Entry {
 
 impl DnsCache {
     /// Returns a stored response with the query's ID and name case, and TTLs reduced by its age.
-    pub(super) fn get(&self, query: &[u8], question_len: usize, now: Instant) -> Option<Vec<u8>> {
+    pub fn get(&self, query: &[u8], question_len: usize, now: Instant) -> Option<Vec<u8>> {
         let entry = self.entries.get(&key(query, question_len))?;
         if now >= entry.expires {
             return None;
@@ -38,13 +38,7 @@ impl DnsCache {
     }
 
     /// Stores a complete NOERROR or NXDOMAIN response that `response_matches` accepted.
-    pub(super) fn insert(
-        &mut self,
-        query: &[u8],
-        question_len: usize,
-        response: &[u8],
-        now: Instant,
-    ) {
+    pub fn insert(&mut self, query: &[u8], question_len: usize, response: &[u8], now: Instant) {
         let flags = u16::from_be_bytes([response[2], response[3]]);
         if flags & 0x0200 != 0 || !matches!(flags & 0x000f, 0 | 3) {
             return;

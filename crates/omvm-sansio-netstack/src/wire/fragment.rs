@@ -9,7 +9,7 @@ const REASSEMBLY_BITMAP_WORDS: usize = REASSEMBLY_BLOCKS.div_ceil(u64::BITS as u
 const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
-pub(crate) struct Reassembled {
+pub struct Reassembled {
     pub dst: Ipv4Addr,
     pub protocol: u8,
     pub id: u16,
@@ -18,7 +18,7 @@ pub(crate) struct Reassembled {
 }
 
 impl Reassembled {
-    pub(crate) fn packet(&self) -> Packet<'_> {
+    pub fn packet(&self) -> Packet<'_> {
         Packet {
             dst: self.dst,
             protocol: self.protocol,
@@ -47,12 +47,12 @@ struct Assembly {
 /// Bounded IPv4 reassembly cache. Overlapping or inconsistent fragments discard
 /// their entire datagram; incomplete datagrams expire after 30 seconds.
 #[derive(Default)]
-pub(crate) struct Reassembler {
+pub struct Reassembler {
     entries: Vec<Assembly>,
 }
 
 impl Reassembler {
-    pub(crate) fn push(&mut self, packet: Packet<'_>, now: Instant) -> Option<Reassembled> {
+    pub fn push(&mut self, packet: Packet<'_>, now: Instant) -> Option<Reassembled> {
         self.entries
             .retain(|entry| now.saturating_duration_since(entry.updated) < REASSEMBLY_TIMEOUT);
         let end = packet.offset.checked_add(packet.payload.len())?;
@@ -140,7 +140,7 @@ impl Reassembler {
 /// Splits an unfragmented Ethernet/IPv4 frame into Ethernet frames no larger than
 /// `mtu` bytes of IPv4 packet data. Only generated IPv4 headers without options
 /// are accepted; each returned fragment has a recalculated header checksum.
-pub(crate) fn ip_fragments(frame: &[u8], id: u16, mtu: usize) -> Option<Vec<Vec<u8>>> {
+pub fn ip_fragments(frame: &[u8], id: u16, mtu: usize) -> Option<Vec<Vec<u8>>> {
     if frame.len() < ETH_LEN + IPV4_MIN_LEN
         || be16(frame, 12)? != 0x0800
         || mtu < IPV4_MIN_LEN + 8

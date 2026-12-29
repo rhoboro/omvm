@@ -15,7 +15,7 @@ omvm start
     └ omvm __worker（vmm::worker）
        ├ libkrun に構成を渡す
        ├ ネットワーク（NAT 子プロセス、プライベートネットワーク）を始める
-       └ krun_start_enter ──────────────→ libkrunfw のカーネル
+       └ krun_vmm_run_and_exit ─────────→ libkrunfw のカーネル
                                            └ libkrun の init
                                               └ /omvm-init（起動用ルート上）
                                                  ├ ディスクをマウントし、ネットワークを設定する
@@ -55,7 +55,8 @@ omvm は複数のプロセスで動きます。CLI、起動中の VM ごとの�
 
 ### ディスク上の状態
 
-- `src/config.rs` / `src/vm.rs`：前者は保存する設定、後者は VM の作成と状態ディレクトリを扱います。
+- `crates/omvm-sansio-model/`：VM 設定、名前の検証、ポート割り当て、プライベートネットワークのアドレスとホスト名を扱います。
+- `src/vm.rs`：VM の作成と状態ディレクトリを扱います。
 - `src/disk.rs`：イメージの作成、容量の取得、ストレージの差し替えを扱います。容量は設定に保存せず、イメージから読みます。
 - `src/base.rs`：ベース（Alpine minirootfs の起動用ルートと、OpenSSH・socat 入りの Ubuntu イメージ）を作ります。空の ext4 を使い捨て VM（`omvm __build`）につなぎ、ゲストの root で書き込むので、ホストの OS によらず所有者が正しくなります。成功したときだけ `.base/` と差し替え、`create` はこれを複製します。
   旧ベースを退避してから新しいベースを公開します。途中で中断した場合は、次にベースを使う操作で旧ベースを復元します。
@@ -64,8 +65,8 @@ omvm は複数のプロセスで動きます。CLI、起動中の VM ごとの�
 - `src/file.rs`：複数のモジュールが使うファイル操作です。リネームによるファイルの置き換えなどです。
 - `src/atomic_dir.rs`：VM・ベース・イメージのディレクトリを、作業用やゴミ箱用のディレクトリを経由して丸ごと作成・削除します。
 - `src/lock.rs`：ライフサイクルロックと状態ディレクトリのロックです（[ロックと排他制御](#ロックと排他制御)を参照）。
-- `src/name.rs`：VM・イメージ・スクリプト・アクションの名前を検証します。
-- `src/network/`：プライベートネットワークです。`mod.rs` は状態ディレクトリのロックの下で `networks.conf` を読み書きし、サブネットとアドレスを割り当て、各ゲストの名前一覧を作ります。`sync.rs` は変更後に起動中のゲストの `/etc/hosts` を更新します。
+- `src/name.rs`：ディレクトリから有効な名前を列挙し、`omvm-sansio-model` の名前検証関数を再エクスポートします。
+- `src/network/`：プライベートネットワークです。`mod.rs` は状態ディレクトリのロックの下で `networks.conf` を更新します。`sync.rs` は変更後に起動中のゲストの `/etc/hosts` を更新します。
 
 ### VM の実行
 
@@ -73,6 +74,7 @@ omvm は複数のプロセスで動きます。CLI、起動中の VM ごとの�
 - `src/vmm/`：VM を動かすワーカープロセス（`omvm __worker`）です。`mod.rs` に起動手順の全体とワーカーを起動するコマンドがあります。NAT モジュールはゲストの NAT を担う `omvm __nat` 子プロセスを設定して起動します。`lan.rs` はプライベートネットワークの NIC を追加し、ワーカー間でフレームを転送します（[network.md](network.md#プライベートネットワーク)を参照）。SSH エージェントの中継（vsock → `/run/ssh-agent.sock`）と start.d フックも `omvm-init` が起動時に始めるので、`start` は SSH が応答した時点で終わります。ワーカーが `SIGTERM` を受けると `ctl.sock` と同じ停止を要求するので、ゲストはページキャッシュを書き戻してから電源を切ります。macOS では、「アプリのバックグラウンドアクティビティ」でオフのアプリを終了すると、そのアプリの SSH 接続から起動したワーカーに `loginwindow` がこのシグナルを送ります。
 - `crates/omvm-libkrun/`：libkrun の C API の安全なラッパーです。`dl.rs` が共有ライブラリを読み込みます。
 - `crates/omvm-nat/`：`omvm __nat` 子プロセスが動かすゲストの IPv4 NAT です。フレームが中をどう通るかは `lib.rs` に書いてあります。
+- `crates/omvm-sansio-netstack/`：I/O を行わず、パケットの読み書き、IPv4 の再構築、TCP の状態管理、DNS メッセージとキャッシュを扱います。
 - `crates/omvm-pin/`：強制停止でシグナルを送るワーカーへのハンドルです（[ロックと排他制御](#ロックと排他制御)を参照）。
 - `guest/`：ゲストの起動・停止を担います。ワーカーが起動のたびにメモリから起動用ルートの `/omvm-init` として提供します。ディスクのラベル、ネットワーク、vsock のポートなどの値は Rust 側で定義し、ワーカーがスクリプトの先頭に変数として書き込みます。`omvm-build` はベースを作る使い捨て VM で動きます。`omvm-action` はホストアクションを呼ぶゲスト側のコマンドで、`--actions` の VM でワーカーが変数で `omvm-init` に渡します。`omvm-hosts` はプライベートネットワークの名前を `/etc/hosts` に書くスクリプトで、起動時は `omvm-init` が、変更時は CLI が SSH 経由で実行します。`omvm-stats` はリソース使用量を表示するスクリプトで、`omvm stats` が SSH 経由で実行します。
 - `src/guest.rs`：`guest/` のスクリプトを埋め込み、ホストとスクリプトの間の取り決めを定義します。変数名、`ctl.sock` と `freeze.sock` での応答、ホストが読むコンソールの行です。ゲストのシェルに渡す語のクォートと、ゲストの出力をホストの端末に表示できる形にする処理もここにあります。テストでスクリプトがこの定義と一致することを確かめます。
@@ -81,7 +83,8 @@ omvm は複数のプロセスで動きます。CLI、起動中の VM ごとの�
 
 - `src/ssh.rs`：ホストからの SSH 接続を扱います。生成した `ssh_config` の `ProxyCommand` は `omvm __proxy` を呼びます。停止中の VM は `init.sh` なしで起動し、その後 `ssh.sock`（ゲストの vsock 22 番）に中継します。設定ディレクトリは `ProxyCommand` とワーカーの引数で渡すため、エディタなどに `OMVM_CONFIG_DIR` は不要です。
 - `src/guest_script.rs`：ゲストスクリプト（SSH で渡すシェルスクリプト）を扱います。新しい VM で一度だけ設定ディレクトリの `init.sh` を実行します。`run` は `scripts/NAME.sh` を実行します。例は [recipes.md](recipes.md) にあります。選んだスクリプトだけを渡すため、更新は既存の VM にも反映されます。
-- `src/action/`：ホストアクションです。ワーカーの中で `mod.rs` がゲストからの要求（vsock → `action.sock`）を受け、補助プロセスの `monitor.rs` を通して設定ディレクトリの `actions/NAME` を実行します。`path.rs` はスクリプトの `PATH` をホストユーザーのログインシェルから取得します。`control.rs` は CLI のために実行中のアクションの一覧表示とキャンセルを扱います。ゲストとホストがやり取りする内容は `protocol.rs` で定義します。
+- `src/action/`：ホストアクションです。ワーカーの中で `mod.rs` がゲストからの要求（vsock → `action.sock`）を受け、補助プロセスの `monitor.rs` を通して設定ディレクトリの `actions/NAME` を実行します。`path.rs` はスクリプトの `PATH` をホストユーザーのログインシェルから取得します。`control.rs` は CLI のために実行中のアクションの一覧表示とキャンセルを扱います。
+- `crates/omvm-sansio-action/`：ゲストから受け取ったバイト列を解析し、アクションのトークン、キャンセル、終了ステータスを管理します。
 - `src/sys.rs`：SSH プロキシ・アクションの補助プロセス・プライベートネットワークが使う poll(2)、ソケットのバッファサイズ、macOS で相手が閉じた後も失敗しない Unix ソケットの操作、特定の子プロセスだけへのディスクリプタの受け渡し、シェルと同じ形の終了ステータスです。
 - `src/wait.rs`：期限までの条件のポーリングです。
 - `src/parallel.rs`：複数の VM に同じ処理を数台ずつ並行して行います。
@@ -105,11 +108,11 @@ omvm は複数のプロセスで動きます。CLI、起動中の VM ごとの�
 
 ## プライベートネットワークの実装
 
-`Networks::change` は状態ディレクトリのロックの下で `networks.conf` を変更し、世代を1つ進めて保存します。`network create` と `network delete` はこれだけです。VM の所属を変える `create --network`、`update --network`/`--no-network`、`delete` は、VM のライフサイクルロックも取ってから `Networks::set` を呼びます。
+`network::change` は状態ディレクトリのロックの下で `networks.conf` を変更し、世代を1つ進めて保存します。`network create` と `network delete` はこれだけです。VM の所属を変える `create --network`、`update --network`/`--no-network`、`delete` は、VM のライフサイクルロックも取ってから `network::set` を呼びます。
 
 ```text
 CLI                                   ワーカー                         ゲスト
-Networks::change（networks.conf）
+network::change（networks.conf）
  └ Change::sync（ロックなし）
     └ 名前が変わる起動中の VM ─ SSH ──────────────────────────→ omvm-hosts
                                       lan::start
@@ -123,7 +126,7 @@ Networks::change（networks.conf）
 
 ワーカーは起動時の `networks.conf` から NIC を決めます。所属を変えられるのは停止中の VM だけなので、起動中に NIC は変わりません。
 
-ゲストが持つ名前の世代は、起動後に `sync::record_boot`、反映後に `sync::update` が記録します。`Networks::set` はこれを見て、外れたアドレスを再利用します。
+ゲストが持つ名前の世代は、起動後に `sync::record_boot`、反映後に `sync::update` が記録します。`network::set` が対象の稼働中ゲストの世代を集め、`Networks::set` がその情報から再利用できるアドレスを決めます。
 
 フレームの転送、名前の書き込み、世代の扱いは [network.md](network.md#プライベートネットワーク) を参照してください。
 

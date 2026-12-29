@@ -95,7 +95,7 @@ OMVM_BIN=$PWD/target/release/omvm OMVM_BENCH_BASE=$OMVM_HOME/.base \
 
 ## 方針
 
-- 新しいバージョンは以前のバージョンが書いたディスク上の状態を読めなければなりません。追加項目の既定値は従来の挙動に合わせます。他に互換性を保つ方法がない場合に限り `src/main.rs` の `FORMAT` を上げ、その場合は以前の形式を拒否します。1.0 になるまでは、移行処理を書きません。
+- 新しいバージョンは以前のバージョンが書いたディスク上の状態を読めなければなりません。追加項目の既定値は従来の挙動に合わせます。他に互換性を保つ方法がない場合に限り `crates/omvm-sansio-model/src/lib.rs` の `FORMAT` を上げ、その場合は以前の形式を拒否します。1.0 になるまでは、移行処理を書きません。
 - `omvm __proxy STATE CONFIG NAME`、`ctl.sock` での停止要求、`freeze.sock` での凍結のやり取り、`actctl.sock` の `list` と `cancel ID`、`lease` の1行目の PID は変えません。停止中の VM には起動したリリースの `ssh_config` が残り、起動中の VM はワーカーとゲストのブートストラップが起動したリリースのまま動くためです。
 - [recipes.md](recipes.md) のスクリプトは一例です。スクリプトが暗黙に頼る独自関数や環境変数を `omvm` 側で用意しません。
 - ドキュメントは英語版が基本です。変更するときは日本語版（`README.ja.md`、`docs/ja/`）も合わせて直します。

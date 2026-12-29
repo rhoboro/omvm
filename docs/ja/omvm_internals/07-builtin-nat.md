@@ -4,9 +4,9 @@
 
 前章では、ワーカーの子プロセスとして起動される `omvm __nat` のライフサイクルを見ました。本章では、その中身である `crates/omvm-nat` クレートを詳しく紐解きます。
 
-`crates/omvm-nat` は、`libc` 以外に依存しない Rust 製の組み込み IPv4 NAT スタックです。メモリ使用量が少なく高速です。計測値は [performance.md](../performance.md) にあります。
+`omvm-nat` はソケットとイベントループを管理します。外部依存のない `omvm-sansio-netstack` は、I/O を行わずにパケットとプロトコルの状態を処理します。計測値は [performance.md](../performance.md) にあります。
 
-このクレートの中に、ARP、IPv4 フラグメント再構築、TCP ステートマシンと輻輳制御、UDP NAT、ICMP Echo / エラー伝搬、そして DNS キャッシュリゾルバがどのように実装されているのかを見ていきましょう。
+両クレートで、ARP、IPv4 フラグメント再構築、TCP ステートマシンと輻輳制御、UDP NAT、ICMP Echo / エラー伝搬、そして DNS キャッシュリゾルバがどのように実装されているのかを見ていきましょう。
 
 ## 7.1 周辺知識：ソケットベース NAT と TCP/IP プロトコルの勘所
 
@@ -45,19 +45,19 @@ graph LR
 
 1. ゲスト側に対しては「L2/L3/L4 のパケット処理（ゲートウェイ `10.0.2.2`）」として振る舞い、ホスト側に対しては「通常のソケット API を呼ぶアプリケーション」として振る舞います。
    なぜなら、ホスト側で生の IP パケット（Raw Socket）を送受信するには `root` 権限が必要ですが、`TcpStream` や `UdpSocket` なら一般ユーザー権限で作れるからです。
-2. したがって、TCP 通信では `omvm-nat` 自身がゲストの TCP コネクションを終端（3ウェイハンドシェイク、シーケンス番号管理、ACK 応答、フロー制御、再送制御）し、ペイロードのバイト列を取り出してホストの `TcpStream` に流し込みます（逆方向も同様です）。
+2. `omvm-sansio-netstack` がゲストの TCP コネクションを終端し、ハンドシェイク、シーケンス番号、ACK、フロー制御、再送を管理します。`omvm-nat` がこの TCP 実装とホストの `TcpStream` の間でバイト列を受け渡します。
 3. 1の補数和チェックサム（Internet Checksum）：
    IPv4、TCP、UDP、ICMP のヘッダやペイロードには、16ビットワード単位で1の補数和（桁上がりを最下位ビットに足し戻す加算）を取り、最後にビット反転させたチェックサムが含まれます。この計算は全パケットに対して走るため、高速化が重要です。
 
 ## 7.2 パケットのエンコード・デコードと高速チェックサム（`wire.rs`）
 
-`crates/omvm-nat/src/wire.rs` は、イーサネットフレーム、ARP、IPv4 ヘッダ、フラグメント分割・再構築（`wire/fragment.rs`）、そして TCP/UDP/ICMP パケットのパースと構築を担います。
+`crates/omvm-sansio-netstack/src/wire.rs` は、イーサネットフレーム、ARP、IPv4 ヘッダ、フラグメント分割・再構築（`wire/fragment.rs`）、そして TCP/UDP/ICMP パケットのパースと構築を担います。
 
 特に注目したいのが、`wire.rs` の `checksum` と `add_words` 関数です。
 
 ```rust
-// crates/omvm-nat/src/wire.rs
-pub(crate) fn checksum(data: &[u8]) -> u16 {
+// crates/omvm-sansio-netstack/src/wire.rs
+pub fn checksum(data: &[u8]) -> u16 {
     let mut sum = 0;
     add_words(&mut sum, data);
     !fold(sum)
@@ -152,7 +152,9 @@ fn fold(mut sum: u32) -> u16 {
 
 ## 7.4 ユーザー空間 TCP の実装（`tcp.rs`, `tcp/*`）
 
-`crates/omvm-nat/src/tcp.rs` とそのサブモジュール群は、RFC 9293（TCP 基本仕様）、RFC 5681 / 6582（NewReno 輻輳制御）、RFC 6298（RTO 計算）、RFC 6528（ISN 生成）に準拠したコンパクトな TCP 実装です。
+`crates/omvm-sansio-netstack/src/tcp.rs` とそのサブモジュールが TCP の状態遷移、NewReno 輻輳制御、再送タイマーを管理します。`omvm-nat` は初期シーケンス番号を生成し、セグメント、ホストから受け取ったバイト列、現在時刻を渡します。
+
+`omvm-nat` の `Tcp::drive` は、接続開始、ゲストのセグメント受信、タイマー満了を含むホストの `poll` 結果を 1 件ずつ処理します。次のイベントに進む前やフローを削除する前に、`poll_transmit()` が `None` を返すまで送信セグメントを取り出すため、切断時の最後の ACK や RST も送信できます。TCP 側はヘッダーを送信順に保持し、ペイロードは再送キューから借用するので、送信用に複製する必要はありません。
 
 ### 1. コネクション確立の流れ（アウトバウンドとインバウンド）
 
@@ -168,7 +170,7 @@ fn fold(mut sum: u32) -> u16 {
 65520 バイトのジャンボ MTU を活かすため、`omvm-nat` はゲストに対して最大 1 MiB（`MAX_RECV_BUFFER`、ウィンドウスケールシフト `WINDOW_SCALE = 4`）の受信ウィンドウを提供します。
 
 ```rust
-// crates/omvm-nat/src/tcp/receive.rs
+// crates/omvm-sansio-netstack/src/tcp/receive.rs
     /// Receiver SWS avoidance (RFC 9293 section 3.8.6.2.2): open the window only by at
     /// least a segment or half the buffer, and never move its right edge left.
     pub(super) fn window_to_offer(&self) -> usize {
@@ -221,11 +223,11 @@ fn fold(mut sum: u32) -> u16 {
         if message.len() < 8
             || message[0] != 0
             || message[1] != 0
-            || (cfg!(target_os = "macos") && message[4..6] != self.guest_id.to_be_bytes())
+            || (cfg!(target_os = "macos") && message[4..6] != guest_id.to_be_bytes())
         {
             return Ok(None);
         };
-        message[4..6].copy_from_slice(&self.guest_id.to_be_bytes());
+        message[4..6].copy_from_slice(&guest_id.to_be_bytes());
         message[2..4].fill(0);
         let checksum = crate::wire::checksum(message);
         message[2..4].copy_from_slice(&checksum.to_be_bytes());
@@ -234,7 +236,7 @@ fn fold(mut sum: u32) -> u16 {
 ここでも Linux と macOS のカーネルの挙動の違いが丁寧に吸収されています。
 
 - Linux の非特権 ping ソケットは、送信時にカーネルが ICMP Identifier をソケットのローカルポート番号に書き換え、そのソケット宛ての Echo Reply だけを（IPv4 ヘッダを除いた ICMP メッセージ先頭から）返してくれます。
-- 一方 macOS の非特権 ping ソケットは、受信バッファの先頭に IPv4 ヘッダが付いた状態で返り、さらに他のプロセスの Echo Reply まで届くことがあります。そのため macOS では IPv4 ヘッダ長（`usize::from(buf[0] & 0x0f) * 4`）だけ読み飛ばし、Identifier（`message[4..6]`）が `self.guest_id` と一致するかを検査しています。そして最後に `guest_id` を書き戻して ICMP チェックサムを再計算し、ゲストへ返します。
+- 一方 macOS の非特権 ping ソケットは、受信バッファの先頭に IPv4 ヘッダが付いた状態で返り、さらに他のプロセスの Echo Reply まで届くことがあります。そのため macOS では IPv4 ヘッダ長（`usize::from(buf[0] & 0x0f) * 4`）だけ読み飛ばし、Identifier（`message[4..6]`）が `guest_id` と一致するかを検査しています。そして最後に `guest_id` を書き戻して ICMP チェックサムを再計算し、ゲストへ返します。
 
 ### 3. ホストが受信した ICMP エラーの伝搬（`icmp/host_error.rs`）
 
@@ -250,7 +252,7 @@ Linux には `setsockopt(fd, IPPROTO_IP, IP_RECVERR, 1)` という機能があ�
 
 1. ローカルの名前（`dns/hosts.rs`）：
    `host.omvm.internal` はゲートウェイのアドレスに解決します。ホストの `/etc/hosts` に書かれている開発用のホスト名（A / AAAA レコード）があれば、外部に問い合わせることなくその場で応答を組み立てて返します（ファイル更新時刻 `mtime` と inode を監視し、変更されたときだけ再パースします）。
-2. TTL 連動キャッシュ（`dns/cache.rs`、UDP クエリ用）：
+2. TTL 連動キャッシュ（`crates/omvm-sansio-netstack/src/dns/cache.rs`、UDP クエリ用）：
    一度解決した応答は、レコードの最小 TTL の範囲内でメモリ上にキャッシュします。次回同じ質問が来た際は、クエリ ID を書き換えて残りの経過時間（秒）を各レコードの TTL から減算し、わずか約 33 マイクロ秒で即座に応答します。CNAME チェーンの先にレコードが存在しないネガティブ応答（NODATA / NXDOMAIN）も SOA の最小 TTL に従って正しくキャッシュします。
 3. アップストリームへのフォワードと macOS `mDNSResponder` 連携（`dns/system.rs`）：
    Linux ではホストの `/etc/resolv.conf` から最大8個のネームサーバーを読んでフォワードします。

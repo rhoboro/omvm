@@ -1,6 +1,6 @@
 //! Nonblocking host socket setup and I/O, including platform-specific SIGPIPE handling.
 
-use super::{MAX_BUFFER, Reply, Tcp};
+use super::{MAX_BUFFER, Tcp};
 use crate::sys::retryable;
 use std::{
     io, mem,
@@ -54,62 +54,35 @@ impl HostSocket {
 }
 
 impl Tcp {
-    pub(super) fn flush_socket(&mut self, mut ack_needed: bool, send: &mut impl FnMut(Reply<'_>)) {
-        let mut wrote = false;
-        while !self.rx.is_empty() && self.connect_deadline().is_none() {
-            let (first, second) = self.rx.as_slices();
-            let mut bytes = if first.is_empty() { second } else { first };
-            let mut flags = send_flags();
-            // Send the guest's urgent octet alone with MSG_OOB, which marks it as urgent.
-            if let Some(urgent) = self.rx_urgent {
-                let front = self.rcv_nxt.wrapping_sub(self.rx.len() as u32);
-                match urgent.wrapping_sub(front) as usize {
-                    0 => {
-                        bytes = &bytes[..1];
-                        flags |= libc::MSG_OOB;
-                    }
-                    offset if offset < bytes.len() => bytes = &bytes[..offset],
-                    _ => {}
-                }
+    pub(super) fn flush_socket(&mut self) -> bool {
+        while self.connect_deadline().is_none() {
+            let (bytes, urgent) = self.endpoint.received();
+            if bytes.is_empty() {
+                break;
             }
+            let flags = send_flags() | if urgent { libc::MSG_OOB } else { 0 };
             let result =
                 unsafe { libc::send(self.fd(), bytes.as_ptr().cast(), bytes.len(), flags) };
             if result > 0 {
-                if flags & libc::MSG_OOB != 0 {
-                    self.rx_urgent = None;
-                }
-                self.rx.drain(..result as usize);
-                wrote = true;
+                self.endpoint.consume(result as usize);
             } else if result < 0 && !retryable(&io::Error::last_os_error()) {
-                self.reset_and_close(send);
-                return;
+                self.endpoint.reset_and_close();
+                return false;
             } else {
                 break;
             }
         }
-        // A window update, sent only when receiver SWS avoidance opens the window.
-        ack_needed |= wrote && self.window_to_offer() > self.receive_window();
-        if self.peer_fin && self.rx.is_empty() && !self.rx_fin {
-            self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+        if self.endpoint.acknowledge_received() {
             if self.host.is_some() {
                 unsafe { libc::shutdown(self.fd(), libc::SHUT_WR) };
             } else {
-                self.socket_eof = true;
+                self.endpoint.eof();
             }
-            self.rx_fin = true;
-            ack_needed = true;
         }
-        if ack_needed {
-            self.emit_ack(send);
-        }
+        true
     }
 
-    pub(super) fn read_socket(
-        &mut self,
-        bytes: &mut [u8],
-        now: Instant,
-        send: &mut impl FnMut(Reply<'_>),
-    ) {
+    pub(super) fn read_socket(&mut self, bytes: &mut [u8], now: Instant) -> bool {
         let mut budget = if self.dns.is_some() {
             DNS_READ_BUDGET
         } else {
@@ -117,14 +90,14 @@ impl Tcp {
         };
         // recv stops at the urgent mark, so check for it on POLLPRI and after short reads.
         let mut check_mark = self.oob_pending;
-        while !self.socket_eof {
+        loop {
             let capacity = self.tx_room().min(bytes.len()).min(budget);
             if capacity == 0 {
                 break;
             }
             // SAFETY: the descriptor stays open while the flow holds its stream.
             if check_mark && self.dns.is_none() && unsafe { sockatmark(self.fd()) } == 1 {
-                self.tx_urgent = Some(self.snd_nxt.wrapping_add(self.tx.len() as u32));
+                self.endpoint.mark_urgent();
                 self.oob_pending = false;
             }
             let count = unsafe { libc::recv(self.fd(), bytes.as_mut_ptr().cast(), capacity, 0) };
@@ -134,20 +107,22 @@ impl Tcp {
                 budget -= count;
                 if let Some(dns) = &mut self.dns {
                     dns.refresh(now);
-                    dns.receive_responses(&bytes[..count], &mut self.tx);
+                    dns.receive_responses(&bytes[..count], self.endpoint.framed_buffers().1);
                 } else {
-                    self.tx.extend(&bytes[..count]);
+                    self.endpoint.transmit(&bytes[..count]);
                 }
             } else if count == 0 {
-                self.socket_eof = true;
+                self.endpoint.eof();
                 break;
             } else {
                 if !retryable(&io::Error::last_os_error()) {
-                    self.reset_and_close(send);
+                    self.endpoint.reset_and_close();
+                    return false;
                 }
                 break;
             }
         }
+        true
     }
 }
 

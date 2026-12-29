@@ -16,7 +16,7 @@ Instead of attaching a guest's virtual NIC (`virtio-net`) to a privileged kernel
 
 ### 2. Unix Datagram Sockets (`AF_UNIX`, `SOCK_DGRAM`)
 
-Unix domain sockets come in two flavors: byte-stream (`SOCK_STREAM`) and datagram (`SOCK_DGRAM`). Carrying Ethernet frames over a stream socket requires length-prefix framing to preserve packet boundaries. Over a Unix datagram socket (`SOCK_DGRAM`), each `send` / `sendto` call corresponds to exactly one `recv` / `recvfrom` call, preserving Ethernet frame boundaries naturally. `libkrun`'s `krun_add_net_unixgram` API takes a Unix datagram socket descriptor and wires it directly to a guest `virtio-net` device.
+Unix domain sockets come in two flavors: byte-stream (`SOCK_STREAM`) and datagram (`SOCK_DGRAM`). Carrying Ethernet frames over a stream socket requires length-prefix framing to preserve packet boundaries. Over a Unix datagram socket (`SOCK_DGRAM`), each `send` / `sendto` call corresponds to exactly one `recv` / `recvfrom` call, preserving Ethernet frame boundaries naturally. `libkrun`'s `krun_net_device_new_unixgram_fd` API takes a Unix datagram socket descriptor and wires it directly to a guest `virtio-net` device.
 
 On macOS, however, Unix datagram sockets have a tiny default buffer: `SO_RCVBUF` defaults to 4 KiB and `SO_SNDBUF` to ~2 KiB. Without adjustment, large frames cannot be sent at all, and TCP bursts immediately overflow the receive queue and drop frames. `src/sys.rs` enlarges both ends of every datagram socket pair to 1 MiB send / 4 MiB receive:
 
@@ -65,7 +65,7 @@ eth0 ─ virtio-net ─ libkrun ─ connected Unix datagrams ─ omvm __nat ─ 
 Why run the NAT stack in a child process rather than a thread inside `__worker`?
 
 1. Descriptor limit isolation: The NAT stack may open up to 1,024 concurrent socket flows plus DNS sockets and listeners, raising its own `RLIMIT_NOFILE` limit (`flow_limit` in `crates/omvm-nat/src/lib.rs`). Running in a separate process keeps its file descriptor table completely separate from `libkrun`.
-2. Deterministic port release tracking (`nat.lease`): When a guest powers off, `libkrun` calls `exit(3)` directly inside `__worker`. By holding `<VM>/nat.lease` inside `__nat`, `omvm stop` can wait until `__nat` has closed every forwarded `127.0.0.1:HOST` listener before returning.
+2. Deterministic port release tracking (`nat.lease`): When a guest powers off, `libkrun` calls `_exit(2)` directly inside `__worker`. By holding `<VM>/nat.lease` inside `__nat`, `omvm stop` can wait until `__nat` has closed every forwarded `127.0.0.1:HOST` listener before returning.
 
 Let us look at `launch`, `Pending::connect`, and `worker` in `src/vmm/nat.rs`:
 
@@ -98,7 +98,7 @@ impl Pending {
     }
 }
 
-pub fn launch(vm_dir: &Path, ports: &[PortMapping], subnet: NatSubnet) -> Result<Pending> {
+pub fn launch(vm_dir: &Path, config: &Config, subnet: NatSubnet) -> Result<Pending> {
     wait_for_exit(vm_dir)?;
     let lease = lock::open(&vm_dir.join(LEASE))?;
     match lease.try_lock() {
@@ -114,7 +114,8 @@ pub fn launch(vm_dir: &Path, ports: &[PortMapping], subnet: NatSubnet) -> Result
         .arg(lease.as_raw_fd().to_string())
         .arg(subnet.guest().to_string())
         .arg(subnet.gateway().to_string())
-        .args(ports.iter().map(ToString::to_string))
+        .args(config.ports.iter().map(ToString::to_string))
+        .args(config.host_ports.iter().map(ToString::to_string))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     sys::inherit_fd(&mut command, frames.as_raw_fd());
@@ -175,7 +176,7 @@ retired net1 172.16.0.3 3
 `networks.conf` does not store MAC addresses. Because subnets across private networks are guaranteed not to overlap, each NIC's 6-byte MAC address is derived directly from its 4-byte IPv4 address `[a, b, c, d]` as `02:00:a:b:c:d` (where `0x02` marks a locally administered unicast MAC address):
 
 ```rust
-// src/network/mod.rs
+// crates/omvm-sansio-model/src/network.rs
 /// The MAC address of the NIC with `ip`: 02:00: and the address's four bytes.
 /// Subnets do not overlap, so neither do these.
 pub fn mac(ip: Ipv4Addr) -> [u8; 6] {
@@ -193,12 +194,12 @@ Consider what would happen if `old-api` (`172.16.0.1`) were deleted and `new-api
 To prevent stale name resolution from ever pointing at a newly assigned VM, `Networks` increments `generation` on every change and places vacated IP addresses into `retired`:
 
 ```rust
-// src/network/mod.rs
+// crates/omvm-sansio-model/src/network.rs
     pub fn set(
         &mut self,
         vm: &str,
         nets: &[String],
-        applied: impl Fn(&str) -> Option<u64>,
+        applied: &BTreeMap<String, u64>,
     ) -> Result<()> {
         self.check_join(vm, nets)?;
         let members = &self.members;
@@ -206,7 +207,7 @@ To prevent stale name resolution from ever pointing at a newly assigned VM, `Net
             members
                 .iter()
                 .filter(|m| m.net == r.net)
-                .any(|m| applied(&m.vm).is_some_and(|g| g < r.generation))
+                .any(|m| applied.get(&m.vm).is_some_and(|&g| g < r.generation))
         });
         let generation = self.generation + 1;
         let leaving = self
@@ -219,7 +220,7 @@ To prevent stale name resolution from ever pointing at a newly assigned VM, `Net
         }));
 ```
 
-The host tracks the last generation written to each guest in `<VM>/hosts-generation` (`applied(&m.vm)`). A `Retired` address is kept out of circulation until every currently running VM on that network has recorded a generation `>= r.generation` (stopped VMs return `None` from `applied` because they will receive the latest generation on their next boot).
+The host tracks the last generation written to each guest in `<VM>/hosts-generation` (`applied.get(&m.vm)`). A `Retired` address is kept out of circulation until every currently running VM on that network has recorded a generation `>= r.generation` (stopped VMs are omitted from `applied` because they will receive the latest generation on their next boot).
 
 ## 6.4 The In-Worker L2 Frame Switch (`src/vmm/lan.rs`)
 
@@ -240,17 +241,14 @@ graph LR
     LanA <-->|Unix datagrams| LanB
 ```
 
-Let us examine `forward_guest_frame` and `forward_peer_frame` in `src/vmm/lan.rs`:
+`lan::destination` and `lan::source` in `omvm-sansio-netstack` inspect the frames. The worker forwards them in `src/vmm/lan.rs`:
 
 ```rust
 // src/vmm/lan.rs
     fn forward_guest_frame(&mut self, port: usize, frame: &[u8]) {
-        let mac = self.ports[port].mac;
-        if frame.len() < ETHERNET_HEADER || frame[6..12] != mac || claims_other_address(frame, mac)
-        {
+        let Some(destination) = lan::destination(frame, self.ports[port].mac) else {
             return;
-        }
-        let destination: Mac = frame[..6].try_into().expect("six bytes");
+        };
         let broadcast = destination[0] & 1 == 1;
         if broadcast || self.peers.get(&destination).is_none_or(|p| p.port != port) {
             self.refresh();
@@ -274,10 +272,9 @@ Let us examine `forward_guest_frame` and `forward_peer_frame` in `src/vmm/lan.rs
     /// Passes a frame to the guest if it comes from the worker of the peer with its source
     /// address.
     fn forward_peer_frame(&mut self, frame: &[u8], from: &SocketAddr) {
-        if frame.len() < ETHERNET_HEADER {
+        let Some(source) = lan::source(frame) else {
             return;
-        }
-        let source: Mac = frame[6..12].try_into().expect("six bytes");
+        };
         let sender = |peers: &HashMap<Mac, Peer>| {
             peers
                 .get(&source)

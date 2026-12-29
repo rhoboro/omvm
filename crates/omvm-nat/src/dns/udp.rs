@@ -1,6 +1,7 @@
 //! Per-query, nonblocking UDP DNS forwarding.
 
-use super::{cache::DnsCache, hosts, wire};
+use super::{hosts, wire};
+use omvm_sansio_netstack::dns::DnsCache;
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr, UdpSocket},

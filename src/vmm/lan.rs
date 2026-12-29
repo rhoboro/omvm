@@ -3,9 +3,10 @@
 //! on those networks. docs/network.md#private-networks describes how frames travel and
 //! how workers find their peers.
 use crate::guest::{self, Variables};
-use crate::network::{self, Networks};
+use crate::network;
 use crate::{Result, sys, vm::Vm};
 use omvm_libkrun::Context;
+use omvm_sansio_netstack::{lan, wire::Mac};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
@@ -16,18 +17,15 @@ use std::time::{Duration, Instant};
 
 /// The largest frame passed on: what fits a 16-bit length, which no MTU exceeds.
 const MAX_FRAME: usize = 1 << 16;
-const ETHERNET_HEADER: usize = 14;
 /// Datagrams read from one socket per poll, so the others are not starved.
 const MAX_DATAGRAMS: usize = 64;
 /// How often frames to or from unknown VMs make the peers be read again.
 const RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 
-type Mac = [u8; 6];
-
 /// Attaches a NIC for each of the VM's networks and starts forwarding. Returns the
 /// variables that tell `/omvm-init` the NICs and names.
 pub fn start(ctx: &Context, vm: &Vm) -> Result<Variables> {
-    let networks = Networks::load(vm.state())?;
+    let networks = network::load(vm.state())?;
     let mut ports = vec![];
     let mut ifaces = String::new();
     for m in networks.of(vm.name()) {
@@ -151,23 +149,22 @@ impl Router {
     /// Rereads which VMs share this VM's networks and which of them run. Keeps the
     /// current peers if the settings cannot be read.
     fn reload(&mut self) {
-        let networks = match Networks::load(&self.state) {
+        let networks = match network::load(&self.state) {
             Ok(networks) => networks,
             Err(e) => return eprintln!("private network: {e}"),
         };
         self.reloaded = Instant::now();
         self.peers.clear();
         for (port, p) in self.ports.iter().enumerate() {
-            for m in networks.members_of(&p.net) {
+            for m in networks.members_of(&p.net).filter(|m| m.vm != self.name) {
                 let Ok(vm) = Vm::load(&self.state, &m.vm) else {
                     continue;
                 };
-                if m.vm != self.name && vm.running().unwrap_or(false) {
-                    let socket = vm.network_socket();
+                if vm.running().unwrap_or(false) {
                     let peer = Peer {
                         vm: m.vm.clone(),
                         port,
-                        socket,
+                        socket: vm.network_socket(),
                     };
                     self.peers.insert(network::mac(m.ip), peer);
                 }
@@ -185,12 +182,9 @@ impl Router {
     /// Forwards a frame from the guest's NIC on `port` to the peers on its network that
     /// it is for.
     fn forward_guest_frame(&mut self, port: usize, frame: &[u8]) {
-        let mac = self.ports[port].mac;
-        if frame.len() < ETHERNET_HEADER || frame[6..12] != mac || claims_other_address(frame, mac)
-        {
+        let Some(destination) = lan::destination(frame, self.ports[port].mac) else {
             return;
-        }
-        let destination: Mac = frame[..6].try_into().expect("six bytes");
+        };
         let broadcast = destination[0] & 1 == 1;
         if broadcast || self.peers.get(&destination).is_none_or(|p| p.port != port) {
             self.refresh();
@@ -214,10 +208,9 @@ impl Router {
     /// Passes a frame to the guest if it comes from the worker of the peer with its source
     /// address.
     fn forward_peer_frame(&mut self, frame: &[u8], from: &SocketAddr) {
-        if frame.len() < ETHERNET_HEADER {
+        let Some(source) = lan::source(frame) else {
             return;
-        }
-        let source: Mac = frame[6..12].try_into().expect("six bytes");
+        };
         let sender = |peers: &HashMap<Mac, Peer>| {
             peers
                 .get(&source)
@@ -235,24 +228,6 @@ impl Router {
     }
 }
 
-/// Whether `frame` is an ARP packet whose sender is not the NIC with `mac` at the address
-/// that its MAC address contains. A sender without an address yet, as in a probe for a
-/// duplicate, is fine.
-fn claims_other_address(frame: &[u8], mac: Mac) -> bool {
-    let mut packet = &frame[12..];
-    // Linux takes a frame with VLAN tag 0 as untagged.
-    while let [0x81, 0x00, _, _, inner @ ..] | [0x88, 0xa8, _, _, inner @ ..] = packet {
-        packet = inner;
-    }
-    let [0x08, 0x06, arp @ ..] = packet else {
-        return false;
-    };
-    let Some(sender) = arp.get(8..18) else {
-        return true;
-    };
-    sender[..6] != mac || (sender[6..] != mac[2..] && sender[6..] != [0; 4])
-}
-
 /// Whether sending failed only because the receiver is busy.
 fn busy(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::ENOBUFS)
@@ -261,37 +236,6 @@ fn busy(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
-
-    #[test]
-    fn arp_may_only_claim_the_nics_own_address() {
-        let ip = Ipv4Addr::new(172, 16, 0, 2);
-        let mac = network::mac(ip);
-        let other = Ipv4Addr::new(172, 16, 0, 3);
-        let frame = |ethertype: &[u8], sender: Mac, ip: Ipv4Addr| {
-            let mut frame = vec![0xff; 6];
-            frame.extend(mac);
-            frame.extend(ethertype);
-            frame.extend([0, 1, 8, 0, 6, 4, 0, 1]);
-            frame.extend(sender);
-            frame.extend(ip.octets());
-            frame.extend([0; 10]);
-            frame
-        };
-        const ARP: &[u8] = &[8, 6];
-        assert!(!claims_other_address(&frame(ARP, mac, ip), mac));
-        let probe = frame(ARP, mac, Ipv4Addr::UNSPECIFIED);
-        assert!(!claims_other_address(&probe, mac));
-        assert!(!claims_other_address(&frame(&[8, 0], mac, other), mac));
-        for spoofed in [
-            frame(ARP, mac, other),
-            frame(ARP, network::mac(other), ip),
-            frame(&[0x81, 0, 0, 0, 8, 6], mac, other),
-            frame(ARP, mac, ip)[..24].to_vec(),
-        ] {
-            assert!(claims_other_address(&spoofed, mac));
-        }
-    }
 
     #[test]
     fn variables_are_what_init_reads_on_networks() {

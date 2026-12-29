@@ -22,7 +22,7 @@
 
 イーサネットフレームをプロセス間でやり取りする場合、`SOCK_STREAM` を使うとメッセージの境界（どこからどこまでが1つのフレームか）が失われるため、先頭にフレーム長ヘッダを付けて分割・結合する処理が必要になります。一方、`SOCK_DGRAM`（Unix データグラムソケット）を使えば、1回の `send` / `sendto` が必ず1回の `recv` / `recvfrom` に対応し、1つのイーサネットフレームを1つのデータグラムとしてそのまま受け渡すことができます。
 
-`libkrun` の `krun_add_net_unixgram` は、まさにこの Unix データグラムソケットのファイルディスクリプタを受け取って `virtio-net` デバイスに接続する API です。
+`libkrun` の `krun_net_device_new_unixgram_fd` は、まさにこの Unix データグラムソケットのファイルディスクリプタを受け取って `virtio-net` デバイスに接続する API です。
 
 ただし、macOS において Unix データグラムソケットを使う際には重大な落とし穴があります。macOS のカーネルは、`AF_UNIX` データグラムソケットの既定の受信バッファサイズ（`SO_RCVBUF`）をわずか 4 KiB、送信バッファサイズ（`SO_SNDBUF`）を 2 KiB 程度にしか設定しません。これでは大きなフレームを送ることすらできず、また TCP のバースト送信が起きた瞬間にバッファが溢れてフレームがドロップしてしまいます。そのため、`src/sys.rs` の `datagram_pair` と `set_datagram_buffers` では、ソケットを作成した直後に必ず送信バッファを 1 MiB、受信バッファを 4 MiB に拡大しています。
 
@@ -73,7 +73,7 @@ eth0 ─ virtio-net ─ libkrun ─ 接続済み Unix データグラムペア �
 1. ファイルディスクリプタ上限（`RLIMIT_NOFILE`）の分離：
    NAT スタックは最大 1,024 本の同時 TCP/UDP フローや DNS クエリ、ポート転送リスナーのために多数のソケット FD を開きます（`crates/omvm-nat/src/lib.rs` の `flow_limit` で `setrlimit` により上限を引き上げます）。ワーカープロセス（`libkrun`）と FD テーブルを分離することで、お互いの FD 枯渇を防ぎます。
 2. 確実なポート解放の追跡（`nat.lease`）：
-   第2章で見たとおり、ゲストがシャットダウンすると `libkrun` は `krun_start_enter` の中から直接 `exit` を呼んでワーカープロセスを終了させます。別プロセスにしておけば、ワーカー終了のパイプ EOF を契機として確実にリスナーを閉じてから `nat.lease` ロックを手放す制御が行えます。
+   第2章で見たとおり、ゲストがシャットダウンすると `libkrun` は `krun_vmm_run_and_exit` の中から直接 `_exit` を呼んでワーカープロセスを終了させます。別プロセスにしておけば、ワーカー終了のパイプ EOF を契機として確実にリスナーを閉じてから `nat.lease` ロックを手放す制御が行えます。
 
 `src/vmm/nat.rs` の実装を見てみましょう。
 
@@ -106,7 +106,7 @@ impl Pending {
     }
 }
 
-pub fn launch(vm_dir: &Path, ports: &[PortMapping], subnet: NatSubnet) -> Result<Pending> {
+pub fn launch(vm_dir: &Path, config: &Config, subnet: NatSubnet) -> Result<Pending> {
     wait_for_exit(vm_dir)?;
     let lease = lock::open(&vm_dir.join(LEASE))?;
     match lease.try_lock() {
@@ -122,7 +122,8 @@ pub fn launch(vm_dir: &Path, ports: &[PortMapping], subnet: NatSubnet) -> Result
         .arg(lease.as_raw_fd().to_string())
         .arg(subnet.guest().to_string())
         .arg(subnet.gateway().to_string())
-        .args(ports.iter().map(ToString::to_string))
+        .args(config.ports.iter().map(ToString::to_string))
+        .args(config.host_ports.iter().map(ToString::to_string))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     sys::inherit_fd(&mut command, frames.as_raw_fd());
@@ -188,7 +189,7 @@ retired net1 172.16.0.3 3
 各 VM の NIC には MAC アドレスを割り当てる必要がありますが、`networks.conf` に MAC アドレスを保存する必要はありません。なぜなら、プライベートネットワーク間でサブネットが重複しないことが保証されているため、4バイトの IPv4 アドレス `[a, b, c, d]` から `02:00:a:b:c:d` という6バイトの MAC アドレスを1対1で決定論的に計算できるからです（先頭バイトの `0x02` は、IEEE 802 規格で「ローカル管理アドレス（LAA）かつユニキャスト」を表すビットです）。
 
 ```rust
-// src/network/mod.rs
+// crates/omvm-sansio-model/src/network.rs
 /// The MAC address of the NIC with `ip`: 02:00: and the address's four bytes.
 /// Subnets do not overlap, so neither do these.
 pub fn mac(ip: Ipv4Addr) -> [u8; 6] {
@@ -210,12 +211,12 @@ pub fn mac(ip: Ipv4Addr) -> [u8; 6] {
 これを防ぐため、`Networks` は設定を変更するたびに `generation`（世代番号）を 1 ずつ増やし、ネットワークから外れた VM のアドレスをその世代番号とともに `retired`（退役リスト）に入れます。
 
 ```rust
-// src/network/mod.rs
+// crates/omvm-sansio-model/src/network.rs
     pub fn set(
         &mut self,
         vm: &str,
         nets: &[String],
-        applied: impl Fn(&str) -> Option<u64>,
+        applied: &BTreeMap<String, u64>,
     ) -> Result<()> {
         self.check_join(vm, nets)?;
         let members = &self.members;
@@ -223,7 +224,7 @@ pub fn mac(ip: Ipv4Addr) -> [u8; 6] {
             members
                 .iter()
                 .filter(|m| m.net == r.net)
-                .any(|m| applied(&m.vm).is_some_and(|g| g < r.generation))
+                .any(|m| applied.get(&m.vm).is_some_and(|&g| g < r.generation))
         });
         let generation = self.generation + 1;
         let leaving = self
@@ -236,7 +237,7 @@ pub fn mac(ip: Ipv4Addr) -> [u8; 6] {
         }));
 ```
 
-ホスト側は、各 VM が最後に `/etc/hosts` に反映した世代番号を `<VM>/hosts-generation` に記録しています（`applied(&m.vm)`）。`self.retired.retain(...)` の条件により、「同じネットワークに所属するすべての稼働中 VM が、そのアドレスが退役した世代 `r.generation` 以上の `/etc/hosts` を受け取ったこと」が確認されるまで、退役した IP アドレスは再利用されません（停止中の VM は次回起動時に必ず最新世代の `/etc/hosts` で始まるため待つ必要がありません）。
+ホスト側は、各 VM が最後に `/etc/hosts` に反映した世代番号を `<VM>/hosts-generation` に記録しています（`applied.get(&m.vm)`）。`self.retired.retain(...)` の条件により、「同じネットワークに所属するすべての稼働中 VM が、そのアドレスが退役した世代 `r.generation` 以上の `/etc/hosts` を受け取ったこと」が確認されるまで、退役した IP アドレスは再利用されません（停止中の VM は次回起動時に必ず最新世代の `/etc/hosts` で始まるため待つ必要がありません）。
 
 ## 6.4 ワーカー内蔵の L2 フレームスイッチ（`src/vmm/lan.rs`）
 
@@ -262,7 +263,7 @@ graph LR
 ```rust
 // src/vmm/lan.rs
 pub fn start(ctx: &Context, vm: &Vm) -> Result<Variables> {
-    let networks = Networks::load(vm.state())?;
+    let networks = network::load(vm.state())?;
     let mut ports = vec![];
     let mut ifaces = String::new();
     for m in networks.of(vm.name()) {
@@ -315,17 +316,14 @@ pub fn start(ctx: &Context, vm: &Vm) -> Result<Variables> {
 2. 他の VM のワーカーからフレームを受け取るためのソケットとして `<VM>/net.sock` を `bind` します。
 3. 最初に `router.reload()` で現在稼働中のピア（同じネットワークに所属し `vm.running()` が真である他 VM）を調べ、各ピアの `net.sock` に向けて「長さ 0 の空データグラム（`&[]`）」を送信します。これが「新しい VM が起動したのでピア一覧を再読み込みしてください」というウェイクアップ通知になります。
 
-次に、フレームを転送するロジックを見てみましょう。
+`omvm-sansio-netstack` の `lan::destination` と `lan::source` がフレームを検査し、`src/vmm/lan.rs` が転送します。
 
 ```rust
 // src/vmm/lan.rs
     fn forward_guest_frame(&mut self, port: usize, frame: &[u8]) {
-        let mac = self.ports[port].mac;
-        if frame.len() < ETHERNET_HEADER || frame[6..12] != mac || claims_other_address(frame, mac)
-        {
+        let Some(destination) = lan::destination(frame, self.ports[port].mac) else {
             return;
-        }
-        let destination: Mac = frame[..6].try_into().expect("six bytes");
+        };
         let broadcast = destination[0] & 1 == 1;
         if broadcast || self.peers.get(&destination).is_none_or(|p| p.port != port) {
             self.refresh();
@@ -349,10 +347,9 @@ pub fn start(ctx: &Context, vm: &Vm) -> Result<Variables> {
     /// Passes a frame to the guest if it comes from the worker of the peer with its source
     /// address.
     fn forward_peer_frame(&mut self, frame: &[u8], from: &SocketAddr) {
-        if frame.len() < ETHERNET_HEADER {
+        let Some(source) = lan::source(frame) else {
             return;
-        }
-        let source: Mac = frame[6..12].try_into().expect("six bytes");
+        };
         let sender = |peers: &HashMap<Mac, Peer>| {
             peers
                 .get(&source)

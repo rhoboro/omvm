@@ -11,16 +11,40 @@ use std::time::{Duration, Instant};
 const MAX_IN_FLIGHT: usize = 1024 * 1024;
 const MAX_PERSIST: Duration = Duration::from_secs(60);
 
+// Snapshot the header when TCP emits it. Only the next incoming ACK can
+// trim or remove flights, so the driver can borrow payloads until then.
+pub(super) struct Pending {
+    header: Reply<'static>,
+    payload: Payload,
+}
+
+enum Payload {
+    Empty,
+    Flight(usize),
+    Probe,
+}
+
 impl Tcp {
+    /// Returns the next outgoing segment in wire order, without copying its data.
+    pub fn poll_transmit(&mut self) -> Option<Reply<'_>> {
+        let Pending { header, payload } = self.pending.pop_front()?;
+        let payload = match payload {
+            Payload::Empty => &[][..],
+            Payload::Flight(index) => &self.flights[index].data,
+            Payload::Probe => std::slice::from_ref(self.tx.front().expect("persist byte")),
+        };
+        Some(Reply { payload, ..header })
+    }
+
     /// Enters ESTABLISHED once the guest acknowledges our SYN.
-    pub(super) fn establish(&mut self, ack: u32, now: Instant, send: &mut impl FnMut(Reply<'_>)) {
+    pub(super) fn establish(&mut self, ack: u32, now: Instant) {
         self.phase = Phase::Established;
         self.congestion = Congestion::new(self.mss);
         self.max_peer_window = self.peer_window;
-        self.acknowledge(ack, now, send);
+        self.acknowledge(ack, now);
     }
 
-    pub(super) fn acknowledge(&mut self, ack: u32, now: Instant, send: &mut impl FnMut(Reply<'_>)) {
+    pub(super) fn acknowledge(&mut self, ack: u32, now: Instant) {
         if seq_after(ack, self.snd_nxt) || !seq_after(ack, self.snd_una) {
             return;
         }
@@ -65,26 +89,22 @@ impl Tcp {
             .congestion
             .on_ack(acked, ack, self.flight_size(), self.mss)
         {
-            self.retransmit_front(send);
+            self.retransmit_front();
         }
     }
 
-    pub(super) fn duplicate_ack(&mut self, now: Instant, send: &mut impl FnMut(Reply<'_>)) {
+    pub(super) fn duplicate_ack(&mut self, now: Instant) {
         if self
             .congestion
             .on_duplicate_ack(self.flight_size(), self.snd_nxt, self.mss)
         {
-            self.retransmit_front(send);
+            self.retransmit_front();
         }
-        self.send_data(now, send);
+        self.send_data(now);
     }
 
     /// Returns false once retransmission has gone on for longer than RFC 9293 allows.
-    pub(super) fn retransmission_timeout(
-        &mut self,
-        now: Instant,
-        send: &mut impl FnMut(Reply<'_>),
-    ) -> bool {
+    pub(super) fn retransmission_timeout(&mut self, now: Instant) -> bool {
         let since = *self.retransmitting_since.get_or_insert(now);
         let syn = self.flights.front().is_some_and(|f| f.flags & SYN != 0);
         if now - since >= if syn { SYN_GIVE_UP } else { DATA_GIVE_UP } {
@@ -93,16 +113,16 @@ impl Tcp {
         self.congestion
             .on_timeout(self.flight_size(), self.snd_nxt, self.mss, since == now);
         self.rto.back_off();
-        self.retransmit_front(send);
+        self.retransmit_front();
         self.rto_at = Some(now + self.rto.value);
         true
     }
 
-    fn retransmit_front(&mut self, send: &mut impl FnMut(Reply<'_>)) {
+    fn retransmit_front(&mut self) {
         if let Some(flight) = self.flights.front_mut() {
             flight.retransmitted = true;
-            let flight = self.flights.front().unwrap();
-            self.emit(flight.seq, flight.flags, &flight.data, send);
+            let (seq, flags) = (flight.seq, flight.flags);
+            self.queue(seq, flags, Payload::Flight(0));
         }
     }
 
@@ -128,7 +148,7 @@ impl Tcp {
         }
     }
 
-    pub(super) fn send_persist_probe(&mut self, now: Instant, send: &mut impl FnMut(Reply<'_>)) {
+    pub(super) fn send_persist_probe(&mut self, now: Instant) {
         if self.peer_window != 0 || self.tx.is_empty() || self.phase != Phase::Established {
             self.persist_at = None;
             return;
@@ -137,15 +157,14 @@ impl Tcp {
         if now < deadline {
             return;
         }
-        let byte = [self.tx[0]];
         // Probe with an old sequence so a newly opened window cannot accept
         // a byte that isn't tracked in our send queue.
-        self.emit(self.snd_una.wrapping_sub(1), ACK, &byte, send);
+        self.queue(self.snd_una.wrapping_sub(1), ACK, Payload::Probe);
         self.persist_interval = self.persist_interval.saturating_mul(2).min(MAX_PERSIST);
         self.persist_at = Some(now + self.persist_interval);
     }
 
-    pub(super) fn send_data(&mut self, now: Instant, send: &mut impl FnMut(Reply<'_>)) {
+    pub(super) fn send_data(&mut self, now: Instant) {
         while !self.tx.is_empty() && self.flights.len() < 32 {
             let usable = self
                 .peer_window
@@ -163,30 +182,24 @@ impl Tcp {
                 break;
             }
             let data = take_front(&mut self.tx, size);
-            self.send_flight(ACK | PSH, data, now, send);
+            self.send_flight(ACK | PSH, data, now);
         }
         if self.socket_eof
             && self.phase == Phase::Established
             && self.tx.is_empty()
             && self.flights.len() < 32
         {
-            self.send_flight(FIN | ACK, Vec::new(), now, send);
+            self.send_flight(FIN | ACK, Vec::new(), now);
             self.phase = Phase::Closing;
             self.passive_close = self.peer_fin;
         }
     }
 
-    pub(super) fn send_flight(
-        &mut self,
-        flags: u8,
-        data: Vec<u8>,
-        now: Instant,
-        send: &mut impl FnMut(Reply<'_>),
-    ) {
+    pub(super) fn send_flight(&mut self, flags: u8, data: Vec<u8>, now: Instant) {
         let seq = self.snd_nxt;
         self.snd_nxt = self.snd_nxt.wrapping_add(sequence_len(flags, data.len()));
         self.rto_at.get_or_insert(now + self.rto.value);
-        self.emit(seq, flags, &data, send);
+        self.queue(seq, flags, Payload::Flight(self.flights.len()));
         self.flights.push_back(Flight {
             seq,
             flags,
@@ -196,21 +209,15 @@ impl Tcp {
         });
     }
 
-    pub(super) fn emit_ack(&self, send: &mut impl FnMut(Reply<'_>)) {
-        self.emit(self.snd_nxt, ACK, &[], send);
+    pub(super) fn emit_ack(&mut self) {
+        self.emit(self.snd_nxt, ACK);
     }
 
-    pub(crate) fn reset_reply(&self, send: &mut impl FnMut(Reply<'_>)) {
-        self.emit(self.snd_nxt, RST | ACK, &[], send);
+    pub(super) fn emit(&mut self, seq: u32, flags: u8) {
+        self.queue(seq, flags, Payload::Empty);
     }
 
-    pub(super) fn emit(
-        &self,
-        seq: u32,
-        flags: u8,
-        payload: &[u8],
-        send: &mut impl FnMut(Reply<'_>),
-    ) {
+    fn queue(&mut self, seq: u32, flags: u8, payload: Payload) {
         // Mark every segment up to the urgent octet.
         let (flags, urgent) = match self.tx_urgent {
             Some(last) if flags & (SYN | RST) == 0 && !seq_after(seq, last) => (
@@ -221,7 +228,7 @@ impl Tcp {
             ),
             _ => (flags, 0),
         };
-        send(Reply {
+        let header = Reply {
             seq,
             ack: self.rcv_nxt,
             flags,
@@ -239,8 +246,9 @@ impl Tcp {
             } else {
                 Some(WINDOW_SCALE)
             },
-            payload,
-        });
+            payload: &[],
+        };
+        self.pending.push_back(Pending { header, payload });
     }
 }
 

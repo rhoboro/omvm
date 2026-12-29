@@ -64,6 +64,21 @@ group_ssh() {
         fail 'exec -it accepted stdin that is not a terminal'
     fi
 
+    step 'Keep other SSH connections working while one proxy is stopped'
+    guest -- yes >/dev/null &
+    local writer=$! proxy
+    sleep 1
+    # The proxy is a child of the ssh that the background guest runs.
+    proxy=$(pgrep -f -P "$writer,$(pgrep -d, -P "$writer")" "__proxy .* $vm\$")
+    kill -STOP "$proxy"
+    sleep 2
+    status=0
+    guest -- true || status=$?
+    # SIGKILL also ends a stopped process.
+    kill -KILL "$proxy"
+    wait "$writer" || true
+    assert_eq 0 "$status" 'SSH while another proxy is stopped'
+
     step 'Forward an SSH agent'
     guest -- sh -ec 'test ! -e /etc/ssh/ssh_host_ed25519_key && test ! -e /home/ubuntu/.ssh/authorized_keys'
     assert_eq "$(ssh-add -L)" "$(guest -- ssh-add -L)" 'forwarded agent key'
