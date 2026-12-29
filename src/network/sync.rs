@@ -3,7 +3,7 @@
 //! Each running VM whose names change gets the latest names over SSH. Stopped VMs get
 //! them at their next boot. The guest keeps the newest generation it has written, so
 //! concurrent changes and restarts never leave older names behind.
-use super::{Change, Networks, vm_names};
+use super::Change;
 use crate::guest;
 use crate::{Result, err, file, lock, parallel, ssh, vm::Vm, wait};
 use std::fs;
@@ -18,29 +18,25 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PARALLEL_UPDATES: usize = 3;
 
 impl Change {
-    /// The change from this one's settings to `next`'s.
-    pub fn then(self, next: Self) -> Self {
-        Self {
-            before: self.before,
-            after: next.after,
+    /// Keep only the first and last snapshots across a batch of changes.
+    pub fn append_to(self, pending: &mut Option<Self>) {
+        match pending {
+            Some(change) => change.after = self.after,
+            None => *pending = Some(self),
         }
     }
 
     /// Updates the names in each running VM whose names the change affects. The caller
     /// holds no lock: the update waits for VMs that are starting.
     pub fn sync(&self, state: &Path) -> Result<()> {
-        let (before, after) = (&self.before, &self.after);
-        let changed: Vec<&str> = vm_names(before.members.iter().chain(&after.members))
-            .filter(|vm| before.hosts(vm) != after.hosts(vm))
-            .collect();
-        update_all(state, &changed)
+        update_all(state, &self.before.changed_hosts(&self.after))
     }
 }
 
 /// Updates the names in the running VMs that an earlier change to VM `name`'s networks
 /// may have failed to reach.
 pub fn retry(state: &Path, name: &str) -> Result<()> {
-    update_all(state, &Networks::load(state)?.maybe_outdated(name))
+    update_all(state, &super::load(state)?.maybe_outdated(name))
 }
 
 /// Updates `vms`, up to MAX_PARALLEL_UPDATES at a time.
@@ -69,7 +65,7 @@ fn update(state: &Path, name: &str) -> Result<()> {
     if !running(&vm)? {
         return Ok(());
     }
-    let latest = Networks::load(state)?;
+    let latest = super::load(state)?;
     // Such as a VM that has just booted with them.
     if recorded(&vm) >= latest.generation {
         return Ok(());
@@ -81,7 +77,9 @@ fn update(state: &Path, name: &str) -> Result<()> {
     }
     match push(&vm, input) {
         Ok(()) => {
-            record(&vm, latest.generation);
+            if let Ok(guard) = lock::lifecycle(state, name) {
+                record(&vm, latest.generation, &guard);
+            }
             Ok(())
         }
         // A VM that stopped meanwhile gets the names at its next boot.
@@ -94,8 +92,8 @@ fn update(state: &Path, name: &str) -> Result<()> {
 /// a network. `/omvm-init` logs it before sshd starts, so the first such line of the
 /// console, which each start creates anew, is its own; later ones may come from guest
 /// processes. Without it, the previous note, which is no newer, stays.
-pub fn record_boot(vm: &Vm) {
-    let Ok(networks) = Networks::load(vm.state()) else {
+pub fn record_boot(vm: &Vm, guard: &lock::LifecycleGuard) {
+    let Ok(networks) = super::load(vm.state()) else {
         return;
     };
     if networks.of(vm.name()).next().is_none() {
@@ -108,19 +106,14 @@ pub fn record_boot(vm: &Vm) {
         .and_then(|g| g.parse().ok())
         .filter(|&g| g <= networks.generation);
     if let Some(generation) = generation {
-        record(vm, generation);
+        record(vm, generation, guard);
     }
 }
 
 /// Notes that VM `vm`'s guest has the names of `generation` or later, unless a newer
 /// generation is noted. Without the note, the addresses its old names point at stay
 /// unassigned for longer.
-fn record(vm: &Vm, generation: u64) {
-    let state = vm.state();
-    // Updates that finish out of order would otherwise note an older generation last.
-    let Ok(_guard) = lock::lifecycle(state, vm.name()) else {
-        return;
-    };
+fn record(vm: &Vm, generation: u64, _guard: &lock::LifecycleGuard) {
     if generation > recorded(vm) {
         let _ = file::replace(&vm.hosts_generation(), &format!("{generation}\n"));
     }
@@ -133,7 +126,7 @@ fn recorded(vm: &Vm) -> u64 {
 }
 
 /// The generation of the names in VM `name`'s guest, or None if it is stopped.
-pub fn applied(state: &Path, name: &str) -> Option<u64> {
+pub(super) fn applied(state: &Path, name: &str) -> Option<u64> {
     let vm = Vm::load(state, name).ok()?;
     vm.running().unwrap_or(true).then(|| recorded(&vm))
 }
@@ -186,12 +179,13 @@ mod tests {
         let state = vm.state();
         fs::create_dir(state.join(lock::DIR)).unwrap();
         let nat = crate::vmm::NatSubnet::DEFAULT.subnet();
-        let joined = Networks::change(state, |networks| {
+        let joined = crate::network::change(state, |networks| {
             networks.create("net", None, nat)?;
-            networks.set("vm", &["net".into()], |_| None)
+            networks.set("vm", &["net".into()], &Default::default())
         });
         assert_eq!(joined.unwrap().after.generation, 1);
         let console = vm.console_log();
+        let guard = lock::lifecycle(state, vm.name()).unwrap();
         let written = guest::HOSTS_WRITTEN;
         // Beyond the networks' generation, and then followed by a guest process's line.
         for (log, recorded_after) in [
@@ -199,7 +193,7 @@ mod tests {
             (format!("boot\n{written}1\n{written}9\n"), 1),
         ] {
             fs::write(&console, log).unwrap();
-            record_boot(&vm);
+            record_boot(&vm, &guard);
             assert_eq!(recorded(&vm), recorded_after);
         }
         fs::remove_dir_all(state).unwrap();

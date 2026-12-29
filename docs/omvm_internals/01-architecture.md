@@ -12,7 +12,7 @@ Modern software development increasingly relies on AI agents that explore codeba
 
 1. Hardware-enforced isolation: The guest runs Ubuntu in a hardware-virtualized VM. Agents and users have full `root` access and can install packages or run Docker without touching the host system.
 2. Selective capability bridging: Instead of sharing everything, `omvm` bridges only what you choose. It can forward the host's SSH agent (`SSH_AUTH_SOCK`) over `vsock` for Git commit signing and pushes, and it provides "host actions" so the guest can invoke specific, user-defined scripts on the host (such as opening a pull request against `main` with `gh`) without ever receiving the underlying credentials.
-3. Everyday responsiveness: Through saved images, copy-on-write disk clones, and a stripped-down boot path, creating or starting a VM takes 110–145 ms. Even when an editor like Zed connects over SSH to a stopped VM and triggers an automatic boot, the delay is barely noticeable.
+3. Everyday responsiveness: Through saved images, copy-on-write disk clones, and a stripped-down boot path, creating or starting a VM takes well under a second (see [performance.md](../performance.md)). Even when an editor like Zed connects over SSH to a stopped VM and triggers an automatic boot, the delay is barely noticeable.
 4. Minimalism and zero external runtime daemons: `omvm` deliberately omits support for non-Ubuntu distributions, host directory mounts, and background management daemons. Even its user-mode IPv4 NAT stack is built directly into the binary rather than relying on external helpers like `gvproxy` or `passt`.
 
 This minimalism is immediately visible in the root `Cargo.toml`:
@@ -21,7 +21,7 @@ This minimalism is immediately visible in the root `Cargo.toml`:
 # Cargo.toml
 [package]
 name = "omvm"
-version = "0.6.0"
+version = "0.7.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -30,7 +30,14 @@ repository = "https://github.com/rhoboro/omvm"
 description = "A small VM manager for local development"
 
 [workspace]
-members = ["crates/omvm-libkrun", "crates/omvm-nat", "crates/omvm-pin"]
+members = [
+    "crates/omvm-sansio-action",
+    "crates/omvm-libkrun",
+    "crates/omvm-sansio-model",
+    "crates/omvm-nat",
+    "crates/omvm-sansio-netstack",
+    "crates/omvm-pin",
+]
 
 [workspace.package]
 edition = "2024"
@@ -43,12 +50,15 @@ libc = "=0.2.177"
 
 [dependencies]
 libc.workspace = true
+omvm-sansio-action = { path = "crates/omvm-sansio-action" }
 omvm-libkrun = { path = "crates/omvm-libkrun" }
+omvm-sansio-model = { path = "crates/omvm-sansio-model" }
 omvm-nat = { path = "crates/omvm-nat" }
+omvm-sansio-netstack = { path = "crates/omvm-sansio-netstack" }
 omvm-pin = { path = "crates/omvm-pin" }
 ```
 
-The repository is a Cargo workspace consisting of the root `omvm` package and three internal crates (`omvm-libkrun`, `omvm-nat`, and `omvm-pin`). Across the entire workspace, the only external dependency is `libc`, which provides raw system call bindings and C type definitions. Command-line parsing, configuration files, thread pools, socket I/O, file locking, and the user-space TCP/IP NAT stack are all written using nothing but the Rust standard library and `libc`.
+The repository is a Cargo workspace consisting of the root `omvm` package and six internal crates (`omvm-sansio-action`, `omvm-libkrun`, `omvm-sansio-model`, `omvm-nat`, `omvm-pin`, and `omvm-sansio-netstack`). Across the entire workspace, the only external dependency is `libc`, which provides raw system call bindings and C type definitions. Command-line parsing, configuration files, thread pools, socket I/O, file locking, and the user-space TCP/IP NAT stack are all written using nothing but the Rust standard library and `libc`.
 
 ## 1.2 Background: Virtualization and VMM Fundamentals
 
@@ -86,8 +96,8 @@ Running a virtual machine involves two distinct layers:
 
 Rather than implementing vCPU loops and virtio queues from scratch, `omvm` uses `libkrun`, a lightweight VMM packaged as a C-callable shared library (written in Rust):
 
-- `libkrun`: A library VMM designed to be embedded inside an application process. Calling `krun_start_enter` turns the calling process into the VM itself.
-- `libkrunfw`: A shared library (`libkrunfw.so.5` on Linux, `libkrunfw.5.dylib` on macOS) that bundles a precompiled guest Linux kernel image. Instead of going through BIOS/UEFI and a bootloader like GRUB, `libkrun` maps the kernel directly from `libkrunfw` into guest memory and jumps straight to its entry point, bringing the kernel up in tens of milliseconds.
+- `libkrun`: A library VMM designed to be embedded inside an application process. Calling `krun_vmm_run_and_exit` turns the calling process into the VM itself.
+- `libkrunfw`: A shared library (`libkrunfw.so.6` on Linux, `libkrunfw.6.dylib` on macOS) that bundles a precompiled guest Linux kernel image. Instead of going through BIOS/UEFI and a bootloader like GRUB, `libkrun` maps the kernel directly from `libkrunfw` into guest memory and jumps straight to its entry point, bringing the kernel up in tens of milliseconds.
 
 ### `virtio` Devices and `vsock`
 
@@ -196,8 +206,7 @@ When opening the state directory, `state_dir()` in `src/vm.rs` enforces strict o
 // src/vm.rs
 pub fn state_dir(home: &Path) -> Result<PathBuf> {
     let path = state_path(home);
-    let mut builder = fs::DirBuilder::new();
-    builder.mode(0o700).recursive(true).create(&path)?;
+    file::create_private_dir(&path)?;
     let meta = fs::metadata(&path)?;
     // SAFETY: geteuid takes no arguments and has no preconditions.
     if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
@@ -205,7 +214,7 @@ pub fn state_dir(home: &Path) -> Result<PathBuf> {
             "OMVM_HOME must be owned by the current user and not writable by others",
         ));
     }
-    builder.create(path.join(lock::DIR))?;
+    file::create_private_dir(&path.join(lock::DIR))?;
     Ok(path.canonicalize()?)
 }
 ```

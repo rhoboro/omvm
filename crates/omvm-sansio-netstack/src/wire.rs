@@ -7,24 +7,24 @@ mod icmp;
 mod tests;
 mod transport;
 
-pub(crate) use arp::arp;
-pub(crate) use fragment::{Reassembler, ip_fragments};
-pub(crate) use icmp::{Quote, echo, echo_request, icmp_error, send_icmp, tcp_unreachable};
+pub use arp::arp;
+pub use fragment::{Reassembled, Reassembler, ip_fragments};
+pub use icmp::{Quote, echo, echo_request, icmp_error, send_icmp, tcp_unreachable};
 use std::net::Ipv4Addr;
-pub(crate) use transport::{send_tcp, send_udp, tcp, udp};
+pub use transport::{send_tcp, send_udp, tcp, udp};
 
-pub(crate) type Mac = [u8; 6];
+pub type Mac = [u8; 6];
 
 /// Stable, locally administered address used for the virtual gateway.
-pub(crate) const GATEWAY_MAC: Mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+pub const GATEWAY_MAC: Mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
 
-pub(crate) const ETH_LEN: usize = 14;
+pub const ETH_LEN: usize = 14;
 const IPV4_MIN_LEN: usize = 20;
 const MAX_IP_PAYLOAD: usize = u16::MAX as usize - IPV4_MIN_LEN;
-pub(crate) const MAX_UDP_PAYLOAD: usize = MAX_IP_PAYLOAD - 8;
+pub const MAX_UDP_PAYLOAD: usize = MAX_IP_PAYLOAD - 8;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Packet<'a> {
+pub struct Packet<'a> {
     pub dst: Ipv4Addr,
     pub protocol: u8,
     pub id: u16,
@@ -37,7 +37,7 @@ pub(crate) struct Packet<'a> {
 }
 
 /// Parses Ethernet + IPv4 from the guest. IPv4 checksum and framing are checked.
-pub(crate) fn parse(frame: &[u8], guest: Ipv4Addr) -> Option<Packet<'_>> {
+pub fn parse(frame: &[u8], guest: Ipv4Addr) -> Option<Packet<'_>> {
     if frame.len() < ETH_LEN + IPV4_MIN_LEN
         || be16(frame, 12)? != 0x0800
         || frame.get(..6)? != GATEWAY_MAC
@@ -112,7 +112,7 @@ fn set_ip_checksum(frame: &mut [u8], ip: usize) {
     frame[ip + 10..ip + 12].copy_from_slice(&sum.to_be_bytes());
 }
 
-pub(crate) fn checksum(data: &[u8]) -> u16 {
+pub fn checksum(data: &[u8]) -> u16 {
     let mut sum = 0;
     add_words(&mut sum, data);
     !fold(sum)

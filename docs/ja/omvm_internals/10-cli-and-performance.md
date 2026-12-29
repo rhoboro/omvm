@@ -105,7 +105,7 @@ pub fn update(state: &Path, name: &str, options: &VmFlags) -> Result<()> {
     options.apply(&mut config)?;
     if let Some(nets) = options.networks() {
         // On a copy, which also finds networks without a free address.
-        Networks::load(state)?.set(name, nets, |vm| network::sync::applied(state, vm))?;
+        network::set(state, &mut network::load(state)?, name, nets)?;
     }
     let changed = (config != current).then_some(&config);
     let change = apply_update(&vm, options, changed, &guard)?;
@@ -189,34 +189,23 @@ pub fn delete_all(state: &Path, force: bool) -> Result<()> {
     let released = parallel::map(&vms, parallel_stops(), |(vm, guard)| {
         release(vm, force, guard).map_err(|e| e.to_string())
     });
-    let mut changes = vec![];
+    let mut change = None;
     let mut failures = vec![];
     for ((vm, _), released) in vms.iter().zip(released) {
-        match released.and_then(|()| remove(vm).map_err(|e| e.to_string())) {
-            Ok(removed) => {
-                changes.extend(removed);
-                println!("{}", vm.name());
-            }
+        match released.and_then(|()| remove(vm, &mut change).map_err(|e| e.to_string())) {
+            Ok(()) => println!("{}", vm.name()),
             Err(e) => failures.push(format!("{} ({e})", vm.name())),
         }
     }
     drop(vms);
-    lifecycle::sweep_stale_binaries(state);
-    let synced = changes
-        .into_iter()
-        .reduce(Change::then)
-        .map_or(Ok(()), |change| change.sync(state));
-    match (failed("could not delete", failures), synced) {
-        (Err(deleted), Err(synced)) => Err(err(format!("{deleted}; {synced}"))),
-        (deleted, synced) => deleted.and(synced),
-    }
+    finish_delete(state, failed("could not delete", failures), change)
 }
 ```
 
 1. まず `lock_all` によって、辞書順にすべての VM のライフサイクルロックをまとめて取得し、`vms` ベクタに保持します。これで完了するまでどの VM も勝手に起動・変更されなくなります。
 2. `-f` なしの場合は全 VM の `running()` を検査し、1台でも動いていれば何も消さずに戻ります。
 3. 時間のかかる停止処理（`release`）だけを `parallel::map`（並列数はホスト CPU 数の半分 `parallel_stops()`）で並列実行します。
-4. ディレクトリ削除と `networks.conf` からの離脱（`remove`）は順番に行い、得られたネットワーク変更 `Change { before, after }` を `Change::then` で1つの大きな差分（最初の `before` と最後の `after`）に畳み込み（`reduce`）ます。そして全ロック `vms` を解放した後に、1回だけ `change.sync(state)` を呼ぶことで、万一削除に失敗して生き残った VM がいた場合でも `/etc/hosts` の更新を1回で済ませています。
+4. `remove` はネットワーク離脱を保存してから VM ディレクトリを削除します。最初の離脱前と最後の離脱後の設定だけを保持し、全ロックの解放後に `finish_delete` が一度だけ同期します。ディレクトリの削除に失敗しても、保存済みの離脱は他の VM に反映します。
 
 ## 10.3 Linux と macOS のシステムコール差分吸収（`src/sys.rs`）
 

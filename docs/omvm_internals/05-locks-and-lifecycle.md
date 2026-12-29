@@ -241,11 +241,11 @@ impl Probe {
 
 Notice that when `stream.read` times out after `PROBE_TIMEOUT` (200 ms), `self.stream` is kept open across polling iterations. As we saw in Chapter 3, the guest's `socat` SSH relay forks a process for each incoming connection that retries `127.0.0.1:22` every 1 ms. Keeping a single connection open from the host ensures only one retrying `socat` child runs inside the guest, preventing connection storms from starving a 1-vCPU guest during boot.
 
-### Handing Off to the Provisioning Lock (`claim_provision`)
+### Handing Off to the Provisioning Lock (`start_and_claim`)
 
 After SSH answers on a newly created VM, `omvm` runs the user's `~/.config/omvm/init.sh`. Because `init.sh` may spend tens of seconds installing packages, holding the lifecycle lock (`.locks/<VM>`) the entire time would block concurrent `omvm ssh`, `omvm stop -f`, or `omvm delete -f` commands.
 
-`claim_provision` avoids this by acquiring an exclusive `flock` on the VM directory itself (`<OMVM_HOME>/<VM>`) while still holding `LifecycleGuard`, and then dropping `LifecycleGuard` before running `init.sh`. While `init.sh` runs, `vm.provisioning()` returns `true` (causing normal `stop` and `image create` to decline politely), while `ssh`, `stop -f`, and `delete -f` remain unblocked.
+`start_and_claim` avoids this by acquiring an exclusive `flock` on the VM directory itself (`<OMVM_HOME>/<VM>`) while still holding `LifecycleGuard`, and then dropping `LifecycleGuard` before running `init.sh`. While `init.sh` runs, `vm.provisioning()` returns `true` (causing normal `stop` and `image create` to decline politely), while `ssh`, `stop -f`, and `delete -f` remain unblocked.
 
 ## 5.5 Race-Free Process Pinning and Forced Termination (`crates/omvm-pin`)
 

@@ -12,7 +12,7 @@
 
 1. ハードウェア仮想化による強力な隔離：ゲスト OS（Ubuntu）内で `root` 権限を自由に使い、パッケージを入れたり Docker を動かしたりしても、ホスト環境は汚れません。
 2. 必要な権限だけの選択的な橋渡し：ホストの SSH エージェント（`SSH_AUTH_SOCK`）を転送して Git のコミット署名や `git push` を許可したり、「ホストアクション」によってホスト側で許可したスクリプト（特定のオプションに絞った `gh pr create` など）だけをゲストから呼び出したりできます。
-3. 普段使いに耐える速度：イメージの保存・復元や Copy-on-Write クローン、徹底したブートパスの最適化により、VM の作成や起動が 110〜145 ミリ秒程度で完了します。エディタ（Zed など）から SSH 接続した瞬間に停止中の VM を自動起動しても、違和感のある待ち時間は発生しません。
+3. 普段使いに耐える速度：イメージの保存・復元や Copy-on-Write クローン、徹底したブートパスの最適化により、VM の作成や起動は1秒もかからずに完了します（数値は [performance.md](../performance.md) を参照）。エディタ（Zed など）から SSH 接続した瞬間に停止中の VM を自動起動しても、違和感のある待ち時間は発生しません。
 4. 最小限の複雑さと外部依存の排除：Ubuntu 以外のディストリビューション対応やホストディレクトリのマウント、常駐の管理デーモンといった機能はあえて実装せず、外部のネットワークプロキシ（`gvproxy` や `passt` など）すら使わずに、単一のバイナリと数本のシェルスクリプトだけで動作します。
 
 その構成はルートの `Cargo.toml` にも表れています。
@@ -21,7 +21,7 @@
 # Cargo.toml
 [package]
 name = "omvm"
-version = "0.6.0"
+version = "0.7.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -30,7 +30,14 @@ repository = "https://github.com/rhoboro/omvm"
 description = "A small VM manager for local development"
 
 [workspace]
-members = ["crates/omvm-libkrun", "crates/omvm-nat", "crates/omvm-pin"]
+members = [
+    "crates/omvm-sansio-action",
+    "crates/omvm-libkrun",
+    "crates/omvm-sansio-model",
+    "crates/omvm-nat",
+    "crates/omvm-sansio-netstack",
+    "crates/omvm-pin",
+]
 
 [workspace.package]
 edition = "2024"
@@ -43,12 +50,15 @@ libc = "=0.2.177"
 
 [dependencies]
 libc.workspace = true
+omvm-sansio-action = { path = "crates/omvm-sansio-action" }
 omvm-libkrun = { path = "crates/omvm-libkrun" }
+omvm-sansio-model = { path = "crates/omvm-sansio-model" }
 omvm-nat = { path = "crates/omvm-nat" }
+omvm-sansio-netstack = { path = "crates/omvm-sansio-netstack" }
 omvm-pin = { path = "crates/omvm-pin" }
 ```
 
-プロジェクトはルートパッケージ `omvm` と、役割ごとに切り出された3つの内部クレート（`omvm-libkrun`、`omvm-nat`、`omvm-pin`）からなる Cargo ワークスペースで構成されています。そしてワークスペース全体を通じて、外部クレートへの依存は OS のシステムコールや C ライブラリの型定義を提供する `libc` ただ1つです。コマンドライン引数のパース、設定ファイルの読み書き、並列処理、ソケット通信、ファイルロック、さらにはユーザー空間の IPv4 TCP/UDP/ICMP/DNS NAT スタックにいたるまで、すべて Rust の標準ライブラリと `libc` のみで実装されています。
+プロジェクトはルートパッケージ `omvm` と、役割ごとに切り出された6つの内部クレート（`omvm-sansio-action`、`omvm-libkrun`、`omvm-sansio-model`、`omvm-nat`、`omvm-pin`、`omvm-sansio-netstack`）からなる Cargo ワークスペースで構成されています。そしてワークスペース全体を通じて、外部クレートへの依存は OS のシステムコールや C ライブラリの型定義を提供する `libc` ただ1つです。コマンドライン引数のパース、設定ファイルの読み書き、並列処理、ソケット通信、ファイルロック、さらにはユーザー空間の IPv4 TCP/UDP/ICMP/DNS NAT スタックにいたるまで、すべて Rust の標準ライブラリと `libc` のみで実装されています。
 
 ## 1.2 周辺知識：仮想化と VMM の基礎
 
@@ -86,8 +96,8 @@ graph TD
 
 `omvm` は VMM 部分をゼロから書くのではなく、`libkrun` という共有ライブラリ（C 言語の API を持つ Rust 製ライブラリ）を利用しています。
 
-- `libkrun`：プロセス内に組み込める軽量な VMM ライブラリです。`krun_start_enter` という関数を呼ぶと、呼び出したプロセス自身がそのまま VM を実行する VMM プロセスになります。
-- `libkrunfw`：ゲスト用の Linux カーネルを共有ライブラリ（`libkrunfw.so.5` または `libkrunfw.5.dylib`）としてパッケージングしたものです。通常のブートローダ（GRUB や UEFI）を経由せず、`libkrun` がメモリ上にカーネルイメージを直接展開して即座にエントリポイントへジャンプするため、数十ミリ秒でカーネルが立ち上がります。
+- `libkrun`：プロセス内に組み込める軽量な VMM ライブラリです。`krun_vmm_run_and_exit` という関数を呼ぶと、呼び出したプロセス自身がそのまま VM を実行する VMM プロセスになります。
+- `libkrunfw`：ゲスト用の Linux カーネルを共有ライブラリ（`libkrunfw.so.6` または `libkrunfw.6.dylib`）としてパッケージングしたものです。通常のブートローダ（GRUB や UEFI）を経由せず、`libkrun` がメモリ上にカーネルイメージを直接展開して即座にエントリポイントへジャンプするため、数十ミリ秒でカーネルが立ち上がります。
 
 ### `virtio` デバイスと `vsock`
 
@@ -196,8 +206,7 @@ $OMVM_HOME/
 // src/vm.rs
 pub fn state_dir(home: &Path) -> Result<PathBuf> {
     let path = state_path(home);
-    let mut builder = fs::DirBuilder::new();
-    builder.mode(0o700).recursive(true).create(&path)?;
+    file::create_private_dir(&path)?;
     let meta = fs::metadata(&path)?;
     // SAFETY: geteuid takes no arguments and has no preconditions.
     if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
@@ -205,7 +214,7 @@ pub fn state_dir(home: &Path) -> Result<PathBuf> {
             "OMVM_HOME must be owned by the current user and not writable by others",
         ));
     }
-    builder.create(path.join(lock::DIR))?;
+    file::create_private_dir(&path.join(lock::DIR))?;
     Ok(path.canonicalize()?)
 }
 ```

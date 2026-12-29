@@ -77,9 +77,9 @@ fn env_or<T>(
 
 /// `OMVM_...` as a switch: 1 or 0, off when unset or empty.
 fn env_switch(key: &str, env: impl Fn(&str) -> Option<OsString>) -> Result<bool> {
-    match env(key).as_deref().map(|v| v.to_str()) {
-        None | Some(Some("" | "0")) => Ok(false),
-        Some(Some("1")) => Ok(true),
+    match env(key).unwrap_or_default().to_str() {
+        Some("" | "0") => Ok(false),
+        Some("1") => Ok(true),
         _ => Err(err(format!("{key} must be 1 or 0"))),
     }
 }

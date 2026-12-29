@@ -1,7 +1,8 @@
 //! The guest's TCP flows: host connections for its SYNs and for forwarded ports.
 
-use super::TimeWait;
+use super::{Segment, TimeWait};
 use crate::icmp::{quote, transport_header, unreachable_code};
+use crate::output::Output;
 use crate::tcp::{self, ACK, PSH, RST, SYN, Tcp};
 use crate::wire::{self, Packet, Quote};
 use crate::{DNS_TCP_FLOWS, Flow, Nat, TCP, allocate, dns, external_ip};
@@ -13,6 +14,64 @@ use std::hash::{BuildHasher, RandomState};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::AsRawFd;
 use std::time::Instant;
+
+enum Event<'a> {
+    Guest(Segment<'a>),
+    Host {
+        ready: libc::c_short,
+        buffer: &'a mut [u8],
+    },
+}
+
+impl Event<'_> {
+    fn start() -> Self {
+        Self::Host {
+            ready: 0,
+            buffer: &mut [],
+        }
+    }
+}
+
+enum Delivery {
+    Direct,
+    FlushAck,
+    BatchAck,
+}
+
+impl Tcp {
+    /// Drain even a closing flow: its final ACK or reset must reach the guest.
+    fn drive(&mut self, event: Event<'_>, now: Instant, flow: Flow, out: &mut Output) -> bool {
+        let mut delivery = Delivery::Direct;
+        let open = match event {
+            Event::Guest(segment) => {
+                if !self.endpoint.is_time_wait() {
+                    delivery = if self.dns.is_none()
+                        && !segment.payload.is_empty()
+                        && segment.flags & !PSH == ACK
+                    {
+                        Delivery::BatchAck
+                    } else {
+                        Delivery::FlushAck
+                    };
+                }
+                self.input(segment, now)
+            }
+            Event::Host { ready, buffer } => self.poll(ready, buffer, now),
+        };
+        self.drain(flow, out, delivery);
+        open
+    }
+
+    fn drain(&mut self, flow: Flow, out: &mut Output, delivery: Delivery) {
+        while let Some(reply) = self.endpoint.poll_transmit() {
+            match delivery {
+                Delivery::Direct => out.tcp(flow, reply),
+                Delivery::FlushAck => out.batch_ack(flow, reply, false),
+                Delivery::BatchAck => out.batch_ack(flow, reply, true),
+            }
+        }
+    }
+}
 
 enum Rejection {
     Reset,
@@ -55,18 +114,15 @@ impl Nat {
         let is_dns = self.net.is_dns(flow);
         let table = self.tcp.table(is_dns);
         if let Entry::Occupied(mut entry) = table.entry(flow) {
-            let batch_ack = !is_dns && !segment.payload.is_empty() && segment.flags & !PSH == ACK;
-            let open = entry
-                .get_mut()
-                .input(segment, now, |reply| out.batch_ack(flow, reply, batch_ack));
+            let open = entry.get_mut().drive(Event::Guest(segment), now, flow, out);
             retire(entry, &mut self.time_wait, open);
             return;
         }
         if let Some(tcp) = self.time_wait.get_mut(&flow)
-            && (segment.flags & (SYN | ACK) != SYN || !tcp.accepts_reopen(segment.seq))
+            && (segment.flags & (SYN | ACK) != SYN || !tcp.endpoint.accepts_reopen(segment.seq))
         {
             out.flush_ack();
-            if !tcp.input(segment, now, |reply| out.tcp(flow, reply)) {
+            if !tcp.drive(Event::Guest(segment), now, flow, out) {
                 self.time_wait.remove(&flow);
             }
             return;
@@ -116,7 +172,7 @@ impl Nat {
             Ok(mut tcp) => {
                 // A new SYN reuses the ports of a flow in TIME_WAIT.
                 self.time_wait.remove(&flow);
-                if tcp.poll(0, &mut [], now, |reply| out.tcp(flow, reply)) {
+                if tcp.drive(Event::start(), now, flow, out) {
                     table.insert(flow, tcp);
                 }
             }
@@ -140,10 +196,18 @@ impl Nat {
             return;
         };
         let tcp = entry.get_mut();
-        let open = tcp.poll(events, buf, now, |reply| out.tcp(flow, reply));
+        let open = tcp.drive(
+            Event::Host {
+                ready: events,
+                buffer: buf,
+            },
+            now,
+            flow,
+            out,
+        );
         if !open && let Some((error, syn)) = tcp.connect_error() {
-            let failed = entry.remove();
-            self.connect_failed(flow, &failed, error, syn);
+            let mut failed = entry.remove();
+            self.connect_failed(flow, &mut failed, error, syn);
         } else {
             retire(entry, &mut self.time_wait, open);
         }
@@ -151,14 +215,15 @@ impl Nat {
 
     /// Tells the guest why the host connection for its SYN at `syn` failed: with the host's
     /// ICMP error, an RST for a refusal, or a Destination Unreachable for a broken path.
-    fn connect_failed(&mut self, flow: Flow, tcp: &Tcp, error: i32, syn: u32) {
+    fn connect_failed(&mut self, flow: Flow, tcp: &mut Tcp, error: i32, syn: u32) {
         let header = transport_header(flow.guest, flow.peer.port(), syn.to_be_bytes());
         // On Linux, the ICMP error that failed the connection is in the error queue.
         if self.report_host_errors(tcp.as_raw_fd(), TCP, |quoted| *quoted = header) {
             return;
         }
         if error == libc::ECONNREFUSED {
-            tcp.reset_reply(&mut |reply| self.out.tcp(flow, reply));
+            tcp.endpoint.reset_and_close();
+            tcp.drain(flow, &mut self.out, Delivery::Direct);
         } else if let Some(code) = unreachable_code(error) {
             let quote = quote(self.net.guest, flow.peer, TCP, &header);
             self.out.icmp_error(None, [3, code], [0; 4], &quote);
@@ -175,7 +240,7 @@ impl Nat {
         let table = self.tcp.table(self.net.is_dns(flow));
         if table
             .get_mut(&flow)
-            .is_some_and(|tcp| !tcp.guest_unreachable(code, seq))
+            .is_some_and(|tcp| !tcp.endpoint.guest_unreachable(code, seq))
         {
             table.remove(&flow);
         }
@@ -205,7 +270,7 @@ impl Nat {
                 continue;
             };
             let out = &mut self.out;
-            if tcp.poll(0, &mut [], now, |reply| out.tcp(flow, reply)) {
+            if tcp.drive(Event::start(), now, flow, out) {
                 self.time_wait.remove(&flow);
                 flows.insert(flow, tcp);
             }
@@ -229,14 +294,14 @@ fn isn(key: &RandomState, started: Instant, time_wait: &TimeWait, flow: Flow) ->
     let isn = clock.wrapping_add(key.hash_one(flow) as u32);
     time_wait
         .get(&flow)
-        .map_or(isn, |previous| previous.reopen_isn(isn))
+        .map_or(isn, |previous| previous.endpoint.reopen_isn(isn))
 }
 
 /// Drops a closed flow, or moves one entering TIME_WAIT out of the polled table.
 fn retire(entry: OccupiedEntry<'_, Flow, Tcp>, time_wait: &mut TimeWait, open: bool) {
     if !open {
         entry.remove();
-    } else if entry.get().is_time_wait() {
+    } else if entry.get().endpoint.is_time_wait() {
         time_wait.insert(*entry.key(), entry.remove());
     }
 }

@@ -5,7 +5,7 @@ use crate::tcp::{Reply, SYN, Segment};
 use crate::{TCP, UDP};
 use std::net::SocketAddrV4;
 
-pub(crate) fn tcp(src: Ipv4Addr, dst: Ipv4Addr, data: &[u8]) -> Option<(u16, u16, Segment<'_>)> {
+pub fn tcp(src: Ipv4Addr, dst: Ipv4Addr, data: &[u8]) -> Option<(u16, u16, Segment<'_>)> {
     if data.len() < 20 || !transport_checksum(src, dst, TCP, data) {
         return None;
     }
@@ -56,10 +56,7 @@ pub(crate) fn tcp(src: Ipv4Addr, dst: Ipv4Addr, data: &[u8]) -> Option<(u16, u16
     ))
 }
 
-pub(crate) fn udp(src: Ipv4Addr, dst: Ipv4Addr, data: &[u8]) -> Option<(u16, u16, &[u8])> {
-    if data.len() < 8 {
-        return None;
-    }
+pub fn udp(src: Ipv4Addr, dst: Ipv4Addr, data: &[u8]) -> Option<(u16, u16, &[u8])> {
     let len = usize::from(be16(data, 4)?);
     if len < 8 || len != data.len() {
         return None;
@@ -71,7 +68,7 @@ pub(crate) fn udp(src: Ipv4Addr, dst: Ipv4Addr, data: &[u8]) -> Option<(u16, u16
     Some((be16(data, 0)?, be16(data, 2)?, &data[8..]))
 }
 
-pub(crate) fn send_tcp(
+pub fn send_tcp(
     mac: Mac,
     src: SocketAddrV4,
     dst: SocketAddrV4,
@@ -112,7 +109,7 @@ pub(crate) fn send_tcp(
     true
 }
 
-pub(crate) fn send_udp(
+pub fn send_udp(
     mac: Mac,
     src: SocketAddrV4,
     dst: SocketAddrV4,

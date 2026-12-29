@@ -70,7 +70,8 @@ fn connect(socket: &Path) -> Result<Ready> {
 pub fn relay_ready(ready: Ready) -> Result<()> {
     let Ready { stream, first } = ready;
     sys::set_stream_buffers(&stream);
-    // libkrun stalls every vsock connection of the VM while one host socket is full.
+    // libkrun 1.x, which workers started by omvm 0.6.0 or earlier keep, stalls every vsock
+    // connection of the VM while one host socket is full.
     // Out of SSH's process group, a stopped SSH (Ctrl-Z) does not stop this relay.
     // SAFETY: setpgid takes plain integers and has no memory-safety preconditions.
     unsafe { libc::setpgid(0, 0) };

@@ -4,7 +4,7 @@ use super::*;
 
 /// Replies to a valid ARP request from `guest` for another host address of its /24, so that
 /// the NAT also forwards to host networks that overlap the subnet (RFC 4787 REQ-7).
-pub(crate) fn arp(src_frame: &[u8], guest: Ipv4Addr) -> Option<[u8; 42]> {
+pub fn arp(src_frame: &[u8], guest: Ipv4Addr) -> Option<[u8; 42]> {
     if src_frame.len() < 42 || be16(src_frame, 12)? != 0x0806 {
         return None;
     }

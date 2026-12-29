@@ -14,7 +14,6 @@ mod atomic_dir;
 mod base;
 mod commands;
 mod completion;
-mod config;
 mod disk;
 mod file;
 mod guest;
@@ -34,20 +33,12 @@ mod vmm;
 mod wait;
 
 use args::{Args, CreateOptions, ImageCommand, NetworkCommand, VmFlags};
-use std::error::Error;
+use omvm_sansio_model::config;
+pub use omvm_sansio_model::{FORMAT, Result, err};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-
 use vm::Vm;
 
-pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
-pub fn err(message: impl Into<String>) -> Box<dyn Error> {
-    message.into().into()
-}
-
-/// The version of what omvm keeps on disk: VM configurations, the base, and images.
-/// Bump it according to the policy in `docs/development.md`.
-pub const FORMAT: &str = "omvm-1";
 /// This binary's release, which a running worker records in its VM's lease.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -76,11 +67,14 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+// The launcher also recognizes worker errors in the console log.
+const ERROR_PREFIX: &str = "omvm: ";
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
-            eprintln!("omvm: {e}");
+            eprintln!("{ERROR_PREFIX}{e}");
             ExitCode::FAILURE
         }
     }

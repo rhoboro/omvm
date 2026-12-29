@@ -4,7 +4,7 @@
 //! The worker passes the guest's client (`guest/omvm-action`), the script names and their
 //! usage to `/omvm-init`, which installs the client with a copy per name and the usage,
 //! which the client prints without arguments. A script's usage comes from its
-//! second line, `# Usage: ARG...`, and its third, `# SUMMARY`. [`protocol`] defines what
+//! second line, `# Usage: ARG...`, and its third, `# SUMMARY`. [`omvm_sansio_action`] defines what
 //! the client and the host send. Any guest process can connect and send any context, so
 //! the context is not proof of who called.
 pub(crate) mod control;
@@ -14,10 +14,9 @@ mod protocol;
 
 use crate::guest::{self, Variables};
 use crate::{Result, err, name, sys, vm::Vm};
-use protocol::{
-    CANCEL_VERSION, CONTEXT, Header, MAX_REQUEST, REQUEST_VERSION, Request, STATUS_VERSION,
+use omvm_sansio_action::{
+    CANCEL_VERSION, CONTEXT, Header, MAX_REQUEST, REQUEST_VERSION, Request, STATUS_VERSION, Tokens,
 };
-use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
@@ -35,18 +34,13 @@ use std::time::{Duration, Instant};
 const CLIENT: &str = "omvm-action";
 /// For the whole request, however slowly it arrives.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// For a header read on the accepting thread, which accepts nothing meanwhile: libkrun
-/// stalls every vsock connection of the VM while an unaccepted one fills its socket.
+/// For a header read on the accepting thread, which accepts nothing meanwhile.
 const FULL_TIMEOUT: Duration = Duration::from_secs(1);
 /// Connections at once, so that the guest cannot exhaust the host's threads,
 /// processes or memory.
 const MAX_RUNNING: usize = 4;
 /// The status of a refused request, as ssh reports its own errors.
 const REFUSED: i32 = 255;
-/// Exit statuses kept for clients that have not asked for them yet.
-const KEPT_STATUSES: usize = 64;
-/// Guest cancellations kept for requests not yet started.
-const KEPT_CANCELS: usize = 64;
 
 fn variables(port: u32, names: &[String], usage: String) -> Variables {
     let client = client_variables(port).after_shebang(guest::ACTION);
@@ -169,103 +163,34 @@ fn executable(path: &Path) -> bool {
 /// The guest's requests by TOKEN. A token belongs to one request from its header until
 /// the client takes its status (or the status ages out).
 #[derive(Default)]
-struct Requests(Mutex<Tokens>);
-
-#[derive(Default)]
-struct Tokens {
-    open: BTreeMap<String, Open>,
-    /// Exit statuses not yet taken by clients, oldest token first.
-    finished: VecDeque<(String, i32)>,
-    /// Guest cancellations received before the action started, oldest token first.
-    early: VecDeque<(String, Instant)>,
-}
-
-/// A request whose action has not finished.
-enum Open {
-    /// The request's header has arrived, but its action has not started yet.
-    Reserved,
-    Running {
-        name: String,
-        /// The action monitor's control socket.
-        control: UnixStream,
-    },
-}
+struct Requests(Mutex<Tokens<UnixStream>>);
 
 impl Requests {
-    fn lock(&self) -> MutexGuard<'_, Tokens> {
+    fn lock(&self) -> MutexGuard<'_, Tokens<UnixStream>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn reserve(&self, token: &str) -> bool {
-        let mut tokens = self.lock();
-        if tokens.open.contains_key(token) || tokens.finished.iter().any(|(id, _)| id == token) {
-            return false;
-        }
-        tokens.open.insert(token.to_owned(), Open::Reserved);
-        true
-    }
-
-    /// Records a running action; a cancellation that came first stops it at once.
     fn start(&self, token: &str, name: String, control: UnixStream) -> io::Result<()> {
         let mut tokens = self.lock();
-        if let Some(i) = tokens
-            .early
-            .iter()
-            .position(|(id, at)| id == token && at.elapsed() < REQUEST_TIMEOUT)
-        {
-            tokens.early.remove(i);
+        if tokens.take_cancel(token, Instant::now()) {
             control.shutdown(Shutdown::Write)?;
         }
-        tokens
-            .open
-            .insert(token.to_owned(), Open::Running { name, control });
+        tokens.start(token, name, control);
         Ok(())
     }
 
-    /// Returns whether the action was running. Ctrl-C in the guest can send its
-    /// cancellation before the host reads the request, so a guest's is kept for a while.
     fn cancel(&self, token: &str, guest: bool) -> io::Result<bool> {
         let mut tokens = self.lock();
-        if let Some(Open::Running { control, .. }) = tokens.open.get(token) {
+        let expires = guest.then(|| Instant::now() + REQUEST_TIMEOUT);
+        if let Some(control) = tokens.cancel(token, expires) {
             sys::shutdown_write(control)?;
             return Ok(true);
-        }
-        if guest {
-            let cancel = (token.to_owned(), Instant::now());
-            push_bounded(&mut tokens.early, cancel, KEPT_CANCELS);
         }
         Ok(false)
     }
 
-    /// `TOKEN\tNAME` lines for the running actions.
     fn list(&self) -> String {
-        let mut text = String::new();
-        for (token, open) in &self.lock().open {
-            if let Open::Running { name, .. } = open {
-                text.push_str(&format!("{token}\t{name}\n"));
-            }
-        }
-        text
-    }
-
-    fn put(&self, token: String, code: i32) {
-        let mut tokens = self.lock();
-        tokens.open.remove(&token);
-        push_bounded(&mut tokens.finished, (token, code), KEPT_STATUSES);
-    }
-
-    fn take(&self, token: &str) -> Option<i32> {
-        let mut tokens = self.lock();
-        let at = tokens.finished.iter().position(|(id, _)| id == token)?;
-        tokens.finished.remove(at).map(|(_, code)| code)
-    }
-}
-
-/// Appends `item`, dropping the oldest items beyond `limit`.
-fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, limit: usize) {
-    queue.push_back(item);
-    if queue.len() > limit {
-        queue.pop_front();
+        self.lock().list()
     }
 }
 
@@ -288,7 +213,8 @@ fn respond(stream: &UnixStream, full: bool, service: &Service) -> Result<()> {
     let request = match protocol::read_header(&mut reader) {
         Ok(Header::Action(request)) => request,
         Ok(Header::Status { token }) => {
-            if let Some(code) = service.requests.take(&token) {
+            let status = service.requests.lock().take(&token);
+            if let Some(code) = status {
                 let _ = writeln!(&*stream, "{code}");
             }
             return Ok(());
@@ -304,7 +230,7 @@ fn respond(stream: &UnixStream, full: bool, service: &Service) -> Result<()> {
         }
     };
     let token = request.token.clone();
-    if !service.requests.reserve(&token) {
+    if !service.requests.lock().reserve(&token) {
         let _ = writeln!(&*stream, "omvm-action: action ID is already in use");
         return Ok(());
     }
@@ -316,6 +242,7 @@ fn respond(stream: &UnixStream, full: bool, service: &Service) -> Result<()> {
     // Before the connection closes, which is when the client asks for it.
     service
         .requests
+        .lock()
         .put(token, *result.as_ref().unwrap_or(&REFUSED));
     result.map(|_| ())
 }
@@ -332,15 +259,13 @@ fn execute(
     if request.name == CLIENT || !executable(&path) {
         return Err(err(format!("no action {}", request.name)));
     }
-    // Refused rather than queued: a queued connection would go unread (see below). Only
+    // Refused rather than queued: a queued connection would go unread. Only
     // after the header: a connection that libkrun closes before the guest's first data
     // reaches the host never ends for the guest.
     if full {
         return Err(err("too many actions running"));
     }
-    // All of stdin before the script starts: libkrun's vsock device blocks on a
-    // full host socket, which would stall every vsock connection of the VM (SSH
-    // included) while the script writes output instead of reading.
+    // All of stdin before the script starts, as the request gives its length.
     let mut input = vec![0; request.input_len];
     reader.read_exact(&mut input)?;
     let (mut ours, peer) = UnixStream::pair()?;
@@ -412,21 +337,10 @@ mod tests {
     }
 
     #[test]
-    fn one_request_owns_the_token_until_its_status_is_taken() {
-        let requests = Requests::default();
-        assert!(requests.reserve("t"));
-        assert!(!requests.reserve("t"));
-        requests.put("t".into(), 7);
-        assert!(!requests.reserve("t"));
-        assert_eq!(requests.take("t"), Some(7));
-        assert!(requests.reserve("t"));
-    }
-
-    #[test]
     fn a_guest_cancellation_before_the_start_stops_the_action() {
         let requests = Requests::default();
         assert!(!requests.cancel("id", true).unwrap());
-        assert!(requests.reserve("id"));
+        assert!(requests.lock().reserve("id"));
         assert_eq!(requests.list(), "");
         let (ours, mut peer) = UnixStream::pair().unwrap();
         requests.start("id", "job".into(), ours).unwrap();
@@ -434,7 +348,7 @@ mod tests {
         assert!(requests.cancel("id", false).unwrap());
         peer.set_read_timeout(Some(FULL_TIMEOUT)).unwrap();
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-        requests.put("id".into(), 130);
+        requests.lock().put("id".into(), 130);
         assert_eq!(requests.list(), "");
         assert!(!requests.cancel("id", false).unwrap());
     }
@@ -458,17 +372,7 @@ mod tests {
         write!(guest, "{CANCEL_VERSION}\0id\0").unwrap();
         drop(guest);
         run(host, false, &service).unwrap();
-        assert_eq!(service.requests.lock().early.len(), 1);
-    }
-
-    #[test]
-    fn only_the_newest_statuses_are_kept() {
-        let requests = Requests::default();
-        for i in 0..=KEPT_STATUSES {
-            requests.put(i.to_string(), 1);
-        }
-        assert_eq!(requests.take("0"), None);
-        assert_eq!(requests.take("1"), Some(1));
+        assert!(service.requests.lock().take_cancel("id", Instant::now()));
     }
 
     #[test]
@@ -494,7 +398,10 @@ mod tests {
             ("valid", true, "too many actions running"),
         ] {
             assert_eq!(
-                send(&protocol::request_header("id", name), full),
+                send(
+                    &format!("{REQUEST_VERSION}\0id\0{name}\x000\0\x000\0"),
+                    full
+                ),
                 format!("omvm-action: {reason}\n")
             );
             let status = format!("{STATUS_VERSION}\0id\0");

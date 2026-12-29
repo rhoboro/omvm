@@ -1,11 +1,21 @@
 use super::*;
-use crate::tcp::Reply;
+use crate::tcp::{ACK, Reply, SYN};
 use std::net::SocketAddrV4;
 use std::time::Instant;
 
 const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 const GW: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 const GUEST_MAC: Mac = [0x02, 0, 0, 0, 0, 15];
+const SYN_ACK: Reply<'static> = Reply {
+    seq: 11,
+    ack: 22,
+    flags: SYN | ACK,
+    window: 4096,
+    mss: Some(1460),
+    window_scale: None,
+    urgent: 0,
+    payload: &[],
+};
 
 #[test]
 fn udp_round_trip_and_bad_checksum() {
@@ -14,6 +24,9 @@ fn udp_round_trip_and_bad_checksum() {
     let mut frame = Vec::new();
     assert!(send_udp(GATEWAY_MAC, src, dst, b"hello", &mut frame));
     let parsed = parse(&frame, GUEST).unwrap();
+    for len in 0..parsed.payload.len() {
+        assert!(udp(GUEST, GW, &parsed.payload[..len]).is_none());
+    }
     assert_eq!(
         udp(*src.ip(), *dst.ip(), parsed.payload).unwrap().2,
         b"hello"
@@ -33,8 +46,8 @@ fn tcp_round_trip() {
         src,
         dst,
         Reply {
-            mss: Some(1460),
-            ..crate::tests::segment(11, 22, 0x12, b"hello")
+            payload: b"hello",
+            ..SYN_ACK
         },
         &mut frame,
     ));
@@ -60,9 +73,8 @@ fn tcp_window_scale_option_round_trip() {
         src,
         dst,
         Reply {
-            mss: Some(1460),
             window_scale: Some(2),
-            ..crate::tests::segment(1, 2, 0x12, &[])
+            ..SYN_ACK
         },
         &mut packet,
     ));

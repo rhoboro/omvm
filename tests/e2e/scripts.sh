@@ -32,9 +32,9 @@ host-cat
 id
 slow
 stream' "$(guest -- omvm-action)" 'action list'
-    assert_eq 'omvm-action: no action missing' "$(guest -- omvm-action missing </dev/null)" 'missing action'
     status=0
-    guest -- omvm-action missing </dev/null >/dev/null || status=$?
+    actual=$(guest -- omvm-action missing </dev/null) || status=$?
+    assert_eq 'omvm-action: no action missing' "$actual" 'missing action'
     assert_eq 255 "$status" 'missing action status'
     status=0
     actual=$(guest -- exit-status 8 </dev/null) || status=$?

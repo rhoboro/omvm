@@ -80,12 +80,12 @@ sequenceDiagram
 - `<VM>/action.sock`（vsock ポート 6004 にマップ）：ゲストの `omvm-action` クライアントが接続するソケットです。最大同時実行数 `MAX_RUNNING`（4つ）に制限されています。
 - `<VM>/actctl.sock`（ホスト専用、ゲストには非公開）：ホストの `omvm action list NAME` や `omvm action cancel NAME ID` が接続する制御用ソケットです（`src/action/control.rs`）。ゲスト用の4枠とは独立しているため、4枠すべてが埋まっている最中でもホストから一覧表示やキャンセルが確実に行えます。
 
-## 9.3 プロトコル v4 と2接続に分ける理由（`src/action/protocol.rs`）
+## 9.3 プロトコル v4 と2接続に分ける理由（`crates/omvm-sansio-action/src/lib.rs`）
 
-`src/action/protocol.rs` で定義されているプロトコル（バージョン4：`omvm-action/4`）を見てみましょう。すべてのフィールドは NUL バイト（`\0`）で区切られます。
+`crates/omvm-sansio-action/src/lib.rs` で定義されているプロトコル（バージョン4：`omvm-action/4`）を見てみましょう。すべてのフィールドは NUL バイト（`\0`）で区切られます。
 
 ```rust
-// src/action/protocol.rs
+// crates/omvm-sansio-action/src/lib.rs
 pub const REQUEST_VERSION: &str = "omvm-action/4";
 pub const STATUS_VERSION: &str = "omvm-action-status/4";
 pub const CANCEL_VERSION: &str = "omvm-action-cancel/4";
@@ -127,58 +127,50 @@ connect() {
 
 通常の `socat`（fork モード）は双方向の `select`/`poll` ループを回すため、この現象が起きると固まってしまいます。しかし `nofork` を指定すると、`socat` は vsock ソケットをそのまま標準入出力（FD 0 と 1）に割り当てて `omvm-action` 自身に `exec` します。そして `send` モードの `omvm-action` は「まず `cat "$OMVM_ACTION_MESSAGE"` でリクエスト全文をブロッキング書き込みし、終わったら `exec cat >&4` で EOF までブロッキング読み取りするだけ」という直線的な動きをするため、`POLLOUT` の状態異常に影響されず確実に最後まで出力を読み切ることができます。
 
-また、プロトコルのセキュリティ面として、ゲストから送られてくる環境変数（コンテキスト）は `read_request` 内でホワイトリスト `CONTEXT`（`OMVM_PWD` や `OMVM_GIT_BRANCH` など8個）に含まれるものだけが抽出され、`PATH` や `LD_PRELOAD`、`OMVM_VM` といった変数をゲストが送りつけてもすべて無視されます（`OMVM_VM` はホストのワーカー自身が設定します）。
+また、プロトコルのセキュリティ面として、ゲストから送られてくる環境変数（コンテキスト）は `Decoder` 内でホワイトリスト `CONTEXT`（`OMVM_PWD` や `OMVM_GIT_BRANCH` など8個）に含まれるものだけが抽出され、`PATH` や `LD_PRELOAD`、`OMVM_VM` といった変数をゲストが送りつけてもすべて無視されます（`OMVM_VM` はホストのワーカー自身が設定します）。
 
 ## 9.4 トークンの状態管理と先行キャンセル（`src/action/mod.rs`）
 
-ワーカー内の `Requests` 構造体（`src/action/mod.rs`）は、UUID トークンをキーとしてアクションの状態を管理しています。
+ワーカーの `Requests` は `Tokens<UnixStream>` を Mutex で保護します。`Tokens` は制御ソケットを保持するだけで、操作するのはワーカーです。
 
 ```rust
-// src/action/mod.rs
-#[derive(Default)]
-struct Tokens {
-    open: BTreeMap<String, Open>,
-    /// Exit statuses not yet taken by clients, oldest token first.
+// crates/omvm-sansio-action/src/tokens.rs
+pub struct Tokens<T> {
+    open: BTreeMap<String, Open<T>>,
+    /// Unclaimed exit statuses, oldest first.
     finished: VecDeque<(String, i32)>,
-    /// Guest cancellations received before the action started, oldest token first.
+    /// Guest cancellations received before start, paired with their expiry.
     early: VecDeque<(String, Instant)>,
 }
 
-enum Open {
-    /// The request's header has arrived, but its action has not started yet.
+enum Open<T> {
     Reserved,
-    Running {
-        name: String,
-        /// The action monitor's control socket.
-        control: UnixStream,
-    },
+    Running { name: String, control: T },
 }
 ```
 
 アクションのトークンは以下の状態遷移をたどります。
 
 1. `Open::Reserved`：リクエストヘッダを受信し、トークンの重複がないことを確認して予約した状態（まだ標準入力を読み取っている最中で、`__action_monitor` は起動していない）。
-2. `Open::Running { name, control }`：`__action_monitor` を起動し、キャンセル通知用の制御ソケット `control` を保持している状態。`omvm action list` に表示されるのはこの状態のアクションです。
+2. `Open::Running`：`__action_monitor` を起動し、キャンセル通知用の制御ソケット `control` を保持している状態。`omvm action list` に表示されるのはこの状態のアクションです。
 3. `finished` キュー：アクションが終了し、ゲストからの 2 本目の接続（`STATUS_VERSION`）で終了コードが回収されるのを待っている状態（最大 `KEPT_STATUSES = 64` 件まで保持し、回収されると削除される）。
 
 ここで `early` というキューがある理由を考えてみましょう。
 
 ゲスト側でユーザーがアクションを実行し、その直後に素早く `Ctrl-C` を押したとします。ゲストの `omvm-action` は `INT` トラップで別接続を開き、`CANCEL_VERSION` と `token` をホストへ送ります。もし第1接続（リクエスト本体、特に大きな標準入力を伴う場合）の処理よりも先に、第2接続（キャンセル要求）のスレッドが `requests.cancel(&token, true)` に到達したらどうなるでしょうか。
 
-その時点ではまだ `Open::Running` になっていないため、もしキャンセル要求を単に「該当なし」として捨ててしまうと、直後にアクションが起動してキャンセルし損ねてしまいます。そこで `cancel` メソッドは、ゲストからのキャンセルが届いた時点でまだ `Running` でなければ `early` キューにトークンと現在時刻を記録しておきます。そして直後に第1接続側が `requests.start` を呼んだ瞬間に `early` キューを照合し、先行キャンセルが存在すれば即座に `control.shutdown(Shutdown::Write)` を呼んでアクションを停止させます。
+その時点ではまだ `Open::Running` になっていないため、もしキャンセル要求を単に「該当なし」として捨ててしまうと、直後にアクションが起動してキャンセルし損ねてしまいます。そこで `cancel` メソッドは、ゲストからのキャンセルが届いた時点でまだ実行中でなければ `early` キューにトークンと有効期限を記録しておきます。そして直後に第1接続側が `requests.start` を呼んだ瞬間に `early` キューを照合し、先行キャンセルが存在すれば即座に `control.shutdown(Shutdown::Write)` を呼んでアクションを停止させます。
 
 また、`execute` 関数で `__action_monitor` を起動する前の以下のコメントと処理も重要です。
 
 ```rust
 // src/action/mod.rs
-    // All of stdin before the script starts: libkrun's vsock device blocks on a
-    // full host socket, which would stall every vsock connection of the VM (SSH
-    // included) while the script writes output instead of reading.
+    // All of stdin before the script starts, as the request gives its length.
     let mut input = vec![0; request.input_len];
     reader.read_exact(&mut input)?;
 ```
 
-第8章で見たのと同じ `libkrun` の vsock ストール問題を防ぐため、スクリプトを起動する前にリクエストの標準入力（最大 1 MiB）をすべてホスト側のメモリ `input` に読み切ってしまい、vsock の受信バッファを完全に空にしてからスクリプトを起動しています。
+スクリプトを起動する前に、リクエストの標準入力（最大 1 MiB）をすべてホスト側のメモリ `input` に読み切っています。こうすると、スクリプトが標準入力を読まない場合でも、接続に未読のデータが残りません。
 
 ## 9.5 監視プロセス `__action_monitor` の実装（`src/action/monitor.rs`）
 

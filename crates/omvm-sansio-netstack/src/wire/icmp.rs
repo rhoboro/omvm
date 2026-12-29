@@ -4,7 +4,7 @@ use super::*;
 use crate::{ICMP, TCP};
 
 /// Returns the identifier from a valid IPv4 echo request.
-pub(crate) fn echo_request(data: &[u8]) -> Option<u16> {
+pub fn echo_request(data: &[u8]) -> Option<u16> {
     if data.len() < 8 || data[0] != 8 || data[1] != 0 || checksum(data) != 0 {
         return None;
     }
@@ -12,7 +12,7 @@ pub(crate) fn echo_request(data: &[u8]) -> Option<u16> {
 }
 
 /// Encodes an already-checksummed ICMP echo reply in an Ethernet/IPv4 frame.
-pub(crate) fn send_icmp(
+pub fn send_icmp(
     mac: Mac,
     src: Ipv4Addr,
     dst: Ipv4Addr,
@@ -32,7 +32,7 @@ pub(crate) fn send_icmp(
     true
 }
 
-pub(crate) fn echo(
+pub fn echo(
     mac: Mac,
     gateway: Ipv4Addr,
     guest: Ipv4Addr,
@@ -53,7 +53,7 @@ pub(crate) fn echo(
 }
 
 /// The datagram that an ICMP error quotes.
-pub(crate) struct Quote<'a> {
+pub struct Quote<'a> {
     pub src: Ipv4Addr,
     pub dst: Ipv4Addr,
     pub protocol: u8,
@@ -66,7 +66,7 @@ pub(crate) struct Quote<'a> {
 }
 
 impl Quote<'_> {
-    pub(crate) fn of<'b>(src: Ipv4Addr, packet: &Packet<'b>) -> Quote<'b> {
+    pub fn of<'b>(src: Ipv4Addr, packet: &Packet<'b>) -> Quote<'b> {
         Quote {
             src,
             dst: packet.dst,
@@ -81,7 +81,7 @@ impl Quote<'_> {
 
 /// Encodes an ICMP error quoting as much of the datagram as fits in 576 bytes (RFC 1812
 /// section 4.3.2.3).
-pub(crate) fn icmp_error(
+pub fn icmp_error(
     mac: Mac,
     from: Ipv4Addr,
     to: Ipv4Addr,
@@ -122,7 +122,7 @@ pub(crate) fn icmp_error(
 
 /// A Destination Unreachable from the guest for a TCP segment: its code and the segment's
 /// source address and first 8 bytes.
-pub(crate) fn tcp_unreachable(data: &[u8]) -> Option<(u8, Ipv4Addr, [u8; 8])> {
+pub fn tcp_unreachable(data: &[u8]) -> Option<(u8, Ipv4Addr, [u8; 8])> {
     if data.len() < 8 + IPV4_MIN_LEN + 8 || data[0] != 3 || checksum(data) != 0 {
         return None;
     }

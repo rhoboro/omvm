@@ -95,7 +95,7 @@ OMVM_BIN=$PWD/target/release/omvm OMVM_BENCH_BASE=$OMVM_HOME/.base \
 
 ## Policies
 
-- New versions must read the on-disk state written by previous versions. Make additions default to previous behavior. Bump `FORMAT` in `src/main.rs` only when compatibility cannot otherwise be preserved; older formats are then refused. Until 1.0, do not implement migration.
+- New versions must read the on-disk state written by previous versions. Make additions default to previous behavior. Bump `FORMAT` in `crates/omvm-sansio-model/src/lib.rs` only when compatibility cannot otherwise be preserved; older formats are then refused. Until 1.0, do not implement migration.
 - Keep `omvm __proxy STATE CONFIG NAME`, the stop request over `ctl.sock`, the freeze exchange over `freeze.sock`, the `list` and `cancel ID` commands over `actctl.sock`, and the PID on the first line of `lease` unchanged. Stopped VMs keep the `ssh_config` of the release that started them, and running VMs keep their worker and guest bootstrap.
 - The scripts in [recipes.md](recipes.md) are examples. `omvm` provides no extra functions or environment variables for scripts to rely on.
 - The English docs are primary. When you change them, update the Japanese translations (`README.ja.md`, `docs/ja/`) too.

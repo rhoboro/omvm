@@ -70,10 +70,10 @@ Two Unix sockets are involved on the host:
 - `<VM>/action.sock` (mapped to guest vsock port 6004): Accepts guest requests, capped at `MAX_RUNNING` (4) concurrent actions.
 - `<VM>/actctl.sock` (host-only, never mapped into the guest): Serves `omvm action list NAME` and `omvm action cancel NAME ID` (`src/action/control.rs`). Because it uses a separate listener, listing and canceling actions always work even when all 4 guest execution slots are busy.
 
-## 9.3 Protocol v4 and the Two-Connection Design (`src/action/protocol.rs`)
+## 9.3 Protocol v4 and the Two-Connection Design (`crates/omvm-sansio-action/src/lib.rs`)
 
 ```rust
-// src/action/protocol.rs
+// crates/omvm-sansio-action/src/lib.rs
 pub const REQUEST_VERSION: &str = "omvm-action/4";
 pub const STATUS_VERSION: &str = "omvm-action-status/4";
 pub const CANCEL_VERSION: &str = "omvm-action-cancel/4";
@@ -111,31 +111,25 @@ connect() {
 
 When a host closes a vsock connection while the guest still has unread bytes (and credit reaches zero), `libkrun` can reset the connection, after which the Linux guest kernel's vsock driver never reports the socket as writable (`POLLOUT`) again. Normal `socat` (which runs a bidirectional `select`/`poll` loop) hangs waiting for `POLLOUT`. With `nofork`, `socat` binds the vsock descriptor directly to `stdin`/`stdout` and `exec`s `omvm-action` in `send` mode, which performs a simple blocking write of `$OMVM_ACTION_MESSAGE` followed by `exec cat >&4` to read until EOF. Once EOF is reached, a fresh second connection (`connect status`) reliably retrieves the single-line exit code.
 
-Notice also how `read_request` filters environment variables: only the 8 `OMVM_*` keys in `CONTEXT` are accepted from the guest, and `OMVM_VM` is always set by the host worker itself.
+Notice also how `Decoder` filters environment variables: only the 8 `OMVM_*` keys in `CONTEXT` are accepted from the guest, and `OMVM_VM` is always set by the host worker itself.
 
 ## 9.4 Token State Machine and Early Cancellation (`src/action/mod.rs`)
 
-Inside the worker, `Requests` tracks action tokens across three queues:
+The worker wraps `Tokens<UnixStream>` in a mutex. The token table treats the control socket as an opaque handle:
 
 ```rust
-// src/action/mod.rs
-#[derive(Default)]
-struct Tokens {
-    open: BTreeMap<String, Open>,
-    /// Exit statuses not yet taken by clients, oldest token first.
+// crates/omvm-sansio-action/src/tokens.rs
+pub struct Tokens<T> {
+    open: BTreeMap<String, Open<T>>,
+    /// Unclaimed exit statuses, oldest first.
     finished: VecDeque<(String, i32)>,
-    /// Guest cancellations received before the action started, oldest token first.
+    /// Guest cancellations received before start, paired with their expiry.
     early: VecDeque<(String, Instant)>,
 }
 
-enum Open {
-    /// The request's header has arrived, but its action has not started yet.
+enum Open<T> {
     Reserved,
-    Running {
-        name: String,
-        /// The action monitor's control socket.
-        control: UnixStream,
-    },
+    Running { name: String, control: T },
 }
 ```
 
@@ -147,14 +141,12 @@ Look also at how `execute` handles `stdin` before spawning `__action_monitor`:
 
 ```rust
 // src/action/mod.rs
-    // All of stdin before the script starts: libkrun's vsock device blocks on a
-    // full host socket, which would stall every vsock connection of the VM (SSH
-    // included) while the script writes output instead of reading.
+    // All of stdin before the script starts, as the request gives its length.
     let mut input = vec![0; request.input_len];
     reader.read_exact(&mut input)?;
 ```
 
-Reading all of `stdin` (capped at `MAX_REQUEST` = 1 MiB) out of the vsock stream before starting the script ensures that a script that ignores `stdin` while producing lots of output can never leave unread data sitting in the host vsock buffer and stall the VM's other vsock connections.
+Reading all of `stdin` (capped at `MAX_REQUEST` = 1 MiB) out of the vsock stream before starting the script leaves nothing unread on the connection, whether or not the script reads its `stdin`.
 
 ## 9.5 The `__action_monitor` Supervisor (`src/action/monitor.rs`)
 

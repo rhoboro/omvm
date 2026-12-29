@@ -1,6 +1,6 @@
+use crate::ports::Protocol;
+pub use crate::ports::{HostPort, PortMapping};
 use crate::{FORMAT, Result, err};
-use omvm_nat::Protocol;
-pub use omvm_nat::{HostPort, PortMapping};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::ops::RangeInclusive;

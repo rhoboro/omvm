@@ -4,7 +4,7 @@ English | [日本語](../ja/omvm_internals/08-ssh-and-guest-scripts.md)
 
 Every interactive login (`omvm ssh`), command execution (`omvm exec`), file transfer (`omvm cp`), temporary port forward (`omvm forward`), guest script (`omvm run`), and external editor connection (such as Zed) runs over OpenSSH and `virtio-vsock`.
 
-This chapter examines `src/ssh.rs` and `src/guest_script.rs`, covering how OpenSSH `ProxyCommand` auto-starts stopped VMs, how `relay_buffered` prevents `libkrun` vsock stalls when an SSH client is suspended, how `omvm` queries the SSH agent binary protocol directly, and how guest scripts are serialized inside the VM.
+This chapter examines `src/ssh.rs` and `src/guest_script.rs`, covering how OpenSSH `ProxyCommand` auto-starts stopped VMs, how `relay_buffered` prevents `libkrun` 1.x vsock stalls when an SSH client is suspended, how `omvm` queries the SSH agent binary protocol directly, and how guest scripts are serialized inside the VM.
 
 ## 8.1 Background: OpenSSH `ProxyCommand` and `AF_VSOCK` Flow Control
 
@@ -14,9 +14,9 @@ Normally, `ssh user@host` resolves `host` via DNS or `/etc/hosts` and opens a TC
 
 `omvm` generates a dedicated `$OMVM_HOME/<VM>/ssh_config` file for each VM. Once the user adds `Include ~/.local/share/omvm/*/ssh_config` to `~/.ssh/config`, running `ssh <VM>.omvm` or opening `ssh://<VM>.omvm/...` in Zed invokes `omvm __proxy`, which bridges OpenSSH's pipes to `<VM>/ssh.sock` (mapped to guest vsock port 22).
 
-### 2. `libkrun` vsock Multiplexing and the Head-of-Line Stall Problem
+### 2. `libkrun` 1.x vsock Multiplexing and the Head-of-Line Stall Problem
 
-Relaying bytes between `stdin`/`stdout` and a Unix domain socket (`<VM>/ssh.sock`) looks trivial at first glance. However, a naive blocking read/write loop triggers a subtle bug in `libkrun`'s `virtio-vsock` implementation.
+Relaying bytes between `stdin`/`stdout` and a Unix domain socket (`<VM>/ssh.sock`) looks trivial at first glance. However, a naive blocking read/write loop triggers a subtle bug in the `virtio-vsock` implementation of `libkrun` 1.x. `libkrun` 2.0 does not have it, but VMs started by omvm 0.6.0 or earlier keep their `libkrun` 1.x worker until they stop, so the relay still avoids it.
 
 All vsock connections for a VM—multiple SSH sessions, `ctl.sock`, `freeze.sock`, and `action.sock`—share a single underlying `virtio-vsock` rx/tx virtqueue pair between the guest and `libkrun`.
 
@@ -135,13 +135,12 @@ pub fn proxy(state: &Path, config_dir: &Path, name: &str) -> Result<()> {
     }
     lifecycle::start(&vm, false, config_dir, &guard)?;
     drop(guard);
-    network::sync::record_boot(&vm);
     ssh::relay_guest(&socket)
 }
 ```
 
 1. Lock-free fast path: If the VM is already up and `<VM>/ssh.sock` immediately sends its SSH banner (`ssh::connect_ready`), `proxy` enters `relay_ready` without acquiring the lifecycle lock at all.
-2. Auto-start slow path: If the socket is absent or refuses the connection, `proxy` acquires the lifecycle lock `guard` and tries again, as the command that held the lock may have started the VM. If there is still no answer, `lifecycle::start` boots the VM (without running `init.sh`). A VM that is stopping by itself, such as after `SIGTERM` to its worker, still counts as running, so `start` waits for it to stop before booting it. `proxy` then drops the lock, records any private network `/etc/hosts` generation, and relays the connection.
+2. Auto-start slow path: If the socket is absent or refuses the connection, `proxy` acquires the lifecycle lock `guard` and tries again, as the command that held the lock may have started the VM. If there is still no answer, `lifecycle::start` boots the VM (without running `init.sh`). A VM that is stopping by itself, such as after `SIGTERM` to its worker, still counts as running, so `start` waits for it to stop before booting it. `start` records the private network `/etc/hosts` generation at boot. `proxy` then releases the lock and relays the connection.
 
 Now let us look at how `relay_ready` and `relay_buffered` in `src/ssh.rs` solve the `Ctrl-Z` vsock stall described in Section 8.1:
 
@@ -150,7 +149,8 @@ Now let us look at how `relay_ready` and `relay_buffered` in `src/ssh.rs` solve 
 pub fn relay_ready(ready: Ready) -> Result<()> {
     let Ready { stream, first } = ready;
     sys::set_stream_buffers(&stream);
-    // libkrun stalls every vsock connection of the VM while one host socket is full.
+    // libkrun 1.x, which workers started by omvm 0.6.0 or earlier keep, stalls every vsock
+    // connection of the VM while one host socket is full.
     // Out of SSH's process group, a stopped SSH (Ctrl-Z) does not stop this relay.
     // SAFETY: setpgid takes plain integers and has no memory-safety preconditions.
     unsafe { libc::setpgid(0, 0) };

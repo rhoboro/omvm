@@ -11,7 +11,7 @@ use std::io::{self, IsTerminal};
 use std::path::Path;
 
 pub(super) fn print_settings(vm: &Vm, config: &Config) {
-    let networks = Networks::load(vm.state()).map_or_else(
+    let networks = network::load(vm.state()).map_or_else(
         |_| "?".into(),
         |networks| networks_text(&networks, vm.name()),
     );
@@ -53,7 +53,7 @@ pub fn list(state: &Path) -> Result<()> {
         ]
         .map(String::from),
     ];
-    let networks = Networks::load(state);
+    let networks = network::load(state);
     for vm in vm::list(state)? {
         let config = vm.config().ok();
         let column = |text: fn(&Config) -> String| config.as_ref().map_or_else(|| "?".into(), text);
@@ -129,14 +129,14 @@ fn status(vm: &Vm) -> &'static str {
 
 pub(super) fn networks(state: &Path) -> Result<()> {
     let mut rows = vec![["NAME", "SUBNET"].map(String::from)];
-    for (name, subnet) in Networks::load(state)?.subnets {
+    for (name, subnet) in network::load(state)?.subnets {
         rows.push([name, subnet.to_string()]);
     }
     write_table(&rows)
 }
 
 pub(super) fn inspect(state: &Path, name: &str) -> Result<()> {
-    let networks = Networks::load(state)?;
+    let networks = network::load(state)?;
     let subnet = networks.subnet(name)?;
     println!("{name}: {subnet}");
     let mut rows = vec![["VM", "IP", "MAC", "STATUS"].map(String::from)];

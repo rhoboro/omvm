@@ -1,5 +1,5 @@
 //! Commands that replace omvm with an OpenSSH client, and its proxy.
-use crate::{Result, err, guest, guest_script, lifecycle, lock, name, network, ssh, vm::Vm};
+use crate::{Result, err, guest, guest_script, lifecycle, lock, name, ssh, vm::Vm};
 use std::convert::Infallible;
 use std::io::{self, IsTerminal};
 use std::path::Path;
@@ -59,7 +59,6 @@ pub fn proxy(state: &Path, config_dir: &Path, name: &str) -> Result<()> {
     }
     lifecycle::start(&vm, false, config_dir, &guard)?;
     drop(guard);
-    network::sync::record_boot(&vm);
     ssh::relay_guest(&socket)
 }
 

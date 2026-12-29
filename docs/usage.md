@@ -291,7 +291,7 @@ For a script that does this for Claude Code, see [recipes.md](recipes.md#use-the
 
 ## Troubleshooting
 
-- If startup fails, check `<state directory>/<VM name>/console.log`.
+- Startup reports worker errors on stderr. For the full boot log, see `<state directory>/<VM name>/console.log`.
 - If macOS reports `VmSetup(VmCreate)`, check that `codesign -d --entitlements - --xml "$(command -v omvm)"` shows `com.apple.security.hypervisor` and that `sysctl -n kern.hv_support` prints `1`.
 - If `create` failed partway, retry with `omvm start <VM name>` or delete the VM with `omvm delete <VM name> -f`.
 - `omvm list` shows a VM with a corrupt config as `broken`. Delete it with `omvm delete <VM name> -f`.

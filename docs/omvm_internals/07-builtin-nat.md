@@ -4,7 +4,7 @@ English | [日本語](../ja/omvm_internals/07-builtin-nat.md)
 
 Chapter 6 showed how `omvm __worker` spawns the `omvm __nat` child process and passes it a connected Unix datagram socket. This chapter explores `crates/omvm-nat`, the self-contained user-space IPv4 NAT stack that runs inside `omvm __nat`.
 
-Written in Rust with `libc` as its only dependency, `crates/omvm-nat` is light on memory and fast; [performance.md](../performance.md) has the figures. Let us examine how it processes Ethernet, ARP, IPv4 fragments, TCP, UDP, ICMP, and DNS.
+`omvm-nat` owns the sockets and event loop. `omvm-sansio-netstack` handles packets and protocol state without I/O or external dependencies. See [performance.md](../performance.md) for measurements.
 
 ## 7.1 Background: Socket-Based NAT Architecture
 
@@ -44,17 +44,17 @@ A user-space NAT without `root` privileges cannot open raw IP sockets (`SOCK_RAW
 1. Facing the guest (`10.0.2.15`): `omvm-nat` acts as the virtual gateway (`10.0.2.2`, MAC `02:00:00:00:00:02`), parsing and constructing raw Ethernet frames, ARP replies, IPv4 headers, and TCP/UDP/ICMP packets.
 2. Facing the host: `omvm-nat` opens standard non-blocking sockets (`TcpStream`, `UdpSocket`, and `SOCK_DGRAM` `IPPROTO_ICMP` ping sockets) managed by the host kernel.
 
-For TCP, this means `omvm-nat` implements a complete guest-facing TCP endpoint—performing the three-way handshake, tracking sequence numbers and receive windows, calculating retransmission timeouts (RTO), and running NewReno congestion control—while shuttling payload bytes to and from a host `TcpStream`.
+For TCP, this means `omvm-sansio-netstack` implements a complete guest-facing TCP endpoint—performing the three-way handshake, tracking sequence numbers and receive windows, calculating retransmission timeouts (RTO), and running NewReno congestion control—while `omvm-nat` shuttles payload bytes to and from a host `TcpStream`.
 
 ## 7.2 Packet Parsing and Wide Internet Checksums (`wire.rs`)
 
-`crates/omvm-nat/src/wire.rs` handles Ethernet framing, ARP (`wire/arp.rs`), IPv4 fragmentation and reassembly (`wire/fragment.rs`), and transport headers (`wire/transport.rs`).
+`crates/omvm-sansio-netstack/src/wire.rs` handles Ethernet framing, ARP (`wire/arp.rs`), IPv4 fragmentation and reassembly (`wire/fragment.rs`), and transport headers (`wire/transport.rs`).
 
 Because IPv4, TCP, UDP, and ICMP all verify and compute 16-bit ones' complement checksums on every packet, `wire.rs` optimizes `checksum` and `add_words` to process 4-byte chunks in native byte order inside a 64-bit accumulator:
 
 ```rust
-// crates/omvm-nat/src/wire.rs
-pub(crate) fn checksum(data: &[u8]) -> u16 {
+// crates/omvm-sansio-netstack/src/wire.rs
+pub fn checksum(data: &[u8]) -> u16 {
     let mut sum = 0;
     add_words(&mut sum, data);
     !fold(sum)
@@ -147,7 +147,9 @@ As consecutive segments of the same flow advance `reply.ack`, each new ACK repla
 
 ## 7.4 The User-Space TCP Implementation (`tcp.rs`, `tcp/*`)
 
-`crates/omvm-nat/src/tcp.rs` and its submodules implement RFC 9293 (TCP), RFC 5681 / 6582 (NewReno congestion control), RFC 6298 (RTO computation), and RFC 6528 (ISN generation).
+`crates/omvm-sansio-netstack/src/tcp.rs` and its submodules manage TCP state, NewReno congestion control and retransmission timers. `omvm-nat` generates initial sequence numbers and supplies segments, host bytes and the current time.
+
+`Tcp::drive` in `omvm-nat` handles one event at a time: connection startup, a guest segment, or a host poll result (including timer expiry). Before processing the next event or removing the flow, it calls `poll_transmit()` until it returns `None`. This preserves the final ACK or reset on close. The endpoint queues headers in send order and borrows data from the retransmission queue, so it needs no second copy of the payload.
 
 ### 1. Outbound and Inbound Connection Setup
 
@@ -162,7 +164,7 @@ As consecutive segments of the same flow advance `reply.ack`, each new ACK repla
 To sustain multi-gigabit speeds with 65520-byte jumbo frames, `omvm-nat` advertises a 1 MiB receive buffer (`MAX_RECV_BUFFER`, using `WINDOW_SCALE = 4`).
 
 ```rust
-// crates/omvm-nat/src/tcp/receive.rs
+// crates/omvm-sansio-netstack/src/tcp/receive.rs
     /// Receiver SWS avoidance (RFC 9293 section 3.8.6.2.2): open the window only by at
     /// least a segment or half the buffer, and never move its right edge left.
     pub(super) fn window_to_offer(&self) -> usize {
@@ -215,17 +217,17 @@ Both Linux and macOS support unprivileged ICMP Echo sockets via `socket(AF_INET,
         if message.len() < 8
             || message[0] != 0
             || message[1] != 0
-            || (cfg!(target_os = "macos") && message[4..6] != self.guest_id.to_be_bytes())
+            || (cfg!(target_os = "macos") && message[4..6] != guest_id.to_be_bytes())
         {
             return Ok(None);
         };
-        message[4..6].copy_from_slice(&self.guest_id.to_be_bytes());
+        message[4..6].copy_from_slice(&guest_id.to_be_bytes());
         message[2..4].fill(0);
         let checksum = crate::wire::checksum(message);
         message[2..4].copy_from_slice(&checksum.to_be_bytes());
 ```
 
-On Linux, `recvfrom` returns only the ICMP payload for that socket's identifier. On macOS, `recvfrom` prepends the outer IPv4 header and may deliver unrelated ICMP packets; `Ping::receive` strips the IPv4 header (`start`), verifies that the ICMP Echo Reply identifier matches `self.guest_id`, restores the guest identifier, and recomputes the ICMP checksum.
+On Linux, `recvfrom` returns only the ICMP payload for that socket's identifier. On macOS, `recvfrom` prepends the outer IPv4 header and may deliver unrelated ICMP packets; `Ping::receive` strips the IPv4 header (`start`), verifies that the ICMP Echo Reply identifier matches `guest_id`, restores the guest identifier, and recomputes the ICMP checksum.
 
 ### 3. Forwarding Host ICMP Errors via `IP_RECVERR` (`icmp/host_error.rs`)
 
@@ -239,7 +241,7 @@ The virtual gateway (`10.0.2.2:53`) serves DNS over both UDP and TCP in three st
 
 1. Local names (`dns/hosts.rs`):
    `host.omvm.internal` resolves to the gateway address. Queries for `A` or `AAAA` records matching entries in the host's `/etc/hosts` are answered immediately (reloading `/etc/hosts` only when its `dev`, `ino`, or `mtime` changes).
-2. In-memory TTL cache for UDP (`dns/cache.rs`):
+2. In-memory TTL cache for UDP (`crates/omvm-sansio-netstack/src/dns/cache.rs`):
    Responses from upstream resolvers are cached until their minimum record TTL expires (including CNAME chains and negative NODATA/NXDOMAIN responses with SOA records). Subsequent queries are answered in ~33 µs with decremented TTLs.
 3. Upstream resolution and macOS `mDNSResponder` integration (`dns/system.rs`):
    On Linux, queries are forwarded to the nameservers listed in the host's `/etc/resolv.conf`.

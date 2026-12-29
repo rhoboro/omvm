@@ -1,5 +1,5 @@
 //! Candidates for the word after the supplied arguments.
-use crate::{Result, args::Args, err, home, image, network::Networks, usage, vm};
+use crate::{Result, args::Args, err, home, image, network, usage, vm};
 use std::path::Path;
 
 pub fn script(args: &mut Args) -> Result<()> {
@@ -27,7 +27,7 @@ fn names(list: impl FnOnce(&Path) -> Result<Vec<String>>) -> Vec<String> {
 }
 
 fn networks() -> Vec<String> {
-    names(|state| Ok(Networks::load(state)?.subnets.into_keys().collect()))
+    names(|state| Ok(network::load(state)?.subnets.into_keys().collect()))
 }
 
 fn candidates(args: &[&str]) -> Vec<String> {

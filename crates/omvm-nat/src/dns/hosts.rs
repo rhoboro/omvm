@@ -10,14 +10,19 @@ use std::sync::Mutex;
 /// A version of /etc/hosts: its device, inode, size and modification time.
 type Version = (u64, u64, u64, i64, i64);
 
-const HOST_NAME: &str = "host.omvm.internal";
-
 /// The response to an A or AAAA query for the host's name or a name in /etc/hosts. A name
 /// without an address of the asked family gets an empty answer, as from the host's resolver.
 pub(super) fn answer(question: &[u8], gateway: Ipv4Addr) -> Option<Vec<u8>> {
-    if let Some(response) = answer_from(&format!("{gateway} {HOST_NAME}"), question) {
-        return Some(response);
-    }
+    answer_from(question, |name| {
+        if name.eq_ignore_ascii_case("host.omvm.internal.") {
+            Some(vec![gateway.into()])
+        } else {
+            lookup(name)
+        }
+    })
+}
+
+fn lookup(name: &str) -> Option<Vec<IpAddr>> {
     // The file is read again only when it changes, as seen in its identity, size and
     // modification time.
     static HOSTS: Mutex<Option<(Version, String)>> = Mutex::new(None);
@@ -33,15 +38,18 @@ pub(super) fn answer(question: &[u8], gateway: Ipv4Addr) -> Option<Vec<u8>> {
     if hosts.as_ref().is_none_or(|(read, _)| *read != version) {
         *hosts = Some((version, fs::read_to_string("/etc/hosts").ok()?));
     }
-    answer_from(&hosts.as_ref()?.1, question)
+    addresses(&hosts.as_ref()?.1, name)
 }
 
-fn answer_from(hosts: &str, question: &[u8]) -> Option<Vec<u8>> {
+fn answer_from(
+    question: &[u8],
+    lookup: impl FnOnce(&str) -> Option<Vec<IpAddr>>,
+) -> Option<Vec<u8>> {
     let (name, kind, class) = wire::query_name(question);
     if class != IN || !matches!(kind, A | AAAA) {
         return None;
     }
-    let answers = addresses(hosts, &wire::presentation(name))?
+    let answers = lookup(&wire::presentation(name))?
         .into_iter()
         .filter_map(|address| match (address, kind) {
             (IpAddr::V4(v4), A) => Some(v4.octets().to_vec()),
@@ -103,25 +111,24 @@ mod tests {
 
     #[test]
     fn answers_a_and_aaaa_for_listed_names_and_nothing_else() {
-        let response = answer_from(HOSTS, &query(b"\x05build\x07example\x00", A)).unwrap();
-        assert!(wire::response_matches(
-            &query(b"\x05build\x07example\x00", A),
-            &response
-        ));
+        let resolve = |q: &[u8]| answer_from(q, |name| addresses(HOSTS, name));
+        let question = query(b"\x05build\x07example\x00", A);
+        let response = resolve(&question).unwrap();
+        assert!(wire::response_matches(&question, &response));
         assert_eq!(&response[2..8], &[0x81, 0x80, 0, 1, 0, 1]);
         assert_eq!(&response[response.len() - 4..], &[192, 0, 2, 7]);
 
-        let response = answer_from(HOSTS, &query(b"\x09localhost\x00", AAAA)).unwrap();
+        let response = resolve(&query(b"\x09localhost\x00", AAAA)).unwrap();
         assert_eq!(
             response[response.len() - 16..],
             std::net::Ipv6Addr::LOCALHOST.octets()
         );
 
-        let empty = answer_from(HOSTS, &query(b"\x05build\x00", AAAA)).unwrap();
+        let empty = resolve(&query(b"\x05build\x00", AAAA)).unwrap();
         assert_eq!(&empty[6..8], &[0, 0]);
 
-        assert!(answer_from(HOSTS, &query(b"\x09commented\x00", A)).is_none());
-        assert!(answer_from(HOSTS, &query(b"\x05build\x00", 15)).is_none());
+        assert!(resolve(&query(b"\x09commented\x00", A)).is_none());
+        assert!(resolve(&query(b"\x05build\x00", 15)).is_none());
     }
 
     #[test]

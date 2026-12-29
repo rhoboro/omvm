@@ -5,7 +5,7 @@ mod remote;
 use crate::args::{CreateOptions, ImageChoice, ImageCommand, NetworkCommand, VmFlags};
 use crate::config::Config;
 use crate::disk::Disk;
-use crate::network::{self, Change, Networks};
+use crate::network::{self, Change};
 use crate::vm::{self, Base, NewVm, Vm};
 use crate::vmm::{self, NatSubnet};
 use crate::{
@@ -30,7 +30,7 @@ pub fn create(config_dir: &Path, state: &Path, name: &str, options: CreateOption
     let guard = lock::lifecycle(state, name)?;
     let new_vm = NewVm::new(state, name, &guard)?;
     if !options.networks.is_empty() {
-        Networks::load(state)?.check_join(name, &options.networks)?;
+        network::load(state)?.check_join(name, &options.networks)?;
     }
     let init = guest_script::init(config_dir)?;
     let vm = {
@@ -39,7 +39,7 @@ pub fn create(config_dir: &Path, state: &Path, name: &str, options: CreateOption
         new_vm.create(&options.config, options.storage_gib, base, &guard, &shared)?
     };
     let change = join_new(&vm, &options.networks)?;
-    let claimed = start_and_claim(&vm, config_dir, &init, guard);
+    let claimed = lifecycle::start_and_claim(&vm, config_dir, &init, guard);
     // Before init.sh, which may run long. The VMs on its networks learn its name even
     // if it failed to start.
     let synced = change.map_or(Ok(()), |change| change.sync(state));
@@ -95,9 +95,8 @@ fn join_new(vm: &Vm, nets: &[String]) -> Result<Option<Change>> {
 
 /// Returns None if the VM was already on exactly these networks.
 fn join(vm: &Vm, nets: &[String]) -> Result<Option<Change>> {
-    let applied = |name: &str| network::sync::applied(vm.state(), name);
-    let change = Networks::change(vm.state(), |networks| {
-        networks.set(vm.name(), nets, applied)
+    let change = network::change(vm.state(), |networks| {
+        network::set(vm.state(), networks, vm.name(), nets)
     })?;
     Ok((change.after.members != change.before.members).then_some(change))
 }
@@ -115,24 +114,11 @@ pub fn start(config_dir: &Path, state: &Path, name: &str, rescue: bool) -> Resul
     let init = guest_script::init(config_dir)?;
     if rescue {
         lifecycle::start(&vm, true, config_dir, &guard)?;
-    } else if let Some(provision) = start_and_claim(&vm, config_dir, &init, guard)? {
+    } else if let Some(provision) = lifecycle::start_and_claim(&vm, config_dir, &init, guard)? {
         provision.run()?;
     }
     print_started(&vm);
     Ok(())
-}
-
-/// Release the lifecycle lock before recording the guest's network generation.
-fn start_and_claim<'a>(
-    vm: &'a Vm,
-    config_dir: &Path,
-    init: &'a str,
-    guard: lock::LifecycleGuard,
-) -> Result<Option<lifecycle::Provision<'a>>> {
-    lifecycle::start(vm, false, config_dir, &guard)?;
-    let provision = lifecycle::claim_provision(vm, init, guard)?;
-    network::sync::record_boot(vm);
-    Ok(provision)
 }
 
 pub fn stop(state: &Path, name: &str, force: bool) -> Result<()> {
@@ -191,7 +177,7 @@ pub fn update(state: &Path, name: &str, options: &VmFlags) -> Result<()> {
     options.apply(&mut config)?;
     if let Some(nets) = options.networks() {
         // On a copy, which also finds networks without a free address.
-        Networks::load(state)?.set(name, nets, |vm| network::sync::applied(state, vm))?;
+        network::set(state, &mut network::load(state)?, name, nets)?;
     }
     let changed = (config != current).then_some(&config);
     let change = apply_update(&vm, options, changed, &guard)?;
@@ -254,7 +240,7 @@ pub fn network(state: &Path, command: NetworkCommand) -> Result<()> {
     match command {
         NetworkCommand::Create { name, subnet } => {
             let nat = NatSubnet::from_env()?.subnet();
-            let change = Networks::change(state, |networks| {
+            let change = network::change(state, |networks| {
                 networks.create(&name, subnet, nat)?;
                 Ok(())
             })?;
@@ -263,7 +249,7 @@ pub fn network(state: &Path, command: NetworkCommand) -> Result<()> {
         NetworkCommand::List => display::networks(state)?,
         NetworkCommand::Inspect(name) => display::inspect(state, &name)?,
         NetworkCommand::Delete(name) => {
-            Networks::change(state, |networks| networks.delete(&name))?;
+            network::change(state, |networks| networks.delete(&name))?;
         }
     }
     Ok(())
@@ -308,10 +294,10 @@ pub fn import(config_dir: &Path, state: &Path, name: &str) -> Result<()> {
 pub fn delete(state: &Path, name: &str, force: bool) -> Result<()> {
     let (vm, guard) = locked_vm(state, name)?;
     release(&vm, force, &guard)?;
-    let change = remove(&vm)?;
+    let mut change = None;
+    let deleted = remove(&vm, &mut change);
     drop(guard);
-    lifecycle::sweep_stale_binaries(state);
-    change.map_or(Ok(()), |change| change.sync(state))
+    finish_delete(state, deleted, change)
 }
 
 /// Deletes every VM and prints each name. Without `force`, deletes nothing if any VM is
@@ -337,24 +323,23 @@ pub fn delete_all(state: &Path, force: bool) -> Result<()> {
     let released = parallel::map(&vms, parallel_stops(), |(vm, guard)| {
         release(vm, force, guard).map_err(|e| e.to_string())
     });
-    let mut changes = vec![];
+    let mut change = None;
     let mut failures = vec![];
     for ((vm, _), released) in vms.iter().zip(released) {
-        match released.and_then(|()| remove(vm).map_err(|e| e.to_string())) {
-            Ok(removed) => {
-                changes.extend(removed);
-                println!("{}", vm.name());
-            }
+        match released.and_then(|()| remove(vm, &mut change).map_err(|e| e.to_string())) {
+            Ok(()) => println!("{}", vm.name()),
             Err(e) => failures.push(format!("{} ({e})", vm.name())),
         }
     }
     drop(vms);
+    finish_delete(state, failed("could not delete", failures), change)
+}
+
+/// Sync committed departures only after releasing all lifecycle locks.
+fn finish_delete(state: &Path, deleted: Result<()>, change: Option<Change>) -> Result<()> {
     lifecycle::sweep_stale_binaries(state);
-    let synced = changes
-        .into_iter()
-        .reduce(Change::then)
-        .map_or(Ok(()), |change| change.sync(state));
-    match (failed("could not delete", failures), synced) {
+    let synced = change.map_or(Ok(()), |change| change.sync(state));
+    match (deleted, synced) {
         (Err(deleted), Err(synced)) => Err(err(format!("{deleted}; {synced}"))),
         (deleted, synced) => deleted.and(synced),
     }
@@ -372,18 +357,16 @@ fn release(vm: &Vm, force: bool, guard: &lock::LifecycleGuard) -> Result<()> {
     lifecycle::kill(vm, guard)
 }
 
-/// Takes the stopped VM off its networks before deleting it, so they never list a VM
-/// that does not exist. Returns the change to the networks, if any.
-fn remove(vm: &Vm) -> Result<Option<Change>> {
+/// A departure stays committed even if removing the directory fails.
+fn remove(vm: &Vm, pending: &mut Option<Change>) -> Result<()> {
     // Only this VM's lifecycle lock guards its networks, so other VMs' changes need not
     // be waited for unless it has some.
-    let change = if Networks::load(vm.state())?.of(vm.name()).next().is_some() {
-        join(vm, &[])?
-    } else {
-        None
-    };
-    atomic_dir::remove(&vm.dir())?;
-    Ok(change)
+    if network::load(vm.state())?.of(vm.name()).next().is_some()
+        && let Some(change) = join(vm, &[])?
+    {
+        change.append_to(pending);
+    }
+    atomic_dir::remove(&vm.dir())
 }
 
 /// Locks all VMs, skipping VMs deleted meanwhile. The name order
@@ -444,6 +427,30 @@ mod tests {
         std::os::unix::fs::symlink("lease", state.join("a/lease")).unwrap();
         list(&state).unwrap();
         fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn failed_directory_removal_still_syncs_the_departure() {
+        let state = two_vms("delete-sync");
+        network::change(&state, |nets| {
+            nets.create("lan", None, NatSubnet::DEFAULT.subnet())?;
+            for name in ["a", "b"] {
+                nets.set(name, &["lan".into()], &Default::default())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        // Fail removal after leaving the network, and make the sync to b observable.
+        fs::write(state.join(format!(".trash-{}", std::process::id())), "").unwrap();
+        std::os::unix::fs::symlink("lease", state.join("b/lease")).unwrap();
+        let error = delete(&state, "a", false).unwrap_err().to_string();
+        assert!(state.join("a").exists());
+        assert!(network::load(&state).unwrap().of("a").next().is_none());
+        assert!(
+            error.contains("; the networks were saved, but /etc/hosts was not updated in: b ("),
+            "{error}"
+        );
+        fs::remove_dir_all(state).unwrap();
     }
 
     #[test]

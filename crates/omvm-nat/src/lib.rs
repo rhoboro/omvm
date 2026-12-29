@@ -1,9 +1,10 @@
 //! Socket-based IPv4 NAT for one guest. The VM worker supplies an Ethernet socket.
 //!
 //! [`Nat::new`] binds the forwarded ports. [`Nat::run`] in `poll.rs` drives both directions:
-//! - Guest frames enter `Nat::input` here. `wire` decodes them, then `dispatch_ipv4`
+//! - Guest frames enter `Nat::input` here. `omvm_sansio_netstack::wire` decodes them, then `dispatch_ipv4`
 //!   routes each packet to `tcp/flows.rs`, `udp.rs` or `icmp.rs`.
-//! - Host socket events and timers drive the same flows. `output` builds replies,
+//! - `tcp.rs` drives `omvm_sansio_netstack::tcp` with guest segments, host bytes and timers.
+//!   `output` builds replies,
 //!   coalesces TCP acknowledgments and queues frames when the guest NIC is full.
 //!
 //! The gateway handles DNS locally. `dns` shares parsing, hosts lookup and resolver
@@ -12,13 +13,12 @@ mod dns;
 mod icmp;
 mod output;
 mod poll;
-mod ports;
 mod sys;
 mod tcp;
 #[cfg(test)]
 mod tests;
 mod udp;
-mod wire;
+use omvm_sansio_netstack::{ICMP, TCP, UDP, wire};
 
 use dns::DnsUdp;
 use icmp::Ping;
@@ -41,11 +41,8 @@ const UDP_IDLE: Duration = Duration::from_secs(300);
 /// RFC 5508 REQ-2 requires at least 60 seconds.
 const PING_IDLE: Duration = Duration::from_secs(60);
 const BATCH: usize = 32;
-const ICMP: u8 = libc::IPPROTO_ICMP as u8;
-const TCP: u8 = libc::IPPROTO_TCP as u8;
-const UDP: u8 = libc::IPPROTO_UDP as u8;
 
-pub use ports::{HostPort, PortMapping, Protocol};
+pub use omvm_sansio_model::ports::{HostPort, PortMapping, Protocol};
 
 /// Guest addresses are static: no DHCP, router advertisements, or control API.
 #[derive(Clone, Copy)]

@@ -32,7 +32,6 @@ pub use nat::remove_files as remove_nat_files;
 pub use nat::wait_for_exit as wait_for_nat;
 pub use nat::worker as nat_worker;
 use omvm_libkrun::Context;
-use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::Ipv4Addr;
@@ -57,7 +56,7 @@ const FREEZE_PORT: u32 = 6003;
 /// Guest vsock port forwarded to the worker's host action server.
 const ACTION_PORT: u32 = 6004;
 /// The crypto self-tests delay every boot by about 40 ms, as in Kata Containers' guests.
-const KERNEL_PARAMS: &[&CStr] = &[c"cryptomgr.notests=1"];
+const KERNEL_PARAMS: &[&str] = &["cryptomgr.notests=1"];
 /// How long the worker waits for the guest to accept the stop request after `SIGTERM`.
 const TERM_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -65,15 +64,13 @@ const TERM_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 pub fn command(executable: &Path, action: &str, dir: &Path) -> Command {
     let mut command = Command::new(executable);
     command.arg(action).arg(dir);
-    // libkrun and libkrunfw are dlopen'd by bare soname, so only the loader search
-    // path can find them. Scope it to the worker instead of the user's shell. The fallback
-    // variable is searched last, so a user's DYLD_LIBRARY_PATH still takes precedence.
-    // libkrun@1 and libkrunfw@5 from rhoboro/tap stay on the ABI omvm uses when the
-    // libkrun formula moves to 2.x and libkrunfw to 6.x.
+    // libkrun, libkrun_init, and libkrunfw are dlopen'd by bare soname, so only the loader
+    // search path can find them. Scope it to the worker instead of the user's shell. The
+    // fallback variable is searched last, so a user's DYLD_LIBRARY_PATH still takes precedence.
     #[cfg(target_os = "macos")]
     command.env(
         "DYLD_FALLBACK_LIBRARY_PATH",
-        ["libkrun@1", "libkrun", "libkrunfw@5", "libkrunfw"]
+        ["libkrun", "libkrunfw"]
             .map(|formula| format!("{}/{formula}/lib", crate::HOMEBREW))
             .join(":"),
     );
@@ -167,7 +164,7 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
     ctx.set_resources(config.cpu, config.mem)?;
     ctx.reclaim_free_memory()?;
     if config.nested {
-        ctx.enable_nested_virt()?;
+        ctx.enable_nested_virt();
     }
 
     // Without an ownership record, only the current subnet's DNS line is recognized.
@@ -190,16 +187,16 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
         ctx.add_disk(disk.name(), &disk.path(&vm.dir()), false)?;
     }
     ctx.add_disk("base", &base::disk(&vm.dir()), true)?;
-    ctx.map_vsock_port(SSH_PORT, &vm.ssh_socket(), true)?;
-    ctx.map_vsock_port(CONTROL_PORT, &vm.control_socket(), true)?;
-    ctx.map_vsock_port(FREEZE_PORT, &vm.freeze_socket(), true)?;
+    ctx.map_vsock_port(SSH_PORT, &vm.ssh_socket(), true);
+    ctx.map_vsock_port(CONTROL_PORT, &vm.control_socket(), true);
+    ctx.map_vsock_port(FREEZE_PORT, &vm.freeze_socket(), true);
 
     if let Some(host) = agent_socket {
         agent::serve(&vm.agent_socket(), host)?;
-        ctx.map_vsock_port(AGENT_PORT, &vm.agent_socket(), false)?;
+        ctx.map_vsock_port(AGENT_PORT, &vm.agent_socket(), false);
     }
     if actions {
-        ctx.map_vsock_port(ACTION_PORT, &vm.action_socket(), false)?;
+        ctx.map_vsock_port(ACTION_PORT, &vm.action_socket(), false);
     }
 
     // The guest names NICs in the order they are added: the NAT's is eth0.
@@ -293,11 +290,14 @@ fn shared_variables(subnet: Option<NatSubnet>) -> Variables {
 /// Boots from the boot root in `dir`, with `script` as the guest's init. The script
 /// lives only in memory, so the keys in its variables never reach the boot root.
 fn set_root(ctx: &Context, dir: &Path, script: &str, variables: Variables) -> Result<()> {
-    ctx.share_dir("/dev/root", &base::root(dir))?;
     // libkrun reads the script for the life of the VM, which is the life of this process.
     let init = variables.after_shebang(script).leak();
-    ctx.add_file("/dev/root", "omvm-init", init.as_bytes(), 0o100700)?;
-    ctx.set_init(c"/omvm-init", KERNEL_PARAMS)
+    ctx.set_root(
+        &base::root(dir),
+        "omvm-init",
+        init.as_bytes(),
+        KERNEL_PARAMS,
+    )
 }
 
 #[cfg(test)]

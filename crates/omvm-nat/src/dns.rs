@@ -1,12 +1,11 @@
 //! Gateway DNS. Both transports consult the host's hosts file before forwarding.
-mod cache;
 mod hosts;
 #[cfg(target_os = "macos")]
 mod system;
 mod tcp;
 mod udp;
-mod wire;
 
+pub(crate) use omvm_sansio_netstack::dns::wire;
 use std::net::SocketAddr;
 #[cfg(target_os = "macos")]
 pub(crate) use system::DESCRIPTORS;

@@ -4,7 +4,7 @@
 
 `omvm` におけるホストからゲストへの対話ログイン（`omvm ssh`）、コマンド実行（`omvm exec`）、ファイルコピー（`omvm cp`）、ポート転送（`omvm forward`）、ゲストスクリプト実行（`omvm run`）、そして Zed などの外部エディタからの接続は、すべて OpenSSH と `vsock` の上に構築されています。
 
-本章では、`src/ssh.rs` と `src/guest_script.rs` を読み解き、OpenSSH の `ProxyCommand` を活用したオンデマンド自動起動、`libkrun` の vsock 実装の特性を踏まえたノンブロッキング中継、SSH エージェントとのバイナリプロトコル通信、そしてゲストスクリプトの安全な実行機構を解説します。
+本章では、`src/ssh.rs` と `src/guest_script.rs` を読み解き、OpenSSH の `ProxyCommand` を活用したオンデマンド自動起動、`libkrun` 1.x の vsock 実装の特性を踏まえたノンブロッキング中継、SSH エージェントとのバイナリプロトコル通信、そしてゲストスクリプトの安全な実行機構を解説します。
 
 ## 8.1 周辺知識：OpenSSH の `ProxyCommand` と `AF_VSOCK` のフロー制御
 
@@ -16,9 +16,9 @@
 
 `omvm` は VM ごとに `$OMVM_HOME/<VM名>/ssh_config` を生成し、ユーザーが `~/.ssh/config` に `Include ~/.local/share/omvm/*/ssh_config` と1行書いておくだけで、`ssh <VM名>.omvm` や `zed ssh://<VM名>.omvm/...` が自動的に `omvm __proxy` を呼び出して `<VM名>/ssh.sock`（ゲストの vsock 22 番ポート）へ繋がる仕組みを作っています。
 
-### 2. `libkrun` の vsock デバイスとストール（全体停止）問題
+### 2. `libkrun` 1.x の vsock デバイスとストール（全体停止）問題
 
-ホスト上の `ssh` プロセスと `<VM名>/ssh.sock` の間を中継するだけなら、`nc -U` や `socat`、あるいは単純な `std::io::copy` で良さそうに思えます。しかし、単純なブロッキング読み書きループを使うと、`libkrun` の `virtio-vsock` 実装に起因する深刻な問題が発生します。
+ホスト上の `ssh` プロセスと `<VM名>/ssh.sock` の間を中継するだけなら、`nc -U` や `socat`、あるいは単純な `std::io::copy` で良さそうに思えます。しかし、単純なブロッキング読み書きループを使うと、`libkrun` 1.x の `virtio-vsock` 実装に起因する深刻な問題が発生します。`libkrun` 2.0 にこの問題はありませんが、omvm 0.6.0 以前で起動した VM は停止するまで `libkrun` 1.x のワーカーで動き続けるため、中継処理では引き続き対策しています。
 
 1つの VM には、複数の SSH 接続、停止要求（`ctl.sock`）、ホストアクション（`action.sock`）など多数の vsock コネクションが同時に張られます。しかし、ゲスト・ホスト間でこれらすべてのコネクションのパケットを運ぶ `virtio-vsock` の仮想キュー（virtqueue）は VM 全体で共有されています。
 
@@ -139,7 +139,6 @@ pub fn proxy(state: &Path, config_dir: &Path, name: &str) -> Result<()> {
     }
     lifecycle::start(&vm, false, config_dir, &guard)?;
     drop(guard);
-    network::sync::record_boot(&vm);
     ssh::relay_guest(&socket)
 }
 ```
@@ -147,7 +146,7 @@ pub fn proxy(state: &Path, config_dir: &Path, name: &str) -> Result<()> {
 1. ファストパス（ロックなし接続）：
    まずライフサイクルロックを取らずに `ssh::connect_ready(&vm.ssh_socket())` を試みます。`<VM>/ssh.sock` に接続でき、かつゲストの `sshd` から最初のバイト列（グリーティングバナー `SSH-2.0-...`）が返ってくれば、VM はすでに起動完了しています。そのまま `ssh::relay_ready(ready)` へ進むため、他の処理とロックで競合することなく最短時間で接続できます。
 2. スローパス（自動起動）：
-   ソケットが存在しないか接続が拒否された場合は、ライフサイクルロック `guard` を取得してもう一度接続します。ロックを持っていたコマンドが VM を起動した可能性があるためです。それでも応答がなければ、`lifecycle::start` で VM を起動します。ワーカーが `SIGTERM` を受けた後など、自ら停止中の VM はまだ起動中と判定されるため、`start` は停止を待ってから起動します。その後ロックを解放し、`ssh::relay_guest` で中継に入ります。
+   ソケットが存在しないか接続が拒否された場合は、ライフサイクルロック `guard` を取得してもう一度接続します。ロックを持っていたコマンドが VM を起動した可能性があるためです。それでも応答がなければ、`lifecycle::start` で VM を起動します。ワーカーが `SIGTERM` を受けた後など、自ら停止中の VM はまだ起動中と判定されるため、`start` は停止を待ってから起動します。起動時に `start` がプライベートネットワークの `/etc/hosts` の世代を記録します。`proxy` はロックを解放し、`ssh::relay_guest` で中継に入ります。
 
 続いて、8.1節で説明した「Ctrl-Z による vsock 全体ストール問題」を防ぐ `relay_ready` と `relay_buffered`（`src/ssh.rs`）を見てみましょう。
 
@@ -156,7 +155,8 @@ pub fn proxy(state: &Path, config_dir: &Path, name: &str) -> Result<()> {
 pub fn relay_ready(ready: Ready) -> Result<()> {
     let Ready { stream, first } = ready;
     sys::set_stream_buffers(&stream);
-    // libkrun stalls every vsock connection of the VM while one host socket is full.
+    // libkrun 1.x, which workers started by omvm 0.6.0 or earlier keep, stalls every vsock
+    // connection of the VM while one host socket is full.
     // Out of SSH's process group, a stopped SSH (Ctrl-Z) does not stop this relay.
     // SAFETY: setpgid takes plain integers and has no memory-safety preconditions.
     unsafe { libc::setpgid(0, 0) };

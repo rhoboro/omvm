@@ -4,9 +4,9 @@ English | [日本語](../ja/omvm_internals/README.md)
 
 This book explains the design and implementation of One More VM (`omvm`), a small virtual machine manager for local development, accompanied by excerpts from the source code.
 
-`omvm` runs on Linux (KVM) and macOS (Hypervisor.framework on Apple silicon) and boots an Ubuntu virtual machine in roughly 120 milliseconds. Its only external crate dependency is `libc` for raw system calls. It runs no resident management daemon and no external network proxy; everything is built into a single executable binary and a handful of shell scripts.
+`omvm` runs on Linux (KVM) and macOS (Hypervisor.framework on Apple silicon) and boots an Ubuntu virtual machine. Its only external crate dependency is `libc` for raw system calls. It runs no resident management daemon and no external network proxy; everything is built into a single executable binary and a handful of shell scripts.
 
-Throughout these chapters, we trace how the Rust workspace (the root package alongside the `omvm-libkrun`, `omvm-nat`, and `omvm-pin` crates) and the guest shell scripts work together to implement virtualization, layered filesystems, user-space TCP/IP NAT, private networking, process supervision, and concurrency control. Each chapter opens with the relevant systems programming background—covering operating system primitives, Linux kernel subsystems, and networking protocols—so that readers do not need to be seasoned systems programmers to follow the code.
+Throughout these chapters, we trace how the Rust workspace (the root package alongside the `omvm-sansio-action`, `omvm-libkrun`, `omvm-sansio-model`, `omvm-nat`, `omvm-pin`, and `omvm-sansio-netstack` crates) and the guest shell scripts work together to implement virtualization, layered filesystems, user-space TCP/IP NAT, private networking, process supervision, and concurrency control. Each chapter opens with the relevant systems programming background—covering operating system primitives, Linux kernel subsystems, and networking protocols—so that readers do not need to be seasoned systems programmers to follow the code.
 
 ## Chapters
 
@@ -49,7 +49,7 @@ Throughout these chapters, we trace how the Rust workspace (the root package alo
 8. [Chapter 8: SSH over vsock and Guest Scripts — `src/ssh.rs`, `src/guest_script.rs`](08-ssh-and-guest-scripts.md)
    - `AF_VSOCK` (Virtual Sockets) and OpenSSH `ProxyCommand`
    - On-demand auto-start for stopped VMs
-   - Non-blocking buffered relaying (`relay_buffered`) to prevent `libkrun` vsock stalls
+   - Non-blocking buffered relaying (`relay_buffered`) to prevent `libkrun` 1.x vsock stalls
    - Querying the SSH agent binary protocol directly and serializing guest scripts
 9. [Chapter 9: Host Actions and Process Group Control — `src/action/`, `guest/omvm-action`](09-host-actions.md)
    - The principle of least privilege and host-guest RPC
@@ -80,17 +80,18 @@ Throughout these chapters, we trace how the Rust workspace (the root package alo
 | `src/image.rs` | Saving, listing, and deleting VM images | 4 |
 | `src/transfer.rs` | Exporting VMs to stdout and importing them from stdin as tar.gz | – |
 | `src/lock.rs` | State and lifecycle `flock` guards and blocking lock-release waits | 5 |
-| `src/vm.rs`, `src/config.rs`, `src/name.rs` | VM directory layout, configuration parsing, and name validation | 1, 4, 5 |
+| `src/vm.rs`, `crates/omvm-sansio-model/src/config.rs`, `src/name.rs` | VM directory layout, configuration parsing, and name validation | 1, 4, 5 |
 | `src/lifecycle/binary.rs` | Linking running worker binaries into `.bin/` and sweeping stale ones | 5 |
 | `src/lifecycle/mod.rs` | Starting, stopping, freezing VMs, and handing off provisioning locks | 5 |
 | `crates/omvm-pin/` | Race-free worker process handles on Linux (`pidfd`) and macOS (`audit_token_t`) | 5 |
 | `src/vmm/nat.rs` | Spawning and synchronizing the `omvm __nat` child process | 6 |
-| `src/network/`, `guest/omvm-hosts` | Private network configuration and `/etc/hosts` synchronization | 6 |
+| `crates/omvm-sansio-model/src/network.rs`, `src/network/`, `guest/omvm-hosts` | Private network configuration and `/etc/hosts` synchronization | 6 |
 | `src/vmm/lan.rs` | In-worker L2 frame router thread (`omvm-lan`) for private networks | 6 |
 | `crates/omvm-nat/` | Built-in user-mode IPv4 NAT (ARP, IPv4, TCP, UDP, ICMP, DNS) | 7 |
+| `crates/omvm-sansio-netstack/` | Sans-I/O packet processing, TCP state and DNS cache | 7 |
 | `src/ssh.rs` | Generating `ssh_config`, proxying (`__proxy` / `__ssh_relay`), agent checks | 8 |
 | `src/guest_script.rs` | Running `init.sh` and `omvm run` scripts over SSH under a setup lock | 8 |
-| `src/action/`, `guest/omvm-action` | Host action server, wire protocol, monitor process, and guest client | 9 |
+| `crates/omvm-sansio-action/`, `src/action/`, `guest/omvm-action` | Host action server, wire protocol, monitor process, and guest client | 9 |
 | `src/args.rs`, `src/completion.rs` | CLI argument parser and shell completion generator | 10 |
 | `src/commands.rs` | Top-level subcommand orchestration | 10 |
 | `src/sys.rs`, `src/wait.rs`, `src/parallel.rs` | Syscall helpers, polling loops, and bounded thread-pool mapping | 5, 6, 10 |
