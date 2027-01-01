@@ -1,13 +1,15 @@
 //! The guest's UDP: one host socket per guest port, the gateway's DNS, and datagrams of
 //! forwarded host ports.
 
+use crate::dns::QueryKey;
 use crate::icmp::host_error;
-use crate::wire::{self, Packet};
+use crate::output::Output;
+use crate::wire::{self, IcmpError, Packet};
 use crate::{BATCH, Flow, MAX_FLOWS, Nat, UDP, UDP_IDLE, allocate, external_ip, sys};
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 use std::time::Instant;
 
 /// The host socket of a guest UDP port for every destination (RFC 4787 REQ-1). It accepts
@@ -25,7 +27,7 @@ impl Udp {
     pub(crate) fn open(now: Instant) -> io::Result<Self> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         sys::prepare_udp(&socket)?;
-        host_error::watch(socket.as_raw_fd(), true)?;
+        host_error::watch(socket.as_fd(), true)?;
         Ok(Self {
             socket,
             expires: now + UDP_IDLE,
@@ -51,13 +53,84 @@ impl Udp {
     fn allows(&self, peer: SocketAddrV4, now: Instant) -> bool {
         self.peers.get(&peer).is_some_and(|expires| now < *expires)
     }
+
+    /// Reports the queued ICMP errors of guest port `port`. Returns whether there were any.
+    fn report_errors(&self, port: u16, out: &mut Output) -> bool {
+        out.report_host_errors(self.socket.as_fd(), UDP, |header| {
+            header[..2].copy_from_slice(&port.to_be_bytes())
+        })
+    }
 }
 
 /// A host peer of a forwarded UDP port, seen by the guest from a gateway port.
-pub(crate) struct UdpForward {
+struct UdpForward {
     index: usize,
     peer: SocketAddr,
-    pub(crate) expires: Instant,
+    expires: Instant,
+}
+
+/// The flows of forwarded UDP ports, found from the guest's side and from the host's.
+#[derive(Default)]
+pub(crate) struct UdpForwards {
+    flows: HashMap<Flow, UdpForward>,
+    /// Keyed by listener index and host peer.
+    sources: HashMap<(usize, SocketAddr), Flow>,
+}
+
+impl UdpForwards {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        assert_eq!(self.flows.len(), self.sources.len());
+        self.flows.len()
+    }
+
+    /// Refreshes the flow that the guest replies on.
+    fn reply(&mut self, flow: Flow, now: Instant) -> Option<&UdpForward> {
+        let forward = self.flows.get_mut(&flow)?;
+        forward.expires = now + UDP_IDLE;
+        Some(forward)
+    }
+
+    /// Refreshes the flow of `peer` at listener `index`, or adds the one that `allocate`
+    /// picks. Returns `None` if there is no room.
+    fn receive(
+        &mut self,
+        index: usize,
+        peer: SocketAddr,
+        now: Instant,
+        allocate: impl FnOnce(&HashMap<Flow, UdpForward>) -> Option<Flow>,
+    ) -> Option<Flow> {
+        let flow = if let Some(&flow) = self.sources.get(&(index, peer)) {
+            flow
+        } else if self.flows.len() < MAX_FLOWS {
+            let flow = allocate(&self.flows)?;
+            self.sources.insert((index, peer), flow);
+            flow
+        } else {
+            return None;
+        };
+        let expires = now + UDP_IDLE;
+        self.flows.insert(
+            flow,
+            UdpForward {
+                index,
+                peer,
+                expires,
+            },
+        );
+        Some(flow)
+    }
+
+    /// Drops the flows whose expiry `keep` rejects.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(Instant) -> bool) {
+        self.flows.retain(|_, forward| {
+            let kept = keep(forward.expires);
+            if !kept {
+                self.sources.remove(&(forward.index, forward.peer));
+            }
+            kept
+        });
+    }
 }
 
 impl Nat {
@@ -79,16 +152,15 @@ impl Nat {
                 }
                 return;
             }
-            if let Some(fwd) = self.udp_forwards.get_mut(&flow) {
-                fwd.expires = now + UDP_IDLE;
+            if let Some(fwd) = self.udp_forwards.reply(flow, now) {
                 let _ = self.udp_listeners[fwd.index].socket.send_to(data, fwd.peer);
                 return;
             }
             if !self.host_udp.contains(&port) {
-                return self.reject(packet, [3, 3], [0; 4]);
+                return self.reject(packet, IcmpError::PORT_UNREACHABLE);
             }
             if packet.ttl <= 1 {
-                return self.reject(packet, [11, 0], [0; 4]);
+                return self.reject(packet, IcmpError::TTL_EXCEEDED);
             }
             to.set_ip(Ipv4Addr::LOCALHOST);
         } else if !external_ip(packet.dst) || port == 0 {
@@ -96,13 +168,13 @@ impl Nat {
         } else if !self.udp.get(&guest).is_some_and(|udp| udp.allows(to, now))
             && !self.net.allowed(packet.dst)
         {
-            return self.reject(packet, [3, 13], [0; 4]);
+            return self.reject(packet, IcmpError::PROHIBITED);
         }
         let udp = if let Some(udp) = self.udp.get_mut(&guest) {
             udp
         } else {
             let Ok(udp) = Udp::open(now) else {
-                return self.reject(packet, [3, 13], [0; 4]);
+                return self.reject(packet, IcmpError::PROHIBITED);
             };
             // UDP has no close signal. Only scan for the oldest mapping under pressure.
             if self.udp.len() >= self.flow_limit
@@ -110,15 +182,13 @@ impl Nat {
             {
                 self.udp.remove(&oldest);
             }
+            self.track_idle(udp.expires);
             self.udp.entry(guest).or_insert(udp)
         };
         udp.refresh(to, now);
-        if let Err(error) = sys::set_path(
-            udp.socket.as_raw_fd(),
-            &mut udp.path,
-            packet.ttl - 1,
-            packet.df,
-        ) {
+        if let Err(error) =
+            sys::set_path(udp.socket.as_fd(), &mut udp.path, packet.ttl - 1, packet.df)
+        {
             return self.send_failed(packet, &error);
         }
         let mut sent = udp.socket.send_to(data, to);
@@ -126,16 +196,16 @@ impl Nat {
         // Report it against the original datagram and retry the unsent one once.
         if let Err(error) = &sent
             && error.kind() == io::ErrorKind::ConnectionRefused
-            && self.report_udp_errors(guest)
+            && udp.report_errors(guest, &mut self.out)
         {
-            sent = self.udp[&guest].socket.send_to(data, to);
+            sent = udp.socket.send_to(data, to);
         }
         if let Err(error) = sent {
             self.send_failed(packet, &error);
         }
     }
 
-    pub(crate) fn receive_dns_reply(&mut self, key: u32, now: Instant, buf: &mut [u8]) {
+    pub(crate) fn receive_dns_reply(&mut self, key: QueryKey, now: Instant, buf: &mut [u8]) {
         if let Some((guest, n)) = self.dns_udp.ready(key, now, buf) {
             let flow = Flow {
                 peer: self.net.dns(),
@@ -145,15 +215,6 @@ impl Nat {
         }
     }
 
-    fn report_udp_errors(&mut self, port: u16) -> bool {
-        let Some(udp) = self.udp.get(&port) else {
-            return false;
-        };
-        self.report_host_errors(udp.socket.as_raw_fd(), UDP, |header| {
-            header[..2].copy_from_slice(&port.to_be_bytes())
-        })
-    }
-
     pub(crate) fn receive_udp(
         &mut self,
         port: u16,
@@ -161,12 +222,12 @@ impl Nat {
         now: Instant,
         buf: &mut [u8],
     ) {
-        if events & libc::POLLERR != 0 {
-            self.report_udp_errors(port);
-        }
         let Some(udp) = self.udp.get_mut(&port) else {
             return;
         };
+        if events & libc::POLLERR != 0 {
+            udp.report_errors(port, &mut self.out);
+        }
         for _ in 0..BATCH {
             if self.out.backlogged() {
                 break;
@@ -191,33 +252,19 @@ impl Nat {
             let Ok((n, peer)) = fwd.socket.recv_from(buf) else {
                 break;
             };
-            let existing = self
-                .udp_forwards
-                .iter()
-                .find_map(|(&flow, fwd)| (fwd.index == index && fwd.peer == peer).then_some(flow));
-            let flow = if let Some(flow) = existing {
-                flow
-            } else if self.udp_forwards.len() < MAX_FLOWS
-                && let Some(flow) = allocate(
+            let flow = self.udp_forwards.receive(index, peer, now, |flows| {
+                allocate(
                     &mut self.next_port,
                     self.net.gateway,
                     fwd.port,
-                    &self.udp_forwards,
+                    flows,
                     &self.host_udp,
                 )
-            {
-                flow
-            } else {
+            });
+            let Some(flow) = flow else {
                 continue;
             };
-            self.udp_forwards.insert(
-                flow,
-                UdpForward {
-                    index,
-                    peer,
-                    expires: now + UDP_IDLE,
-                },
-            );
+            self.track_idle(now + UDP_IDLE);
             self.out.udp(flow, &buf[..n]);
         }
     }

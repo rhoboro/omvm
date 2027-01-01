@@ -107,7 +107,6 @@ echo stderr >&2
 SCRIPT
 printf '#!/bin/sh\n# Usage:\n# Prints stdin.\ncat\n' >"$actions/host-cat"
 printf '#!/bin/sh\necho host\n' >"$actions/id"
-printf '#!/bin/sh\nsleep 5\n' >"$actions/slow"
 printf '#!/bin/sh\necho started\nsleep 3\necho done\n' >"$actions/stream"
 # Output without a trailing newline, then the status.
 # shellcheck disable=SC2016 # Expanded by the action.
@@ -222,19 +221,6 @@ PY
 http_port=${OMVM_E2E_HTTP_PORT:-$(free_udp_port)}
 moved_http_port=${OMVM_E2E_MOVED_HTTP_PORT:-$(free_port)}
 [[ $moved_http_port != "$http_port" ]] || fail 'HTTP test ports must differ'
-check_resize_failure() {
-    mkdir -p "$scratch/resize-bin"
-    cat >"$scratch/resize-bin/resize2fs" <<'RESIZE'
-#!/bin/sh
-: > "$1"
-exit 42
-RESIZE
-    chmod +x "$scratch/resize-bin/resize2fs"
-    if PATH="$scratch/resize-bin:$PATH" omvm "$@" >"$scratch/resize-error" 2>&1; then
-        fail "omvm $* unexpectedly succeeded"
-    fi
-    grep -q 'resize2fs.*42' "$scratch/resize-error" || fail "wrong resize error: $(cat "$scratch/resize-error")"
-}
 get_http() {
     local attempt
     for attempt in {1..10}; do
@@ -267,7 +253,6 @@ wait_stopped() {
     done
 }
 listed_disks() { omvm list | awk -F '\t' -v vm="$1" '$1 == vm {print $5}'; }
-listed_settings() { omvm list | awk -F '\t' -v vm="$1" '$1 == vm {print $7 FS $8}'; }
 listed_networks() { omvm list | awk -F '\t' -v vm="$1" '$1 == vm {print $NF}'; }
 args=('two words' '' $'tabs\tand\nnewlines' $'quotes: \' "$HOME" `echo no` * ; -x')
 small_vm=(--mem 256M --disk 1 --overlay 1)

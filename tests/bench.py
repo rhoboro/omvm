@@ -2,21 +2,29 @@
 """Times omvm commands in a scratch state directory, most frequent first.
 
 Usage: OMVM_BIN=target/release/omvm tests/bench.py [RUNS]
+
+Keeps the base and the image that it builds for the next runs; RUNS 0 removes them.
 """
+import fcntl
 import os
-import platform
 import shutil
+import signal
 import socket
 import statistics
 import subprocess
 import sys
-import tempfile
 import time
 
 BIN = os.environ.get("OMVM_BIN", "omvm")
-BASE = os.environ.get("OMVM_BENCH_BASE", os.path.expanduser("~/.local/share/omvm/.base"))
-IMAGE = os.environ.get("OMVM_BENCH_IMAGE",
-                       os.path.expanduser("~/.local/share/omvm/.images/e2e-tools"))
+IMAGE = f"{os.path.dirname(os.path.abspath(__file__))}/image.sh"
+# Everything a run creates. Unix socket paths must be short, and /tmp is a symlink on macOS.
+WORK = f"{os.path.realpath('/tmp')}/omvm-bench-{os.getuid()}"
+STATE = f"{WORK}/state"
+# The base and the image, the only things that stay between runs.
+KEPT = f"{WORK}/kept"
+# Without the user's omvm settings.
+ENV = {k: v for k, v in os.environ.items()
+       if k != "SSH_AUTH_SOCK" and not k.startswith("OMVM_")}
 COPY_MIB = 256
 SETTLE = 1  # seconds
 
@@ -44,12 +52,20 @@ ORDER = [
 ]
 
 
-def clone_dir(src, dst):
-    if platform.system() == "Darwin":
-        cmd = ["cp", "-ac", src, dst]
-    else:
-        cmd = ["cp", "-a", "--reflink=auto", "--sparse=always", src, dst]
-    subprocess.run(cmd, check=True)
+def clean():
+    """Removes the VMs, processes, and files of this run or an interrupted one."""
+    if os.path.isdir(STATE):
+        subprocess.run([BIN, "delete", "--all", "-f"], env=dict(ENV, OMVM_HOME=STATE),
+                       stdout=subprocess.DEVNULL)
+    # ssh-agent and whatever omvm left: their command lines name WORK.
+    subprocess.run(["pkill", "-KILL", "-f", f"{WORK}/"])
+    for entry in os.scandir(WORK):
+        if entry.path == KEPT:
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.unlink(entry.path)
 
 
 def free_port():
@@ -66,38 +82,53 @@ def write_script(path, text):
 
 def main():
     runs = int(sys.argv[1]) if len(sys.argv) > 1 else 20
-    for path, var in ((BASE, "OMVM_BENCH_BASE"), (IMAGE, "OMVM_BENCH_IMAGE")):
-        if not os.path.isdir(path):
-            sys.exit(f"not found: {path} (set {var})")
+    os.makedirs(WORK, mode=0o700, exist_ok=True)
+    # Another run would disturb the timings and share WORK.
+    lock = os.open(WORK, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("another benchmark is running")
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda number, _: sys.exit(128 + number))
+    clean()
+    if runs == 0:
+        shutil.rmtree(WORK)
+        return
+    try:
+        bench(runs)
+    finally:
+        clean()
 
-    # Keep Unix socket paths short and resolve the /tmp symlink on macOS.
-    scratch = os.path.realpath(tempfile.mkdtemp(prefix="omvm-bench.", dir="/tmp"))
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("SSH_AUTH_SOCK", "OMVM_SSH_AGENT", "OMVM_ACTIONS",
-                        "OMVM_DEFAULT_CPU", "OMVM_DEFAULT_MEM")}
-    state, config = f"{scratch}/state", f"{scratch}/config"
-    env.update(HOME=f"{scratch}/home", OMVM_HOME=state, OMVM_CONFIG_DIR=config,
-               SSH_AUTH_SOCK=f"{scratch}/agent.sock")
+
+def bench(runs):
+    config = f"{WORK}/config"
+    env = dict(ENV, HOME=f"{WORK}/home", OMVM_HOME=STATE, OMVM_CONFIG_DIR=config,
+               SSH_AUTH_SOCK=f"{WORK}/agent.sock", OMVM_BIN=BIN, TMPDIR=WORK)
     os.makedirs(env["HOME"])
-    os.makedirs(state, mode=0o700)
-    os.makedirs(f"{state}/.images", mode=0o700)
-    clone_dir(BASE, f"{state}/.base")
-    # A VM as in docs/usage.md: Docker, the SSH agent, host actions, a forwarded port.
-    clone_dir(IMAGE, f"{state}/.images/tools")
+    if not os.path.isdir(KEPT):
+        os.makedirs(STATE, mode=0o700)
+        subprocess.run([BIN, "init"], env=env, check=True, stdout=sys.stderr)
+        subprocess.run([IMAGE], env=env, check=True, stdout=sys.stderr)
+        os.rename(STATE, KEPT)
+    os.makedirs(STATE, mode=0o700)
+    for name in (".base", ".images"):
+        # Links, as omvm never writes a finished base or image.
+        shutil.copytree(f"{KEPT}/{name}", f"{STATE}/{name}", symlinks=True, copy_function=os.link)
     os.makedirs(f"{config}/actions")
     os.makedirs(f"{config}/scripts")
     write_script(f"{config}/actions/id", "#!/bin/sh\necho host\n")
     write_script(f"{config}/scripts/noop.sh", "true\n")
 
-    agent = subprocess.Popen(["ssh-agent", "-D", "-a", env["SSH_AUTH_SOCK"]],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    key = f"{scratch}/key"
+    subprocess.Popen(["ssh-agent", "-D", "-a", env["SSH_AUTH_SOCK"]],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    key = f"{WORK}/key"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
     while not os.path.exists(env["SSH_AUTH_SOCK"]):
         time.sleep(0.01)
     subprocess.run(["ssh-add", "-q", key], env=env, check=True)
 
-    blob = f"{scratch}/blob"
+    blob = f"{WORK}/blob"
     with open(blob, "wb") as f:
         for _ in range(COPY_MIB):
             f.write(os.urandom(1 << 20))
@@ -122,40 +153,36 @@ def main():
         timed(label, [BIN, *args], stdin=stdin)
 
     version = omvm("--version").stdout.decode().strip()
-    try:
-        for i in range(runs):
-            print(f"run {i + 1}/{runs}", file=sys.stderr)
-            vm, bare, image = f"t{i}", f"b{i}", f"img{i}"
-            timed_omvm("create --image", "create", vm, "--image", "tools", "--ssh-agent",
-                       "--actions", "-p", f"{free_port()}:8080")
-            timed_omvm("omvm ssh", "ssh", vm, stdin=b"true\n")
-            timed_omvm("omvm ssh", "ssh", vm, stdin=b"true\n")
-            timed_omvm("run", "run", vm, "noop")
-            # The first action of a VM also resolves the PATH from the login shell.
-            timed_omvm("exec omvm-action id (first)", "exec", vm, "--", "omvm-action", "id")
-            timed_omvm("exec omvm-action id", "exec", vm, "--", "omvm-action", "id")
-            timed_omvm(f"cp {COPY_MIB}MiB host->vm", "cp", blob, f"{vm}:/home/ubuntu/blob")
-            timed_omvm(f"cp {COPY_MIB}MiB vm->host", "cp", f"{vm}:/home/ubuntu/blob",
-                       f"{scratch}/out")
-            timed_omvm("list", "list")
-            timed_omvm("stop (after work)", "stop", vm)
-            timed_omvm("start", "start", vm)
-            # Stops come after some work, not while the start hooks bring up Docker.
-            time.sleep(SETTLE)
-            timed_omvm("stop (after start)", "stop", vm)
-            timed_omvm("omvm ssh (auto-start)", "ssh", vm, stdin=b"true\n")
-            timed_omvm("image create", "image", "create", vm, image)
-            timed_omvm("delete -f (image)", "delete", vm, "-f")
-            # The minimal VM: no Docker, agent, actions, or ports.
-            timed_omvm("create --no-image", "create", bare, "--no-image")
-            timed_omvm("stop (minimal)", "stop", bare)
-            timed_omvm("start (minimal)", "start", bare)
-            timed_omvm("delete -f (minimal)", "delete", bare, "-f")
-            timed_omvm("image delete", "image", "delete", image)
-    finally:
-        omvm("delete", "--all", "-f")
-        agent.terminate()
-        shutil.rmtree(scratch, ignore_errors=True)
+    for i in range(runs):
+        print(f"run {i + 1}/{runs}", file=sys.stderr)
+        vm, bare, image = f"t{i}", f"b{i}", f"img{i}"
+        # As in docs/usage.md: Docker, the SSH agent, host actions, a forwarded port.
+        timed_omvm("create --image", "create", vm, "--image", "e2e-tools", "--ssh-agent",
+                   "--actions", "-p", f"{free_port()}:8080")
+        timed_omvm("omvm ssh", "ssh", vm, stdin=b"true\n")
+        timed_omvm("omvm ssh", "ssh", vm, stdin=b"true\n")
+        timed_omvm("run", "run", vm, "noop")
+        # The first action of a VM also resolves the PATH from the login shell.
+        timed_omvm("exec omvm-action id (first)", "exec", vm, "--", "omvm-action", "id")
+        timed_omvm("exec omvm-action id", "exec", vm, "--", "omvm-action", "id")
+        timed_omvm(f"cp {COPY_MIB}MiB host->vm", "cp", blob, f"{vm}:/home/ubuntu/blob")
+        timed_omvm(f"cp {COPY_MIB}MiB vm->host", "cp", f"{vm}:/home/ubuntu/blob",
+                   f"{WORK}/out")
+        timed_omvm("list", "list")
+        timed_omvm("stop (after work)", "stop", vm)
+        timed_omvm("start", "start", vm)
+        # Stops come after some work, not while the start hooks bring up Docker.
+        time.sleep(SETTLE)
+        timed_omvm("stop (after start)", "stop", vm)
+        timed_omvm("omvm ssh (auto-start)", "ssh", vm, stdin=b"true\n")
+        timed_omvm("image create", "image", "create", vm, image)
+        timed_omvm("delete -f (image)", "delete", vm, "-f")
+        # The minimal VM: no Docker, agent, actions, or ports.
+        timed_omvm("create --no-image", "create", bare, "--no-image")
+        timed_omvm("stop (minimal)", "stop", bare)
+        timed_omvm("start (minimal)", "start", bare)
+        timed_omvm("delete -f (minimal)", "delete", bare, "-f")
+        timed_omvm("image delete", "image", "delete", image)
 
     print(f"{version}, {runs} runs, ms")
     width = max(map(len, results))

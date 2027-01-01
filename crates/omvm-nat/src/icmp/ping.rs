@@ -3,27 +3,28 @@
 use crate::sys;
 use std::{
     io,
-    net::Ipv4Addr,
-    os::fd::{AsRawFd, FromRawFd, RawFd},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    os::fd::{AsFd, FromRawFd},
     time::Instant,
 };
 
 pub(crate) struct Ping {
-    socket: std::fs::File,
+    pub(crate) socket: UdpSocket,
     pub(crate) expires: Instant,
     path: Option<(u8, bool)>,
 }
 
 impl Ping {
     pub(crate) fn open(expires: Instant) -> io::Result<Self> {
-        // SAFETY: socket() returns a new descriptor, owned by the File.
+        // SAFETY: socket takes no pointers.
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let socket = unsafe { std::fs::File::from_raw_fd(fd) };
-        sys::set_nonblocking(fd)?;
-        super::host_error::watch(fd, true)?;
+        // SAFETY: `fd` is a new socket with no other owner.
+        let socket = unsafe { UdpSocket::from_raw_fd(fd) };
+        socket.set_nonblocking(true)?;
+        super::host_error::watch(socket.as_fd(), true)?;
         Ok(Self {
             socket,
             expires,
@@ -39,23 +40,8 @@ impl Ping {
         ttl: u8,
         df: bool,
     ) -> io::Result<()> {
-        sys::set_path(self.as_raw_fd(), &mut self.path, ttl, df)?;
-        let address = sys::sockaddr(dst, 0);
-        // SAFETY: the request and address outlive the call.
-        let n = unsafe {
-            libc::sendto(
-                self.as_raw_fd(),
-                request.as_ptr().cast(),
-                request.len(),
-                0,
-                (&address as *const libc::sockaddr_in).cast(),
-                size_of_val(&address) as libc::socklen_t,
-            )
-        };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        sys::set_path(self.socket.as_fd(), &mut self.path, ttl, df)?;
+        self.socket.send_to(request, (dst, 0)).map(drop)
     }
 
     /// Returns the sender and the reply rewritten for the guest, or `None` for a message
@@ -65,23 +51,9 @@ impl Ping {
         guest_id: u16,
         buf: &'a mut [u8],
     ) -> io::Result<Option<(Ipv4Addr, &'a [u8])>> {
-        // SAFETY: zeroed sockaddr_in is valid, and recvfrom writes within the given lengths.
-        let mut from: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        let mut from_len = size_of_val(&from) as libc::socklen_t;
-        let n = unsafe {
-            libc::recvfrom(
-                self.as_raw_fd(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                0,
-                (&mut from as *mut libc::sockaddr_in).cast(),
-                &mut from_len,
-            )
+        let (n, SocketAddr::V4(from)) = self.socket.recv_from(buf)? else {
+            return Ok(None);
         };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let n = n as usize;
         // macOS includes the IPv4 header and can deliver other ICMP messages.
         let start = if cfg!(target_os = "macos") {
             usize::from(buf[0] & 0x0f) * 4
@@ -102,15 +74,6 @@ impl Ping {
         message[2..4].fill(0);
         let checksum = crate::wire::checksum(message);
         message[2..4].copy_from_slice(&checksum.to_be_bytes());
-        Ok(Some((
-            Ipv4Addr::from(from.sin_addr.s_addr.to_ne_bytes()),
-            message,
-        )))
-    }
-}
-
-impl AsRawFd for Ping {
-    fn as_raw_fd(&self) -> RawFd {
-        self.socket.as_raw_fd()
+        Ok(Some((*from.ip(), message)))
     }
 }

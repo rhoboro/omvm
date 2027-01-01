@@ -1,14 +1,33 @@
 //! poll(2) for the modules that wait on several descriptors, buffer sizes for datagram
 //! sockets, socket calls that tolerate a closed peer on macOS, passing a descriptor to one
-//! child only, output to stdout, and exit statuses as a shell reports them.
+//! child only, output to stdout, and running commands and their exit statuses.
+use crate::{Result, err};
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
+
+/// Keep worker services available after transient accept errors. Back off if
+/// the process is out of descriptors rather than spinning on the listener.
+pub fn incoming(listener: &UnixListener) -> impl Iterator<Item = UnixStream> {
+    listener.incoming().filter_map(|result| match result {
+        Ok(stream) => Some(stream),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => None,
+        Err(e) => {
+            let _ = writeln!(
+                io::stderr(),
+                "{}: accept: {e}",
+                std::thread::current().name().unwrap_or("omvm")
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            None
+        }
+    })
+}
 
 /// Writes to stdout. One whose reader has gone, as after `| head`, takes no more output
 /// but does not stop the command.
@@ -26,14 +45,29 @@ pub fn status_code(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
+pub fn status(cmd: &mut Command) -> Result<ExitStatus> {
+    cmd.status().map_err(|e| err(format!("start {cmd:?}: {e}")))
+}
+
+pub fn check_command(cmd: &mut Command) -> Result<()> {
+    let status = status(cmd)?;
+    successful(&cmd.get_program().to_string_lossy(), status)
+}
+
+pub fn successful(action: &str, status: ExitStatus) -> Result<()> {
+    status
+        .success()
+        .then_some(())
+        .ok_or_else(|| err(format!("{action} exited with {status}")))
+}
+
 /// Passes `fd`, which this process keeps closed on exec, to the child that `command`
-/// spawns, and to no other child.
-pub fn inherit_fd(command: &mut Command, fd: RawFd) {
-    // SAFETY: fcntl is async-signal-safe and changes only the child's copy of `fd`, which
-    // the caller keeps open through spawn.
+/// spawns, and to no other child. This process's copy closes with `command`.
+pub fn inherit_fd(command: &mut Command, fd: OwnedFd) {
+    // SAFETY: fcntl is async-signal-safe and changes only the child's copy of `fd`.
     unsafe {
         command.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+            if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -121,6 +155,18 @@ pub fn set_read_timeout(stream: &UnixStream, timeout: Duration) -> io::Result<()
 /// Fails as [`set_read_timeout`] does.
 pub fn set_write_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
     except_on_macos(libc::EINVAL, stream.set_write_timeout(timeout))
+}
+
+/// Whether `expected` is the next thing to arrive, with each read waiting up to `timeout`.
+pub fn receives<const N: usize>(
+    mut stream: &UnixStream,
+    expected: &[u8; N],
+    timeout: Duration,
+) -> bool {
+    let mut received = [0; N];
+    set_read_timeout(stream, timeout).is_ok()
+        && stream.read_exact(&mut received).is_ok()
+        && &received == expected
 }
 
 /// macOS fails with ENOTCONN once writing has been shut down or the peer has closed, when

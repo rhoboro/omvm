@@ -125,7 +125,7 @@ When the guest uploads data at high speed, `receive_frames` reads up to `BATCH =
         if data && reply.flags == ACK && reply.payload.is_empty() {
             // Only collapse strictly advancing ACKs; duplicate ACKs carry loss information.
             if !self.deferred.as_ref().is_some_and(|(prev_flow, prev)| {
-                *prev_flow == flow && prev.seq == reply.seq && tcp::seq_after(reply.ack, prev.ack)
+                *prev_flow == flow && prev.seq == reply.seq && reply.ack.after(prev.ack)
             }) {
                 self.flush_ack();
             }
@@ -143,7 +143,7 @@ When the guest uploads data at high speed, `receive_frames` reads up to `BATCH =
     }
 ```
 
-As consecutive segments of the same flow advance `reply.ack`, each new ACK replaces `self.deferred`, collapsing up to a batch of ACKs into one frame flushed at the end of `receive_frames` (or piggybacked onto an outgoing data segment). Crucially, duplicate ACKs (`reply.ack == prev.ack`) do not satisfy `tcp::seq_after(reply.ack, prev.ack)` and are flushed immediately so the guest's fast-retransmit logic is never delayed.
+As consecutive segments of the same flow advance `reply.ack`, each new ACK replaces `self.deferred`, collapsing up to a batch of ACKs into one frame flushed at the end of `receive_frames` (or piggybacked onto an outgoing data segment). Crucially, duplicate ACKs (`reply.ack == prev.ack`) do not satisfy `reply.ack.after(prev.ack)` and are flushed immediately so the guest's fast-retransmit logic is never delayed.
 
 ## 7.4 The User-Space TCP Implementation (`tcp.rs`, `tcp/*`)
 
@@ -180,7 +180,7 @@ To sustain multi-gigabit speeds with 65520-byte jumbo frames, `omvm-nat` adverti
 
 `window_to_offer` implements Receiver Silly Window Syndrome (SWS) avoidance: after the receive buffer fills, it waits until at least one full MSS (~64 KiB) or half the buffer has been drained to the host socket before advancing the advertised window edge (`rcv_adv`), preventing tiny window updates from fragmenting the stream.
 
-If a segment arrives out of order (`seq_after(seq, self.rcv_nxt)`), `buffer_ahead` stores one contiguous run beyond the gap in `self.ahead`. As soon as the missing in-order segment arrives, `self.ahead` is spliced directly into `self.rx` and acknowledged in a single step.
+If a segment arrives out of order (`seq.after(self.rcv_nxt)`), `buffer_ahead` stores one contiguous run beyond the gap in `self.ahead`. As soon as the missing in-order segment arrives, `self.ahead` is spliced directly into `self.rx` and acknowledged in a single step.
 
 ### 3. Retransmission Timeouts and NewReno Congestion Control (`tcp/recovery.rs`)
 

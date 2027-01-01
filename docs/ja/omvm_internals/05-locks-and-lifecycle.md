@@ -38,19 +38,20 @@ Unix 系 OS でプロセス間の排他制御を行う代表的なシステム�
 
 ## 5.2 ロックの階層と型による強制（`src/lock.rs`）
 
-`omvm` が使う `flock` ロックは5種類あります。
+`omvm` が使う `flock` ロックは6種類あります。
 
 | ロック対象 | 場所 | 種類 | 保持する主体と目的 |
 | --- | --- | --- | --- |
-| 状態ロック | `$OMVM_HOME/.locks/.state` | 排他 | CLI。`.base`、`.images`、`.templates`、`networks.conf` の変更や複製を直列化する |
+| 状態ロック | `$OMVM_HOME/.locks/.state` | 排他 | CLI。`.base`、`.images`、`.templates` の変更や複製を直列化する |
+| ネットワークロック | `$OMVM_HOME/.locks/.networks` | 排他 | CLI。`networks.conf` の更新を直列化する |
 | ライフサイクルロック | `$OMVM_HOME/.locks/<VM名>` | 排他 | CLI。特定の VM の作成・起動・停止・設定変更・削除を直列化する（VM ディレクトリの外にあるため削除中も保持できる） |
 | VM リース | `$OMVM_HOME/<VM名>/lease` | 排他 | `omvm __worker`。ワーカーが生きている間ずっと保持する。「このロックが取られている＝VM が起動中である」ことを表す |
 | NAT リース | `$OMVM_HOME/<VM名>/nat.lease` | 排他 | `omvm __nat`。ポート転送のリスナーを閉じるまで保持する |
 | ディレクトリロック | `$OMVM_HOME/<VM名>/`（ディレクトリ自身） | 排他 | `init.sh` を実行中の CLI。プロビジョニング中であることを表す |
 
-ここで、ライフサイクルロックと状態ロックの両方を取る場合（たとえば `omvm create` や `omvm image create`）は、必ず「先にライフサイクルロック（`.locks/<VM名>`）、次に状態ロック（`.locks/.state`）」の順序で取得します。また、複数の VM のライフサイクルロックを同時に取る `delete --all` では、VM 名の辞書順（`vm::list` がソート済みで返す順序）で取得します。ロックの取得順序が一貫しているため、プロセス間でデッドロック（循環待ち）が発生することはありません。
+ライフサイクルロックは状態ロックやネットワークロックより先に取ります。状態ロックとネットワークロックは同時には取りません。また、複数の VM のライフサイクルロックを同時に取る `delete --all` では、VM 名の辞書順（`vm::list` がソート済みで返す順序）で取得します。ロックの取得順序が一貫しているため、プロセス間でデッドロック（循環待ち）が発生することはありません。
 
-さらに、ロックの取り忘れをコンパイル時に防ぐため、`src/lock.rs` ではゼロコストの証跡型（トークン型）である `StateGuard` と `LifecycleGuard` を定義しています。
+さらに、ロックの取り忘れをコンパイル時に防ぐため、ロックの保持を示す型として `StateGuard`、`LifecycleGuard`（`src/lock.rs`）と `LockedVm`（`src/vm.rs`）を定義しています。
 
 ```rust
 // src/lock.rs
@@ -59,29 +60,41 @@ pub struct StateGuard {
     _file: File,
 }
 
-/// Serializes state that VMs share: the base and images.
+/// Proof that the lifecycle lock of the VM in `dir` is held.
+pub struct LifecycleGuard {
+    _file: File,
+    dir: PathBuf,
+}
+
+/// Serializes disk preparation and directory publication.
 pub fn state(state: &Path) -> Result<StateGuard> {
     Ok(StateGuard {
         _file: lock(&state.join(DIR).join(".state"))?,
     })
 }
 
-/// Proof that a VM's lifecycle lock is held. Functions that need it take a reference.
-pub struct LifecycleGuard {
-    _file: File,
-}
-
-/// Serializes changes to the VM `name`.
+/// Serializes changes to the VM `name`, until the guard is dropped. Use `Vm::lock`.
 pub fn lifecycle(state: &Path, name: &str) -> Result<LifecycleGuard> {
-    name::check("VM", name)?;
     // Kept apart from the VM directory, so the lock outlives deletion and re-creation.
     Ok(LifecycleGuard {
         _file: lock(&state.join(DIR).join(name))?,
+        dir: state.join(name),
     })
 }
 ```
 
-フィールド `_file` は非公開（private）なので、この構造体のインスタンスは `lock::state` または `lock::lifecycle` を呼ぶことでしか生成できません。そして、`lifecycle::start` や `image::save`、`atomic_dir::publish` といった関数は引数に `&LifecycleGuard` や `&StateGuard` を要求します。これにより、ロックを取らずにそれらの関数を呼び出すコードはそもそもコンパイルを通らない設計になっています。
+```rust
+// src/vm.rs
+/// A VM whose lifecycle lock is held. Functions that need the lock take a reference.
+pub struct LockedVm {
+    vm: Vm,
+    lock: LifecycleGuard,
+}
+```
+
+フィールドは非公開（private）なので、いずれもロックを取ることでしか生成できません。そして、`lifecycle::start` や `image::save`、`atomic_dir::publish` といった関数は引数に `&LockedVm` や `&StateGuard` を要求します。`LockedVm` は VM とそのロックを一体にしているため、別の VM のロックを渡すこともできません。`vm` から使われる `Disk::resize` は `&LifecycleGuard` を受け取り、ガードが示すディレクトリのディスクをリサイズします。これにより、ロックを取らずにそれらの関数を呼び出すコードはそもそもコンパイルを通らない設計になっています。
+
+`LockedVm::into_stopped` は、ワーカーが動いていないことを確認して `StoppedVm` を返します。`transfer::export`、`StoppedVm::resize`、`StoppedVm::save` の呼び出しにはこの型が必要です。`lifecycle::start` は `&LockedVm` を受け取るため、`into_locked` で `StoppedVm` を消費するまで VM は停止したままです。ゲストはいつでも電源を切れるので、実行中の VM を表す型はありません。
 
 ### 非破壊なロック保持判定（`lock::held`）とブロッキング待機（`lock::wait_free`）
 
@@ -114,9 +127,9 @@ fn wait_free(file: File, timeout: Duration, mut on_tick: impl FnMut()) -> io::Re
         return Ok(true);
     }
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    thread::Builder::new().spawn(move || {
         let _ = tx.send(file.lock_shared().and_then(|()| file.unlock()));
-    });
+    })?;
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -126,7 +139,9 @@ fn wait_free(file: File, timeout: Duration, mut on_tick: impl FnMut()) -> io::Re
         match rx.recv_timeout(TICK.min(remaining)) {
             Ok(result) => return result.map(|()| true),
             Err(mpsc::RecvTimeoutError::Timeout) => on_tick(),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("lock waiter exited without a result"));
+            }
         }
     }
 }
@@ -163,26 +178,28 @@ fn current_binary_key() -> Result<(PathBuf, String)> {
 
 ```rust
 // src/lifecycle/mod.rs
-fn launch(vm: &Vm, lease: &WorkerLease, rescue: bool, config_dir: &Path) -> Result<(Child, File)> {
+fn launch(vm: &Vm, lease: WorkerLease, rescue: bool, config_dir: &Path) -> Result<(Child, File)> {
     if !rescue && vm.config()?.ssh_agent {
         ssh::require_agent_keys()?;
     }
+    // Remove sockets left by the previous boot before starting the worker.
     for socket in vm.sockets() {
         file::remove_if_exists(&socket)?;
     }
+    // The worker's binary before `<state>/.bin/` (see link_executable).
     file::remove_if_exists(&vm.dir().join("omvm"))?;
     if rescue {
         File::create(vm.rescue())?;
     } else {
         file::remove_if_exists(&vm.rescue())?;
     }
-    ssh::write_config(vm, &vm.dir(), config_dir)?;
-    let fd = lease.prepare_worker_fd()?;
+    ssh::write_config(vm, vm.dir(), config_dir)?;
+    let fd = lease.into_worker_fd()?;
     let log_file = File::create(vm.console_log())?;
     let (executable, binary) = binary::link_executable(vm)?;
-    let mut worker = vmm::command(&executable, "__worker", &vm.dir());
+    let mut worker = vmm::command(&executable, "__worker", vm.dir());
     worker
-        .arg(fd.to_string())
+        .arg(fd.as_raw_fd().to_string())
         .arg(config_dir)
         .stdin(Stdio::null())
         .stdout(log_file.try_clone()?)
@@ -202,7 +219,7 @@ fn launch(vm: &Vm, lease: &WorkerLease, rescue: bool, config_dir: &Path) -> Resu
 }
 ```
 
-ここで `lease.prepare_worker_fd()` は、CLI が排他ロックを取得した `<VM>/lease` ファイルのサイズを 0 に切り詰め（前回のワーカーの PID を消去し）、そのファイルディスクリプタ番号 `fd` を返します。そして `sys::inherit_fd(&mut worker, fd)`（`pre_exec` 内で `fcntl(fd, F_SETFD, 0)` を呼んで `FD_CLOEXEC` を外す）によって、ワーカープロセスにこのオープンファイル記述を引き継がせます。
+ここで `lease.into_worker_fd()` は、CLI が排他ロックを取得した `<VM>/lease` ファイルのサイズを 0 に切り詰め（前回のワーカーの PID を消去し）、所有権を持つ `OwnedFd` として返します。そして `sys::inherit_fd(&mut worker, fd)`（`pre_exec` 内で `fcntl(fd, F_SETFD, 0)` を呼んで `FD_CLOEXEC` を外す）によって、ワーカープロセスにこのオープンファイル記述を引き継がせます。`fd` は `worker` コマンドが所有するため、親側は `launch` を抜けると閉じられます。
 
 同時に `pre_exec` で `libc::setsid()` を呼ぶことで、ワーカープロセスを新しいセッションのリーダーにし、起動元の制御端末（TTY）から完全に切り離します。これにより、ユーザーが端末で Ctrl-C を押したりターミナルウィンドウを閉じたりしても、バックグラウンドの VM が勝手に終了することはありません。
 
@@ -263,15 +280,15 @@ SSH が応答するようになったあと、初回起動の VM では `~/.conf
 ```rust
 // src/lifecycle/mod.rs
 /// Stops the worker without waiting for the guest.
-pub fn kill(vm: &Vm, _guard: &lock::LifecycleGuard) -> Result<()> {
-    // Pin, then check the lease, as docs/implementation.md#locking explains.
+pub fn kill(vm: &LockedVm) -> Result<()> {
+    // Pin, then check the lease, as docs/omvm_internals/05-locks-and-lifecycle.md explains.
     let worker = omvm_pin::Process::pin(vm.worker_pid()?, &vm.lease_path());
     if vm.running()? {
         worker?.kill()?;
     }
     let held = "VM worker did not release its disks after forced stop";
     lock::wait_released(&vm.lease_path(), KILL_TIMEOUT, held, || ())?;
-    vmm::wait_for_nat(&vm.dir())
+    vmm::wait_for_nat(vm.dir())
 }
 ```
 
@@ -279,7 +296,7 @@ pub fn kill(vm: &Vm, _guard: &lock::LifecycleGuard) -> Result<()> {
 
 1. まず `lease` ファイルの1行目から `pid` を読み、OS 固有の `omvm_pin::Process::pin(pid, &vm.lease_path())` でそのプロセスの不変ハンドル `worker` を取得（ピン留め）します。
 2. 次に `if vm.running()?` で、`lease` の排他ロックが「今この瞬間も保持されていること」を確かめます。
-3. もしステップ 2 で `lease` がまだ保持されているなら（かつライフサイクルロック `_guard` を私たちが持っているため新しいワーカーが起動した可能性もないなら）、ステップ 1 の時点でそのワーカーは確実に生存していたことになります。したがって、ステップ 1 で取得したハンドル `worker` は間違いなくそのワーカープロセスを指しています。仮にステップ 2 とステップ 3（`worker?.kill()?`）の間の極小の隙間にワーカーが終了して PID が別プロセスに再利用されたとしても、ハンドル `worker` は古いプロセスインスタンスに束縛されているため、新しいプロセスにはシグナルが届きません。
+3. もしステップ 2 で `lease` がまだ保持されているなら（かつ`LockedVm` がライフサイクルロックを保持しているため新しいワーカーが起動した可能性もないなら）、ステップ 1 の時点でそのワーカーは確実に生存していたことになります。したがって、ステップ 1 で取得したハンドル `worker` は間違いなくそのワーカープロセスを指しています。仮にステップ 2 とステップ 3（`worker?.kill()?`）の間の極小の隙間にワーカーが終了して PID が別プロセスに再利用されたとしても、ハンドル `worker` は古いプロセスインスタンスに束縛されているため、新しいプロセスにはシグナルが届きません。
 
 では、`crates/omvm-pin` において Linux と macOS それぞれでどのようにプロセスをピン留めしているのかを見てみましょう。
 

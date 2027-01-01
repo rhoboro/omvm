@@ -32,14 +32,19 @@ fn write_and_rename(path: &Path, contents: &str, sync: bool) -> io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.write_all(contents.as_bytes())?;
-    // fsync(2) rather than sync_all, which on macOS also flushes the drive's cache
-    // (F_FULLFSYNC) and slowed `create` by about 10 ms.
-    // SAFETY: fsync takes a descriptor that `file` keeps open.
-    if sync && unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    fs::rename(tmp, path)
+    let result = (|| {
+        file.write_all(contents.as_bytes())?;
+        // fsync(2) rather than sync_all, which on macOS also flushes the drive's cache
+        // (F_FULLFSYNC) and slowed `create` by about 10 ms.
+        // SAFETY: fsync takes a descriptor that `file` keeps open.
+        if sync && unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        fs::rename(&tmp, path)
+    })();
+    result.inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 /// Whether `a` and `b` describe the same file.
@@ -58,4 +63,20 @@ pub fn if_exists<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 /// Creates `path`, which may exist, and its missing parents for the user alone.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).recursive(true).create(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_rename_removes_only_the_staged_file() {
+        let dir = crate::scratch("failed-rename");
+        let dest = dir.join("config");
+        fs::create_dir(&dest).unwrap();
+        assert!(save(&dest, "new").is_err());
+        assert!(dest.is_dir());
+        assert!(!dir.join("config.new").try_exists().unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

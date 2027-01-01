@@ -5,12 +5,13 @@ pub(crate) mod host_error;
 mod ping;
 pub(crate) use ping::Ping;
 
-use crate::wire::{self, Packet, Quote};
+use crate::output::Output;
+use crate::wire::{self, IcmpError, Packet, Quote};
 use crate::{BATCH, ICMP, Nat, PING_FLOWS, PING_IDLE, UDP, external_ip};
 use std::collections::hash_map::Entry;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::time::Instant;
 
 /// Host errors quote the guest's datagram with this TTL; the original is not kept.
@@ -28,7 +29,7 @@ impl Nat {
             if self.net.allowed(packet.dst) {
                 self.send_ping(packet, id, now);
             } else {
-                self.reject(packet, [3, 13], [0; 4]);
+                self.reject(packet, IcmpError::PROHIBITED);
             }
         }
     }
@@ -44,28 +45,28 @@ impl Nat {
             }
             Entry::Vacant(entry) => {
                 let Some(Ok(ping)) = (!full).then(|| Ping::open(expires)) else {
-                    return self.reject(packet, [3, 13], [0; 4]);
+                    return self.reject(packet, IcmpError::PROHIBITED);
                 };
                 entry.insert(ping)
             }
         };
-        if let Err(error) = ping.send(packet.dst, packet.payload, packet.ttl - 1, packet.df) {
+        let result = ping.send(packet.dst, packet.payload, packet.ttl - 1, packet.df);
+        self.track_idle(expires);
+        if let Err(error) = result {
             self.send_failed(packet, &error);
         }
     }
 
     pub(crate) fn receive_ping(&mut self, id: u16, events: libc::c_short, buf: &mut [u8]) {
-        if events & libc::POLLERR != 0
-            && let Some(ping) = self.pings.get(&id)
-        {
-            let fd = ping.as_raw_fd();
-            self.report_host_errors(fd, ICMP, |header| {
-                header[4..6].copy_from_slice(&id.to_be_bytes())
-            });
-        }
         let Some(ping) = self.pings.get(&id) else {
             return;
         };
+        if events & libc::POLLERR != 0 {
+            self.out
+                .report_host_errors(ping.socket.as_fd(), ICMP, |header| {
+                    header[4..6].copy_from_slice(&id.to_be_bytes())
+                });
+        }
         for _ in 0..BATCH {
             if self.out.backlogged() {
                 break;
@@ -80,10 +81,10 @@ impl Nat {
 
     /// Answers a guest datagram with an ICMP error from the gateway, except for an ICMP
     /// error or a later fragment (RFC 1812 section 4.3.2.7).
-    pub(crate) fn reject(&mut self, packet: &Packet<'_>, kind: [u8; 2], rest: [u8; 4]) {
+    pub(crate) fn reject(&mut self, packet: &Packet<'_>, error: IcmpError) {
         if packet.offset == 0 && (packet.protocol != ICMP || packet.payload.first() == Some(&8)) {
             let quote = Quote::of(self.net.guest, packet);
-            self.out.icmp_error(None, kind, rest, &quote);
+            self.out.icmp_error(None, error, &quote);
         }
     }
 
@@ -92,53 +93,48 @@ impl Nat {
         let Some(code) = error.raw_os_error() else {
             return;
         };
-        if let Some(kind) = unreachable_code(code) {
-            self.reject(packet, [3, kind], [0; 4]);
+        if let Some(error) = path_error(code) {
+            self.reject(packet, error);
         }
         // Linux reports a datagram too big for the path through the error queue instead.
         #[cfg(target_os = "macos")]
         if code == libc::EMSGSIZE
             && let Some(mtu) = crate::sys::interface_mtu(packet.dst)
         {
-            let [high, low] = mtu.to_be_bytes();
-            self.reject(packet, [3, 4], [0, 0, high, low]);
+            self.reject(packet, IcmpError::fragmentation_needed(mtu));
         }
     }
+}
 
+impl Output {
     /// Reports the host's queued ICMP errors for a socket's datagrams to the guest
     /// (RFC 5508 REQ-4), with `restore` putting the guest's port or identifier back into the
     /// quoted header. Returns whether there were any.
     pub(crate) fn report_host_errors(
         &mut self,
-        fd: RawFd,
+        fd: BorrowedFd<'_>,
         protocol: u8,
         restore: impl Fn(&mut [u8; 8]),
     ) -> bool {
         let net = self.net;
-        let out = &mut self.out;
         let mut reported = false;
         host_error::drain(fd, protocol, |mut error| {
             restore(&mut error.header);
             let remote = SocketAddrV4::new(net.seen(*error.remote.ip()), error.remote.port());
             let quote = quote(net.guest, remote, protocol, &error.header);
-            out.icmp_error(
-                error.from.map(|ip| net.seen(ip)),
-                error.kind,
-                error.rest,
-                &quote,
-            );
+            self.icmp_error(error.from.map(|ip| net.seen(ip)), error.icmp, &quote);
             reported = true;
         });
         reported
     }
 }
 
-/// The Destination Unreachable code for a host error that shows the path to be broken.
-pub(crate) fn unreachable_code(error: i32) -> Option<u8> {
+/// The ICMP error for a host error that shows the path to be broken.
+pub(crate) fn path_error(error: i32) -> Option<IcmpError> {
     match error {
-        libc::ENETUNREACH => Some(0),
-        libc::EHOSTUNREACH => Some(1),
-        libc::EACCES | libc::EPERM => Some(13),
+        libc::ENETUNREACH => Some(IcmpError::NET_UNREACHABLE),
+        libc::EHOSTUNREACH => Some(IcmpError::HOST_UNREACHABLE),
+        libc::EACCES | libc::EPERM => Some(IcmpError::PROHIBITED),
         _ => None,
     }
 }

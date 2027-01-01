@@ -1,6 +1,6 @@
 [package]
 name = "omvm"
-version = "0.7.0"
+version = "0.8.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -26,6 +26,12 @@ license = "MIT"
 
 [workspace.dependencies]
 libc = "=0.2.177"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[lints]
+workspace = true
 
 [dependencies]
 libc.workspace = true

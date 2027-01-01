@@ -1,7 +1,7 @@
 //! TCP and UDP decoding and encoding.
 
 use super::*;
-use crate::tcp::{Reply, SYN, Segment};
+use crate::tcp::{Reply, SYN, Segment, Seq};
 use crate::{TCP, UDP};
 use std::net::SocketAddrV4;
 
@@ -44,8 +44,8 @@ pub fn tcp(src: Ipv4Addr, dst: Ipv4Addr, data: &[u8]) -> Option<(u16, u16, Segme
         be16(data, 0)?,
         be16(data, 2)?,
         Segment {
-            seq: be32(data, 4)?,
-            ack: be32(data, 8)?,
+            seq: Seq(be32(data, 4)?),
+            ack: Seq(be32(data, 8)?),
             flags: data[13],
             window: be16(data, 14)?,
             mss,
@@ -89,8 +89,8 @@ pub fn send_tcp(
     packet.resize(tcp + header_len, 0);
     packet[tcp..tcp + 2].copy_from_slice(&src.port().to_be_bytes());
     packet[tcp + 2..tcp + 4].copy_from_slice(&dst.port().to_be_bytes());
-    packet[tcp + 4..tcp + 8].copy_from_slice(&s.seq.to_be_bytes());
-    packet[tcp + 8..tcp + 12].copy_from_slice(&s.ack.to_be_bytes());
+    packet[tcp + 4..tcp + 8].copy_from_slice(&s.seq.0.to_be_bytes());
+    packet[tcp + 8..tcp + 12].copy_from_slice(&s.ack.0.to_be_bytes());
     packet[tcp + 12] = ((header_len / 4) as u8) << 4;
     packet[tcp + 13] = s.flags;
     packet[tcp + 14..tcp + 16].copy_from_slice(&s.window.to_be_bytes());

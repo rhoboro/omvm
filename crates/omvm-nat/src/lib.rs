@@ -30,8 +30,8 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::os::unix::net::UnixDatagram;
 use std::time::{Duration, Instant};
 use tcp::{TcpFlows, TimeWait};
-use udp::{Udp, UdpForward};
-use wire::{Packet, Reassembler};
+use udp::{Udp, UdpForwards};
+use wire::{IcmpError, Packet, Reassembler};
 
 pub(crate) const MAX_FLOWS: usize = 1024;
 const DNS_TCP_FLOWS: usize = 16;
@@ -96,7 +96,8 @@ pub struct Nat {
     time_wait: TimeWait,
     // Keyed by guest port.
     udp: HashMap<u16, Udp>,
-    udp_forwards: HashMap<Flow, UdpForward>,
+    udp_forwards: UdpForwards,
+    idle_deadline: Option<Instant>,
     dns_udp: DnsUdp,
     flow_limit: usize,
     // Keyed by guest echo identifier.
@@ -152,7 +153,8 @@ impl Nat {
             tcp: TcpFlows::default(),
             time_wait: TimeWait::default(),
             udp: HashMap::new(),
-            udp_forwards: HashMap::new(),
+            udp_forwards: UdpForwards::default(),
+            idle_deadline: None,
             dns_udp: DnsUdp::new(net.gateway),
             flow_limit,
             pings: HashMap::new(),
@@ -176,7 +178,7 @@ impl Nat {
         };
         // Forwarding takes one hop (RFC 1812 section 5.3.1).
         if packet.ttl <= 1 && packet.dst != self.net.gateway && external_ip(packet.dst) {
-            self.reject(&packet, [11, 0], [0; 4]);
+            self.reject(&packet, IcmpError::TTL_EXCEEDED);
             return;
         }
         if packet.offset != 0 || packet.more {
@@ -194,8 +196,8 @@ impl Nat {
             TCP => self.tcp_segment(packet, now),
             UDP => self.udp_datagram(packet, now),
             ICMP => self.icmp(packet, now),
-            _ if dest == self.net.gateway => self.reject(packet, [3, 2], [0; 4]),
-            _ if external_ip(dest) => self.reject(packet, [3, 13], [0; 4]),
+            _ if dest == self.net.gateway => self.reject(packet, IcmpError::PROTOCOL_UNREACHABLE),
+            _ if external_ip(dest) => self.reject(packet, IcmpError::PROHIBITED),
             _ => {}
         }
     }
@@ -234,7 +236,7 @@ fn flow_limit(listeners: usize) -> io::Result<usize> {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    // SAFETY: both calls take initialized/writable rlimit storage for this process.
+    // SAFETY: getrlimit writes one rlimit.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -243,6 +245,7 @@ fn flow_limit(listeners: usize) -> io::Result<usize> {
         rlim_max: limit.rlim_max,
     };
     if limit.rlim_cur < candidate.rlim_cur
+        // SAFETY: setrlimit only reads `candidate`.
         && unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &candidate) } == 0
     {
         limit = candidate;

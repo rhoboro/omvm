@@ -10,13 +10,16 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets
 cargo test --workspace
 sh tests/guest_action.sh
+sh tests/guest_resolv.sh
 ```
 
-`tests/guest_action.sh` は、スタブの `socat` でゲスト側のホストアクションクライアントを確認します。`cargo test --workspace` は Rust の単体テストと結合テストを実行します。
+`tests/guest_action.sh` は、スタブの `socat` でゲスト側のホストアクションクライアントを確認します。`tests/guest_resolv.sh` は、`omvm-init` によるゲストの `resolv.conf` の扱いを確認します。`cargo test --workspace` は Rust の単体テストと結合テストを実行します。`tests/stopped_vm.rs` は、起動しない VM に対して `omvm` を実行します。
 
 対応する Rust の最小バージョンは `Cargo.toml` の `rust-version` です。`cargo +<バージョン> clippy --workspace --all-targets` で確認します。
 
 ## E2E テスト
+
+動作中の VM が必要な内容だけを確認します。それ以外は上のテストで確認します。
 
 Bash、Git、Python 3 が必要です。
 
@@ -46,18 +49,13 @@ OMVM_BIN=$PWD/target/release/omvm tests/e2e.sh [グループ...]
 | `OMVM_E2E_DYLD_LIBRARY_PATH` | macOS のライブラリ検索パス |
 | `OMVM_E2E_HTTP_PORT`、`OMVM_E2E_MOVED_HTTP_PORT` | Python 3 を使わずにポートを指定する |
 | `OMVM_E2E_BASE` | ベースを構築せずにこのディレクトリ（例: `~/.local/share/omvm/.base`）を複製する。`base` グループを実行するときは使わない |
+| `OMVM_E2E_SAVE_BASE` | `base` グループが構築したベースをこの新しいディレクトリに複製する。以降の実行で `OMVM_E2E_BASE` に使える |
 | `OMVM_E2E_IMAGE` | 共有 VM をこのイメージ（例: `~/.local/share/omvm/.images/e2e-tools`）から作る。Docker・`busybox-static`・Git が入っていれば、`docker` と `scripts` はダウンロードしない |
 
 `OMVM_E2E_IMAGE` のイメージは次のように作ります。
 
 ```sh
-export OMVM_CONFIG_DIR=$(mktemp -d)
-cp -R tests/scripts "$OMVM_CONFIG_DIR/"
-echo 'sudo apt-get update && sudo apt-get install -y --no-install-recommends busybox-static git' >"$OMVM_CONFIG_DIR/init.sh"
-omvm create e2e-tools --no-image --mem 1536M --disk 1 --overlay 2
-omvm run e2e-tools docker
-omvm image create e2e-tools e2e-tools
-omvm delete e2e-tools -f
+tests/image.sh
 ```
 
 macOS からは、`--nested` の VM の中で Linux 版の E2E テストを実行できます。`tests/setup-linux.sh` が libkrun などを導入し、ソースから `omvm` をビルドします。
@@ -80,18 +78,9 @@ cargo build --release
 OMVM_BIN=$PWD/target/release/omvm tests/bench.py [回数]
 ```
 
-回数の既定値は 20 です。ベースは `OMVM_BENCH_BASE`（既定値: `~/.local/share/omvm/.base`）から、イメージは `OMVM_BENCH_IMAGE`（既定値: `~/.local/share/omvm/.images/e2e-tools`。作り方は [E2E テスト](#e2e-テスト)）から複製します。
+回数の既定値は 20 です。最初の実行でベースとイメージを作り、以後の実行で使い回せるように `/tmp/omvm-bench-UID/` に残します。それ以外は実行が終わるたびに削除し、中断された実行の残りは次の実行の開始時に削除します。回数に 0 を指定すると、ベースとイメージも削除します。
 
-[performance.md](performance.md) の数値は、計測するバージョンで新しい状態ディレクトリにベースとイメージを作り、30回実行して計ります。採用した施策と採用しなかった施策も、ここに記録します。
-
-```sh
-cargo build --release
-export PATH=$PWD/target/release:$PATH OMVM_HOME=$(mktemp -d)
-omvm init
-# E2E テストと同じ手順で e2e-tools イメージを作ってから:
-OMVM_BIN=$PWD/target/release/omvm OMVM_BENCH_BASE=$OMVM_HOME/.base \
-    OMVM_BENCH_IMAGE=$OMVM_HOME/.images/e2e-tools tests/bench.py 30
-```
+[performance.md](performance.md) の数値は、30回実行して計ります。採用した施策と採用しなかった施策も、ここに記録します。
 
 ## 方針
 

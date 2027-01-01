@@ -10,25 +10,29 @@ use std::time::{Duration, Instant};
 const TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_COMMAND: u64 = 1024;
 
-pub(super) fn serve(listener: UnixListener, requests: Arc<Requests>) {
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let result = stream.and_then(|stream| {
-                let mut command = String::new();
-                sys::set_write_timeout(&stream, Some(TIMEOUT))?;
-                BufReader::new(super::Deadline {
-                    stream: &stream,
-                    deadline: Instant::now() + TIMEOUT,
-                })
-                .take(MAX_COMMAND)
-                .read_line(&mut command)?;
-                respond(&requests, &command, stream)
-            });
-            if let Err(e) = result {
-                eprintln!("omvm: action control: {e}");
+pub(super) fn serve(listener: UnixListener, requests: Arc<Requests>) -> io::Result<()> {
+    thread::Builder::new()
+        .name("omvm-action-control".into())
+        .spawn(move || {
+            for stream in sys::incoming(&listener) {
+                if let Err(e) = handle(&requests, stream) {
+                    let _ = writeln!(io::stderr(), "omvm: action control: {e}");
+                }
             }
-        }
-    });
+        })
+        .map(|_| ())
+}
+
+fn handle(requests: &Requests, stream: UnixStream) -> io::Result<()> {
+    let mut command = String::new();
+    sys::set_write_timeout(&stream, Some(TIMEOUT))?;
+    BufReader::new(super::Deadline {
+        stream: &stream,
+        deadline: Instant::now() + TIMEOUT,
+    })
+    .take(MAX_COMMAND)
+    .read_line(&mut command)?;
+    respond(requests, &command, stream)
 }
 
 fn respond(requests: &Requests, command: &str, mut output: impl Write) -> io::Result<()> {

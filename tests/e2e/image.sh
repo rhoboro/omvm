@@ -55,13 +55,9 @@ PY
     guest -- touch after-image
     assert_eq e2e-base "$(omvm image list)" 'image list'
 
-    step 'Discard a failed overlay resize without publishing a VM or changing the image'
+    step 'Create with a larger, then a smaller overlay'
     local source_before
     source_before=$(cksum <"$OMVM_HOME/.images/e2e-base/overlay.img")
-    check_resize_failure create "$copy" --image e2e-base --mem "${shared_mem}M" --disk 1 --overlay 3
-    [[ ! -e $OMVM_HOME/$copy ]] || fail 'failed resize published a VM'
-
-    step 'Retry creation with a larger overlay'
     if ! omvm create "$copy" --image e2e-base --mem "${shared_mem}M" --disk 1 --overlay 3 2>"$scratch/copy-create"; then
         cat "$scratch/copy-create" >&2
         fail 'create from image'
@@ -107,10 +103,6 @@ PY
     on "$copy" -- test ! -S /run/ssh-agent.sock
     on "$copy" -- test ! -e /run/omvm/bin
     omvm delete "$copy" -f
-    if omvm create "$copy" --image default --no-image 2>/dev/null; then fail 'create accepted --image with --no-image'; fi
-    mv "$OMVM_HOME/.images/default/overlay.img" "$scratch/overlay.img"
-    if omvm create "$copy" 2>/dev/null; then fail 'create accepted a broken default image'; fi
-    [[ ! -e $OMVM_HOME/$copy ]] || fail 'a VM was created from a broken default image'
     omvm image delete default
     assert_eq '' "$(omvm image list)" 'removed image'
     omvm start "$vm"

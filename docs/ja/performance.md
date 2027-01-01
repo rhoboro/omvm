@@ -19,25 +19,73 @@ omvm の高速化について、採用した施策とそのトレードオフ、
 
 | コマンド | 中央値（ms） | 最小（ms） | 最大（ms） |
 | --- | ---: | ---: | ---: |
-| `omvm ssh` | 49 | 34 | 80 |
-| 停止中の VM への `omvm ssh`（自動で起動） | 113 | 108 | 118 |
-| `omvm run` | 42 | 32 | 64 |
-| `omvm exec NAME -- omvm-action id`（最初のホストアクション） | 138 | 126 | 351 |
-| `omvm exec NAME -- omvm-action id`（2回目のホストアクション） | 46 | 39 | 64 |
-| `omvm cp` 256 MiB（ホストから VM） | 608 | 587 | 619 |
-| `omvm cp` 256 MiB（VM からホスト） | 407 | 385 | 414 |
+| `omvm ssh` | 49 | 33 | 77 |
+| 停止中の VM への `omvm ssh`（自動で起動） | 116 | 109 | 123 |
+| `omvm run` | 43 | 33 | 66 |
+| `omvm exec NAME -- omvm-action id`（最初のホストアクション） | 140 | 122 | 432 |
+| `omvm exec NAME -- omvm-action id`（2回目のホストアクション） | 44 | 39 | 74 |
+| `omvm cp` 256 MiB（ホストから VM） | 606 | 589 | 647 |
+| `omvm cp` 256 MiB（VM からホスト） | 409 | 398 | 469 |
 | `omvm list` | 3 | 3 | 3 |
-| `omvm stop`（使用後） | 84 | 81 | 89 |
-| `omvm stop`（`omvm start` の 1 秒後） | 53 | 49 | 56 |
-| `omvm start` | 58 | 56 | 63 |
-| `omvm create --image` | 79 | 76 | 121 |
-| `omvm delete -f` | 19 | 19 | 21 |
-| `omvm image create` | 25 | 18 | 29 |
-| `omvm create --no-image` | 63 | 58 | 72 |
-| `omvm stop`（最小構成） | 15 | 12 | 28 |
-| `omvm start`（最小構成） | 50 | 49 | 56 |
+| `omvm stop`（使用後） | 81 | 78 | 141 |
+| `omvm stop`（`omvm start` の 1 秒後） | 61 | 56 | 66 |
+| `omvm start` | 58 | 57 | 59 |
+| `omvm create --image` | 80 | 78 | 117 |
+| `omvm delete -f` | 20 | 19 | 21 |
+| `omvm image create` | 25 | 22 | 29 |
+| `omvm create --no-image` | 63 | 61 | 66 |
+| `omvm stop`（最小構成） | 14 | 14 | 15 |
+| `omvm start`（最小構成） | 51 | 48 | 57 |
 | `omvm delete -f`（最小構成） | 7 | 6 | 7 |
-| `omvm image delete` | 14 | 13 | 34 |
+| `omvm image delete` | 14 | 14 | 33 |
+
+## v0.8.0
+
+### 数値
+
+| コマンド | 中央値（ms） | 最小（ms） | 最大（ms） |
+| --- | ---: | ---: | ---: |
+| `omvm ssh` | 49 | 33 | 77 |
+| 停止中の VM への `omvm ssh`（自動で起動） | 116 | 109 | 123 |
+| `omvm run` | 43 | 33 | 66 |
+| `omvm exec NAME -- omvm-action id`（最初のホストアクション） | 140 | 122 | 432 |
+| `omvm exec NAME -- omvm-action id`（2回目のホストアクション） | 44 | 39 | 74 |
+| `omvm cp` 256 MiB（ホストから VM） | 606 | 589 | 647 |
+| `omvm cp` 256 MiB（VM からホスト） | 409 | 398 | 469 |
+| `omvm list` | 3 | 3 | 3 |
+| `omvm stop`（使用後） | 81 | 78 | 141 |
+| `omvm stop`（`omvm start` の 1 秒後） | 61 | 56 | 66 |
+| `omvm start` | 58 | 57 | 59 |
+| `omvm create --image` | 80 | 78 | 117 |
+| `omvm delete -f` | 20 | 19 | 21 |
+| `omvm image create` | 25 | 22 | 29 |
+| `omvm create --no-image` | 63 | 61 | 66 |
+| `omvm stop`（最小構成） | 14 | 14 | 15 |
+| `omvm start`（最小構成） | 51 | 48 | 57 |
+| `omvm delete -f`（最小構成） | 7 | 6 | 7 |
+| `omvm image delete` | 14 | 14 | 33 |
+
+### 施策
+
+| 分類 | 施策 | 効果 | トレードオフ |
+| --- | --- | --- | --- |
+| SSH | SSH プロキシ専用のプロセスグループと、メモリへの溜め込みをやめる。libkrun 2.0 は、ホスト側のソケットが1つ満杯になっても VM の他の vsock 接続を止めない | `cp` は誤差の範囲で変わらない | 停止した `ssh`（Ctrl-Z）が止めるのは自分の接続だけになる |
+| プライベートネットワーク | 全 VM の `/etc/hosts` を生成して比較せず、ネットワークごとにメンバーと IP を比較する。空き IP の検索には使用中と再割り当て待ちのアドレスの集合を使う。複数ネットワークでの短い名前の判定は相手ごとに出現回数を先に数える | 下表 | 比較と割り当てに一時的な集合を使う |
+| プライベートネットワーク | `networks.conf` の更新をディスク操作と別のロックで直列化 | Linux で 16 MiB の乱数データを含む VM の `import` 中に `network create` が 86.94 → 1.86 ms、単独では 2.28 → 2.23 ms（各30回の中央値） | ロックファイルが1つ増える |
+| DNS | ホストの `/etc/hosts` は変更時にだけ解析し、名前で引く | Apple M2 で 1,024 行にない名前の検索が 48.26 → 0.07 µs（ファイルの変更確認と DNS 通信を除く、2,048 回ずつ9組の中央値） | 名前とアドレスの索引を保持する |
+| NAT | UDP 転送の相手を待受ソケットと送信元で引く。UDP と ping の期限を毎回走査せず、最初の期限に達したら再計算する | Apple M2 で UDP 送信元 1,024 個を順に使い、ループバックから NAT を経てゲスト側ソケットに届くまでが 24.36 → 19.32 µs（4,096 回ずつ9組の中央値）。送信元1個では 15.45 → 15.17 µs | 逆引き用の表が増える。期限を延長すると、元の期限にも一度起きることがある |
+
+### プライベートネットワークへの参加
+
+Apple M2 で、停止中の VM を模した設定を用意し、`omvm update target --network lan` で1台追加しました。変更前後の実行順を交互に入れ替えた各10回の中央値です。起動中のゲストへの SSH による反映は含みません。
+
+| 参加後の台数 | 変更前 | 変更後 |
+| ---: | ---: | ---: |
+| 4 | 3.59 ms | 3.56 ms |
+| 32 | 4.42 ms | 3.67 ms |
+| 128 | 22.71 ms | 4.84 ms |
+| 250 | 104.60 ms | 6.17 ms |
+| 500 | 677.53 ms | 9.05 ms |
 
 ## v0.7.0
 
@@ -338,3 +386,5 @@ Ubuntu ベースは、以前の Alpine ベースより少し遅くなります�
 | x86_64 の Linux で、virtio-MMIO の代わりに libkrun 2.0 の virtio-PCI を使う | 入れ子の KVM 上で、ゲスト内の 4 KiB の直接読み出しが 50 MB/s → 37 MB/s。`omvm-init` が中継を起動した後に `/dev/vsock` が現れ、停止要求がゲストに届かなかった |
 | libkrun 2.0 の virtio-blk の並列読み出し | 入れ子の KVM 上の Linux で `start` は変わらなかった（3,203 ms と 3,217 ms） |
 | x86_64 で invariant TSC を公開し、ゲストのクロックソースを `kvm-clock` から `tsc` にする | `start` も、ゲスト内の `clock_gettime`（約 30 ns）も変わらなかった |
+| 起動済みの VM の `ssh.sock` を `ProxyUseFdpass` で OpenSSH に直接渡す | Apple M2 で `cp` 256 MiB はホストから VM が 796 → 794 ms、逆が 570 → 550 ms（各6回の中央値）。ばらつきが大きい |
+| Docker の停止フックと `sync -f /home` を並行して実行する | Apple M2 で `/home/ubuntu` に 256 MiB 書いた直後の `stop` が 226 → 228 ms（各8回の中央値） |

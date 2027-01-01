@@ -1,42 +1,126 @@
 //! DNS wire format shared by the UDP and TCP transports.
 
 use crate::wire::{be16, be32};
+use std::fmt::Write;
 
-const DNS_HEADER_LEN: usize = 12;
+pub(super) const DNS_HEADER_LEN: usize = 12;
+/// A structurally valid standard DNS query and its question.
+#[derive(Clone, Copy)]
+pub struct Query<'a> {
+    bytes: &'a [u8],
+    question: &'a [u8],
+}
 
-/// Validate one standard wire query and return the ID and question for reply matching.
-pub fn question(msg: &[u8]) -> Option<&[u8]> {
-    if msg.len() < DNS_HEADER_LEN
-        || u16_at(msg, 2) & 0xf800 != 0
-        || u16_at(msg, 4) != 1
-        || u16_at(msg, 6) != 0
-        || u16_at(msg, 8) != 0
-    {
-        return None;
+/// An owned query for storage across I/O operations.
+pub struct OwnedQuery {
+    bytes: Vec<u8>,
+    question_len: usize,
+}
+
+/// A validated DNS header and question, without the query's EDNS options.
+pub struct OwnedQuestion(Box<[u8]>);
+
+impl OwnedQuestion {
+    pub fn matches_response(&self, response: &[u8]) -> bool {
+        response_matches(&self.0, response)
     }
-    // Compression is not valid in a query QNAME.
-    let end = read_name(msg, DNS_HEADER_LEN, false, |_| {})? + 4;
-    let question = msg.get(..end)?;
-    match u16_at(msg, 10) {
-        0 if end == msg.len() => Some(question),
-        1 if msg.get(end) == Some(&0) && be16(msg, end + 1) == Some(41) => {
-            let length = usize::from(be16(msg, end + 9)?);
-            let mut option = end + 11;
-            if option + length != msg.len() {
-                return None;
-            }
-            // An OPT pseudo-record carries code/length/value tuples.
-            while option < msg.len() {
-                option += 4 + usize::from(be16(msg, option + 2)?);
-            }
-            (option == msg.len()).then_some(question)
+}
+
+impl<'a> Query<'a> {
+    /// Validates one standard wire query.
+    pub fn parse(msg: &'a [u8]) -> Option<Self> {
+        if msg.len() < DNS_HEADER_LEN
+            || u16_at(msg, 2) & 0xf800 != 0
+            || u16_at(msg, 4) != 1
+            || u16_at(msg, 6) != 0
+            || u16_at(msg, 8) != 0
+        {
+            return None;
         }
-        _ => None,
+        // Compression is not valid in a query QNAME.
+        let end = read_name(msg, DNS_HEADER_LEN, false, |_| {})? + 4;
+        let question = msg.get(..end)?;
+        match u16_at(msg, 10) {
+            0 if end == msg.len() => Some(Self {
+                bytes: msg,
+                question,
+            }),
+            1 if msg.get(end) == Some(&0) && be16(msg, end + 1) == Some(41) => {
+                let length = usize::from(be16(msg, end + 9)?);
+                let mut option = end + 11;
+                if option + length != msg.len() {
+                    return None;
+                }
+                // An OPT pseudo-record carries code/length/value tuples.
+                while option < msg.len() {
+                    option += 4 + usize::from(be16(msg, option + 2)?);
+                }
+                (option == msg.len()).then_some(Self {
+                    bytes: msg,
+                    question,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn bytes(self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub fn to_owned_question(self) -> OwnedQuestion {
+        OwnedQuestion(self.question.into())
+    }
+
+    pub fn matches_response(self, response: &[u8]) -> bool {
+        response_matches(self.question, response)
+    }
+
+    pub(super) fn question_len(self) -> usize {
+        self.question.len()
+    }
+
+    pub fn id(self) -> u16 {
+        u16_at(self.bytes, 0)
+    }
+
+    pub fn name(self) -> (&'a [u8], u16, u16) {
+        let end = self.question.len() - 4;
+        (
+            &self.question[DNS_HEADER_LEN..end],
+            u16_at(self.question, end),
+            u16_at(self.question, end + 2),
+        )
+    }
+
+    pub fn udp_limit(self) -> usize {
+        let size = be16(self.bytes, self.question.len() + 3).unwrap_or(512);
+        usize::from(size).clamp(512, crate::wire::MAX_UDP_PAYLOAD)
+    }
+
+    pub fn to_owned(self) -> OwnedQuery {
+        OwnedQuery {
+            bytes: self.bytes.to_vec(),
+            question_len: self.question.len(),
+        }
+    }
+}
+
+impl OwnedQuery {
+    pub fn as_query(&self) -> Query<'_> {
+        Query {
+            bytes: &self.bytes,
+            question: &self.bytes[..self.question_len],
+        }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
 /// Checks that a structurally bounded response echoes one query's ID and question.
-pub fn response_matches(question: &[u8], response: &[u8]) -> bool {
+fn response_matches(question: &[u8], response: &[u8]) -> bool {
     if response.len() < question.len()
         || u16_at(response, 2) & 0xf800 != 0x8000
         || question[..2] != response[..2]
@@ -77,11 +161,12 @@ fn record_end(msg: &[u8], name_end: usize) -> Option<usize> {
 /// their minimum. The OPT pseudo-record has no TTL. In a negative response, the SOA record's
 /// TTL is lowered to its MINIMUM field (RFC 2308 section 5); without an SOA record, the
 /// response must not be cached.
-pub(super) fn record_ttls(question_len: usize, response: &mut [u8]) -> Option<(Vec<usize>, u32)> {
+pub(super) fn record_ttls(query: Query<'_>, response: &mut [u8]) -> Option<(Vec<usize>, u32)> {
+    let question_len = query.question.len();
     let answers = usize::from(u16_at(response, 6));
     let authority = answers + usize::from(u16_at(response, 8));
     let records = authority + usize::from(u16_at(response, 10));
-    let (name, qtype, qclass) = query_name(&response[..question_len]);
+    let (name, qtype, qclass) = query.name();
     let mut target = name.to_vec();
     let mut owner = Vec::new();
     let mut answered = false;
@@ -128,21 +213,6 @@ pub(super) fn record_ttls(question_len: usize, response: &mut [u8]) -> Option<(V
     (!offsets.is_empty() && (has_soa || answered)).then_some((offsets, min))
 }
 
-/// The name, type and class of a question that `question` returned.
-pub fn query_name(question: &[u8]) -> (&[u8], u16, u16) {
-    let end = question.len() - 4;
-    (
-        &question[DNS_HEADER_LEN..end],
-        u16_at(question, end),
-        u16_at(question, end + 2),
-    )
-}
-
-/// The largest UDP response that the sender of `query` accepts (RFC 6891 section 6.2.5).
-pub fn udp_limit(query: &[u8], question_len: usize) -> usize {
-    be16(query, question_len + 3).map_or(512, |size| usize::from(size).max(512))
-}
-
 pub struct Record {
     /// In wire form.
     pub name: Vec<u8>,
@@ -152,20 +222,28 @@ pub struct Record {
     pub data: Vec<u8>,
 }
 
-/// A response to the query whose question is `question`, copying RD and setting RA.
-pub fn response(question: &[u8], rcode: u8, answers: &[Record]) -> Vec<u8> {
-    let name = &question[DNS_HEADER_LEN..question.len() - 4];
+/// Copy RD, set RA, and return only the question with TC if the answers do not fit.
+pub fn response(query: Query<'_>, rcode: u8, answers: &[Record], limit: usize) -> Vec<u8> {
+    let question = query.question;
+    let (name, _, _) = query.name();
     let mut out = question.to_vec();
     out[2] = 0x80 | (question[2] & 0x01);
     out[3] = 0x80 | rcode;
     out[6..8].copy_from_slice(&(answers.len() as u16).to_be_bytes());
     out[8..12].fill(0);
     for record in answers {
-        if record.name.eq_ignore_ascii_case(name) {
-            out.extend_from_slice(&[0xc0, DNS_HEADER_LEN as u8]);
+        let owner = if record.name.eq_ignore_ascii_case(name) {
+            &[0xc0, DNS_HEADER_LEN as u8][..]
         } else {
-            out.extend_from_slice(&record.name);
+            &record.name
+        };
+        if out.len() + owner.len() + 10 + record.data.len() > limit.min(u16::MAX as usize) {
+            out.truncate(question.len());
+            out[2] |= 0x02;
+            out[6..8].fill(0);
+            break;
         }
+        out.extend_from_slice(owner);
         out.extend_from_slice(&record.kind.to_be_bytes());
         out.extend_from_slice(&record.class.to_be_bytes());
         out.extend_from_slice(&record.ttl.to_be_bytes());
@@ -192,7 +270,7 @@ pub fn presentation(mut name: &[u8]) -> String {
                     out.push(char::from(byte));
                 }
                 0x21..=0x7e => out.push(char::from(byte)),
-                _ => out.push_str(&format!("\\{byte:03}")),
+                _ => write!(out, "\\{byte:03}").unwrap(),
             }
         }
         out.push('.');
@@ -293,14 +371,14 @@ fn u16_at(msg: &[u8], pos: usize) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::question;
+    use super::Query;
 
     fn query(msg: &[u8]) -> bool {
-        question(msg).is_some()
+        Query::parse(msg).is_some()
     }
 
     fn response_matches(query: &[u8], response: &[u8]) -> bool {
-        super::response_matches(question(query).unwrap(), response)
+        Query::parse(query).unwrap().matches_response(response)
     }
 
     fn basic_query() -> Vec<u8> {
@@ -319,6 +397,25 @@ mod tests {
         // Owner name points to the uncompressed question name at offset 12.
         msg.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
         msg
+    }
+
+    #[test]
+    fn response_matching_keeps_only_the_validated_question() {
+        let mut bytes = basic_query();
+        let reply = answer(&bytes);
+        let len = bytes.len();
+        bytes[11] = 1;
+        bytes.extend_from_slice(&[0, 0, 41, 4, 0, 0, 0, 0, 0, 0, 0]);
+        let query = Query::parse(&bytes).unwrap();
+        let question = query.to_owned_question();
+        assert_eq!(question.0.len(), len);
+        for end in 0..len {
+            assert!(Query::parse(&bytes[..end]).is_none());
+            assert!(!query.matches_response(&reply[..end]));
+            assert!(!question.matches_response(&reply[..end]));
+        }
+        assert!(query.matches_response(&reply));
+        assert!(question.matches_response(&reply));
     }
 
     #[test]
@@ -446,10 +543,26 @@ mod tests {
     }
 
     #[test]
+    fn edns_size_fits_in_a_udp_datagram() {
+        for (size, limit) in [
+            (0u16, 512),
+            (1232, 1232),
+            (u16::MAX, crate::wire::MAX_UDP_PAYLOAD),
+        ] {
+            let mut bytes = basic_query();
+            bytes[11] = 1;
+            bytes.extend_from_slice(&[0, 0, 41]);
+            bytes.extend_from_slice(&size.to_be_bytes());
+            bytes.extend_from_slice(&[0; 6]);
+            assert_eq!(Query::parse(&bytes).unwrap().udp_limit(), limit);
+        }
+    }
+
+    #[test]
     fn local_responses_compress_the_question_name_and_honor_edns_size() {
-        let query = basic_query();
-        let question = super::question(&query).unwrap();
-        let (name, kind, class) = super::query_name(question);
+        let bytes = basic_query();
+        let query = Query::parse(&bytes).unwrap();
+        let (name, kind, class) = query.name();
         let record = super::Record {
             name: name.to_vec(),
             kind,
@@ -457,9 +570,19 @@ mod tests {
             ttl: 7,
             data: vec![192, 0, 2, 1],
         };
-        let response = super::response(question, 0, &[record]);
-        assert!(response_matches(&query, &response));
-        assert_eq!(response[question.len()..question.len() + 2], [0xc0, 12]);
-        assert_eq!(super::udp_limit(&query, question.len()), 512);
+        let answers = [record];
+        let limit = query.question_len() + 16;
+        let truncated = super::response(query, 0, &answers, limit - 1);
+        assert!(query.matches_response(&truncated));
+        assert_eq!(truncated[2] & 2, 2);
+        assert_eq!(&truncated[6..8], &[0, 0]);
+        let response = super::response(query, 0, &answers, limit);
+        assert_eq!(response.len(), limit);
+        assert!(query.matches_response(&response));
+        assert_eq!(
+            response[query.question_len()..query.question_len() + 2],
+            [0xc0, 12]
+        );
+        assert_eq!(query.udp_limit(), 512);
     }
 }

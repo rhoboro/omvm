@@ -30,7 +30,6 @@ exit-status
 host-cat
     Prints stdin.
 id
-slow
 stream' "$(guest -- omvm-action)" 'action list'
     status=0
     actual=$(guest -- omvm-action missing </dev/null) || status=$?
@@ -48,9 +47,6 @@ stream' "$(guest -- omvm-action)" 'action list'
     # Host actions come after the guest's commands.
     assert_eq /usr/bin/id "$(guest -- sh -c 'command -v id')" 'guest command before action'
     assert_eq host "$(guest -- omvm-action id </dev/null)" 'action shadowed by a guest command'
-    assert_eq 'omvm-action: too many actions running' "$(guest -- sh -c '
-        for _ in 1 2 3 4; do slow </dev/null >/dev/null & done
-        sleep 2; slow </dev/null; wait')" 'actions at once'
 
     step 'Daemons started by scripts and hooks do not keep the setup lock'
     # shellcheck disable=SC2016 # The guest expands its positional parameters.

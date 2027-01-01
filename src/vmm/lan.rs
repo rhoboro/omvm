@@ -24,7 +24,7 @@ const RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Attaches a NIC for each of the VM's networks and starts forwarding. Returns the
 /// variables that tell `/omvm-init` the NICs and names.
-pub fn start(ctx: &Context, vm: &Vm) -> Result<Variables> {
+pub fn start(ctx: &mut Context, vm: &Vm) -> Result<Variables> {
     let networks = network::load(vm.state())?;
     let mut ports = vec![];
     let mut ifaces = String::new();

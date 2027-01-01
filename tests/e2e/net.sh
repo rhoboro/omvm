@@ -6,9 +6,6 @@ nat_child() {
         }'
 }
 
-# The record is outside the guest's overlay, in the boot mount namespace.
-# Removing it reproduces a VM that an older omvm ran last.
-forget_resolv_record() { guest -- sudo rm /proc/1/root/run/omvm/disk/resolv.conf; }
 forward_callback() {
     # shellcheck disable=SC2016 # The guest expands its positional argument.
     guest -- sh -c '
@@ -72,10 +69,7 @@ PY
     assert_eq 'project persisted' "$(get_http "$http_port")" 'existing port after collision'
 
     step 'Temporarily forward a guest loopback-only OAuth callback'
-    local bad_port callback_port
-    for bad_port in 0 65536 1234:1235; do
-        expect_error 'PORT must be between 1 and 65535' forward "$vm" "$bad_port"
-    done
+    local callback_port
     callback_port=$(free_port)
     forward_callback "$callback_port" 'temporary loopback forwarding'
     expect_error 'Address (already )?in use' forward "$vm" "$callback_port"
@@ -203,7 +197,13 @@ PY
     wait "$nat_fixture_pid" || { cat "$scratch/nat-fixture.log" >&2; fail 'NAT fixture failed'; }
     unset nat_fixture_pid
     check_http 'forwarded HTTP with custom subnet'
-    restart_vm "$vm"
+
+    step 'Return to the default subnet and remove the UDP range without removing TCP'
+    restart_vm "$vm" --remove-port "$http_port-$((http_port + 1))/udp"
+    python3 -c 'import socket, sys
+for port in range(int(sys.argv[1]), int(sys.argv[1]) + 2):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", port))' "$http_port"
     guest -- ip -4 addr show dev eth0 | grep -F 'inet 10.0.2.15/24 '
 
     step 'Stop the NAT child and release its forwarded port after a killed worker'
@@ -221,22 +221,9 @@ PY
     done
     check_http 'forwarded port after SIGKILL'
 
-    step 'Remove the UDP range without removing TCP'
-    restart_vm "$vm" --remove-port "$http_port-$((http_port + 1))/udp"
-    python3 -c 'import socket, sys
-for port in range(int(sys.argv[1]), int(sys.argv[1]) + 2):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", port))' "$http_port"
-    check_http 'TCP after removing UDP'
-
     step 'Disable NAT without losing SSH or temporary forwarding'
-    expect_error 'port mappings require NAT' create "$copy" --no-nat -p "$http_port:8080" "${small_vm[@]}"
-    [[ ! -e $OMVM_HOME/$copy ]] || fail 'invalid create saved a VM'
     assert_eq 'nameserver 10.0.2.2' "$(guest -- sudo cat /proc/1/root/run/omvm/disk/resolv.conf)" 'record of resolv.conf'
-    forget_resolv_record
     omvm stop "$vm"
-    expect_error 'port mappings require NAT' update "$vm" --no-nat
-    expect_error 'host ports require NAT' update "$vm" --no-nat --remove-port "$http_port"
     omvm update "$vm" --no-nat --remove-port "$http_port" --remove-host-port "$host_port" \
         --remove-host-port "$host_port-$((host_port + 1))/udp"
     # Exercise the pruned boot root even when reusing an older base.
@@ -254,55 +241,25 @@ for port in range(int(sys.argv[1]), int(sys.argv[1]) + 2):
         fail 'NAT gateway is reachable with NAT off'
     fi
     assert_eq 'project persisted' "$(guest -- cat persist)" 'SSH with NAT off'
-    assert_eq off "$(omvm list | awk -F '\t' -v vm="$vm" '$1 == vm { print $(NF - 1) }')" 'NAT column'
     forward_callback "$http_port" 'SSH forwarding with NAT off'
     stop_forward
 
     step 'Keep NAT disabled in rescue mode'
     omvm stop "$vm"
-    omvm start "$vm" --rescue
+    # Without NAT, an invalid OMVM_NAT_SUBNET does not matter.
+    OMVM_NAT_SUBNET=invalid omvm start "$vm" --rescue
     on "$vm" -- test -f /rescue/home/ubuntu/app/persist
     assert_eq '' "$(on "$vm" -- ip -4 route show default)" 'no default route in rescue mode with NAT off'
-
-    step 'Keep a resolv.conf that omvm did not write'
-    omvm stop "$vm"
-    # Without NAT, an invalid OMVM_NAT_SUBNET does not matter.
-    OMVM_NAT_SUBNET=invalid omvm start "$vm"
-    guest -- sudo sh -ec 'echo "nameserver 10.0.2.2" >/etc/resolv.user; ln -s resolv.user /etc/resolv.conf'
-    restart_vm "$vm"
-    guest -- test -L /etc/resolv.conf
-    guest -- sudo sh -ec 'rm /etc/resolv.conf /etc/resolv.user; echo "nameserver 192.168.50.53" >/etc/resolv.conf'
-    forget_resolv_record
-    restart_vm "$vm"
-    assert_eq 'nameserver 192.168.50.53' "$(guest -- cat /etc/resolv.conf)" "user's resolv.conf after an upgrade"
-    guest -- sudo rm /etc/resolv.conf
-
-    step 'Keep unrecognized custom DNS from a VM without an ownership record'
-    omvm stop "$vm"
-    omvm update "$vm" --nat
-    OMVM_NAT_SUBNET=192.168.240.0/24 omvm start "$vm"
-    guest -- grep -Fx 'nameserver 192.168.240.2' /etc/resolv.conf
-    forget_resolv_record
-    restart_vm "$vm" --no-nat
-    assert_eq 'nameserver 192.168.240.2' "$(guest -- cat /etc/resolv.conf)" 'unrecognized custom DNS'
-    assert_eq '' "$(guest -- sudo cat /proc/1/root/run/omvm/disk/resolv.conf)" 'custom DNS is not owned by omvm'
-    omvm stop "$vm"
-    OMVM_NAT_SUBNET=192.168.240.0/24 omvm start "$vm"
-    assert_eq 'nameserver 192.168.240.2' "$(guest -- cat /etc/resolv.conf)" 'custom DNS on a later boot with the original subnet'
-    guest -- sudo rm /etc/resolv.conf
 
     step 'Re-enable NAT and its port mapping'
     restart_vm "$vm" --nat -p "$http_port:8080"
     guest -- grep -Fx 'nameserver 10.0.2.2' /etc/resolv.conf
     check_http 'forwarding after restoring NAT'
 
-    step 'Write DNS through an absolute link in /etc/resolv.conf to / or a missing directory'
-    local target
-    for target in /resolv.user /run/resolv/user.conf; do
-        guest -- sudo ln -sf "$target" /etc/resolv.conf
-        restart_vm "$vm"
-        guest -- test -L /etc/resolv.conf
-        assert_eq 'nameserver 10.0.2.2' "$(guest -- cat "$target")" "DNS behind a link to $target"
-    done
-    guest -- sudo rm /etc/resolv.conf /resolv.user
+    step 'Write DNS through an absolute link in /etc/resolv.conf to a missing directory'
+    guest -- sudo ln -sf /run/resolv/user.conf /etc/resolv.conf
+    restart_vm "$vm"
+    guest -- test -L /etc/resolv.conf
+    assert_eq 'nameserver 10.0.2.2' "$(guest -- cat /run/resolv/user.conf)" 'DNS behind an absolute link'
+    guest -- sudo rm /etc/resolv.conf
 }

@@ -1,38 +1,37 @@
-//! A VM's directory: creation, its files and sockets, and whether its worker runs.
+//! A VM's directory: its files and sockets, its locks, and whether its worker runs.
+mod create;
+pub use create::{Base, NewVm};
+
 use crate::{
-    Result, VERSION, atomic_dir, base,
+    Result, VERSION,
     config::Config,
-    disk::{self, Disk, check_command},
+    disk::{self, Disk},
     err, file,
-    lock::{self, LifecycleGuard, StateGuard},
-    name, parallel,
+    lock::{self, LifecycleGuard},
+    name,
 };
-use std::fs::{self, File, TryLockError};
+use std::error::Error;
+use std::fs::{self, File, Permissions, TryLockError};
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::ops::Deref;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 pub const CONFIG: &str = "config";
 pub const GUEST_CONFIG: &str = "guest-config";
 pub const CLIENT_KEY: &str = "id_ed25519";
+/// The public half of CLIENT_KEY, in GUEST_CONFIG.
+pub const AUTHORIZED_KEY: &str = "key.pub";
+/// The guest's sshd key, in GUEST_CONFIG with its public half.
+pub const HOST_KEY: &str = "ssh_host_ed25519_key";
+const KNOWN_HOSTS: &str = "known_hosts";
 pub const PROVISIONED: &str = "provisioned";
 /// How long to let a `locked` probe finish before trying its lock again.
 const PROBE_INTERVAL: Duration = Duration::from_millis(1);
 /// How long a VM may take to start, until its sshd answers.
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
-/// macOS limits a Unix socket path to 103 bytes plus the terminating NUL.
-const MAX_SOCKET_PATH: usize = 103;
-
-/// Where a new VM's root comes from.
-pub enum Base {
-    /// The base directory (see `base`) with an empty overlay of this size in GiB.
-    Fresh(PathBuf, u32),
-    /// A saved image directory (see `image`) and an optional overlay size override.
-    Image(PathBuf, Option<u32>),
-}
 
 pub fn state_path(home: &Path) -> PathBuf {
     std::env::var_os("OMVM_HOME")
@@ -55,22 +54,27 @@ pub fn state_dir(home: &Path) -> Result<PathBuf> {
 }
 
 /// Whether `dir` is a VM's, even if its configuration is missing or unreadable.
-fn is_vm(dir: &Path) -> bool {
-    dir.join(CONFIG).exists() || dir.join(GUEST_CONFIG).exists()
+fn is_vm(dir: &Path) -> Result<bool> {
+    let exists = |entry| dir.join(entry).try_exists();
+    match exists(CONFIG).and_then(|found| Ok(found || exists(GUEST_CONFIG)?)) {
+        // `dir` is a file.
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => Ok(false),
+        result => result.map_err(|e| err(format!("look for a VM in {}: {e}", dir.display()))),
+    }
 }
 
+/// Includes directories that cannot be read, so that one does not hide the other VMs.
+/// Using such a VM reports the error.
 pub fn names(state: &Path) -> Result<Vec<String>> {
-    name::list(state, is_vm)
+    name::list(state, |dir| is_vm(dir).unwrap_or(true))
 }
 
 /// Saved VMs by name.
-pub fn list(state: &Path) -> Result<Vec<Vm>> {
+pub fn list(state: &Path) -> Result<impl Iterator<Item = Vm>> {
     // name::list keeps only valid names.
-    let vm = |name| Vm {
-        state: state.to_owned(),
-        name,
-    };
-    Ok(names(state)?.into_iter().map(vm).collect())
+    Ok(names(state)?.into_iter().map(|name| Vm {
+        dir: state.join(name),
+    }))
 }
 
 /// What a worker records in its lease: its PID, then the omvm release it runs.
@@ -80,25 +84,30 @@ pub fn lease_text(pid: u32) -> String {
 }
 
 /// The VM `name` in the state directory `state`. Its directory is `state/name`.
+#[derive(Clone)]
 pub struct Vm {
-    state: PathBuf,
-    /// Valid (see `name::check`), so it is a single path component.
-    name: String,
+    /// Always constructed by joining a validated ASCII name to the state directory.
+    dir: PathBuf,
 }
 
-/// A VM that does not exist yet. `create` makes its directory.
-pub struct NewVm {
+/// A VM whose lifecycle lock is held. Functions that need the lock take a reference.
+pub struct LockedVm {
     vm: Vm,
+    lock: LifecycleGuard,
 }
+
+/// A VM that stays stopped, since starting it takes a `LockedVm`. It therefore dereferences
+/// only to `Vm`.
+pub struct StoppedVm(LockedVm);
 
 /// The exclusive lease held by the launcher before the worker inherits it.
 pub struct WorkerLease(File);
 
 impl WorkerLease {
-    pub fn prepare_worker_fd(&self) -> io::Result<RawFd> {
+    pub fn into_worker_fd(self) -> io::Result<OwnedFd> {
         // The previous worker's PID must not be mistaken for the new one's.
         self.0.set_len(0)?;
-        Ok(self.0.as_raw_fd())
+        Ok(self.0.into())
     }
 
     #[cfg(test)]
@@ -112,17 +121,24 @@ impl Vm {
     fn named(state: &Path, name: &str) -> Result<Self> {
         name::check("VM", name)?;
         Ok(Self {
-            state: state.to_owned(),
-            name: name.to_owned(),
+            dir: state.join(name),
         })
     }
 
     pub fn load(state: &Path, name: &str) -> Result<Self> {
         let vm = Self::named(state, name)?;
-        if !is_vm(&vm.dir()) {
-            return Err(err(format!("VM {name} not found; see omvm list")));
+        if !is_vm(vm.dir())? {
+            return Err(not_found(name));
         }
         Ok(vm)
+    }
+
+    /// Waits for the lifecycle lock. The VM may have been deleted or replaced meanwhile.
+    pub fn lock(self) -> Result<LockedVm> {
+        Ok(LockedVm {
+            lock: lock::lifecycle(self.state(), self.name())?,
+            vm: self,
+        })
     }
 
     /// The VM whose directory is `dir`, as `omvm __worker` receives it.
@@ -134,15 +150,18 @@ impl Vm {
     }
 
     pub fn state(&self) -> &Path {
-        &self.state
+        self.dir.parent().expect("VM directory has a parent")
     }
 
     pub fn name(&self) -> &str {
-        &self.name
+        self.dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("validated VM name")
     }
 
-    pub fn dir(&self) -> PathBuf {
-        self.state.join(&self.name)
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Read only where needed, so a VM with a broken configuration can still be deleted.
@@ -151,10 +170,6 @@ impl Vm {
             .map_err(Into::into)
             .and_then(|text| Config::parse(&text))
             .map_err(|e| err(format!("read configuration of VM {}: {e}", self.name())))
-    }
-
-    pub fn save(&self, config: &Config) -> Result<()> {
-        save_config(&self.dir(), config)
     }
 
     pub fn provisioned(&self) -> PathBuf {
@@ -167,6 +182,10 @@ impl Vm {
 
     pub fn client_key(&self) -> PathBuf {
         self.dir().join(CLIENT_KEY)
+    }
+
+    pub fn known_hosts(&self) -> PathBuf {
+        self.dir().join(KNOWN_HOSTS)
     }
 
     pub fn guest_config(&self) -> PathBuf {
@@ -241,20 +260,6 @@ impl Vm {
         self.dir().join("lease")
     }
 
-    /// The VM's lease, or None while a worker holds it.
-    pub fn lease(&self, _guard: &LifecycleGuard) -> io::Result<Option<WorkerLease>> {
-        let file = lock::open(&self.lease_path())?;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Some(WorkerLease(file))),
-                Err(TryLockError::WouldBlock) if lock::held(&file)? => return Ok(None),
-                // Only a probe was in the way.
-                Err(TryLockError::WouldBlock) => std::thread::sleep(PROBE_INTERVAL),
-                Err(TryLockError::Error(e)) => return Err(e),
-            }
-        }
-    }
-
     pub fn worker_pid(&self) -> Result<libc::pid_t> {
         let lease = self.lease_path();
         // kill(2) gives 0 and negative PIDs a different meaning.
@@ -279,10 +284,10 @@ impl Vm {
     /// The host key never changes, so the generated ssh_config can pin it. `dir` is the
     /// VM's staging directory.
     pub fn write_known_hosts(&self, dir: &Path) -> Result<()> {
-        let key = dir.join(GUEST_CONFIG).join("ssh_host_ed25519_key.pub");
+        let key = dir.join(GUEST_CONFIG).join(HOST_KEY).with_extension("pub");
         let key = fs::read_to_string(key)?;
         fs::write(
-            dir.join("known_hosts"),
+            dir.join(KNOWN_HOSTS),
             format!("{} {}\n", self.ssh_alias(), key.trim()),
         )
         .map_err(Into::into)
@@ -297,120 +302,105 @@ impl Vm {
         Ok(lock::held(&self.open_dir()?)?)
     }
 
-    /// Whether `dir` is still this VM's, not that of a deleted VM with the same name.
-    pub fn is_dir(&self, dir: &File) -> Result<bool> {
-        Ok(file::same(&dir.metadata()?, &fs::metadata(self.dir())?))
+    /// Locks the VM whose open directory is `dir`. None if it was deleted, even if there
+    /// is a new VM with the same name.
+    pub fn lock_same(self, dir: &File) -> Result<Option<LockedVm>> {
+        let vm = self.lock()?;
+        let current = file::if_exists(fs::metadata(vm.dir()))?;
+        let opened = dir.metadata()?;
+        Ok(current
+            .is_some_and(|current| file::same(&opened, &current))
+            .then_some(vm))
     }
 }
 
-impl NewVm {
-    /// The new VM `name`, checked before any slow preparation. Keep holding the
-    /// lifecycle lock until `create`.
-    pub fn new(state: &Path, name: &str, _guard: &LifecycleGuard) -> Result<Self> {
-        let vm = Vm::named(state, name)?;
-        if vm.dir().exists() {
-            return Err(err(format!("VM {name} already exists")));
-        }
-        if vm
-            .sockets()
-            .iter()
-            .any(|path| path.as_os_str().len() > MAX_SOCKET_PATH)
-        {
-            return Err(err(
-                "VM path is too long for its sockets; use a shorter name or OMVM_HOME",
-            ));
-        }
-        Ok(Self { vm })
-    }
+pub fn not_found(name: &str) -> Box<dyn Error + Send + Sync> {
+    err(format!("VM {name} not found; see omvm list"))
+}
 
-    pub fn create(
-        self,
-        config: &Config,
-        storage_gib: u32,
-        base: Base,
-        _guard: &LifecycleGuard,
-        shared: &StateGuard,
-    ) -> Result<Vm> {
-        eprintln!("{}: preparing guest disks", self.vm.name());
-        self.publish(shared, |vm, dir| {
-            prepare(vm, dir, config, storage_gib, &base, shared)
-        })
-    }
+impl Deref for LockedVm {
+    type Target = Vm;
 
-    /// Makes the VM's directory from the staging directory that `fill` fills.
-    pub fn publish(
-        self,
-        shared: &StateGuard,
-        fill: impl FnOnce(&Vm, &Path) -> Result<()>,
-    ) -> Result<Vm> {
-        let vm = self.vm;
-        atomic_dir::publish(&vm.dir(), shared, |dir| fill(&vm, dir))?;
-        Ok(vm)
+    fn deref(&self) -> &Vm {
+        &self.vm
     }
 }
 
-/// Fills the staging directory before it becomes `vm.dir()`.
-fn prepare(
-    vm: &Vm,
-    dir: &Path,
-    config: &Config,
-    storage_gib: u32,
-    base: &Base,
-    shared: &StateGuard,
-) -> Result<()> {
-    let state = vm.state();
-    let cfg = dir.join(GUEST_CONFIG);
-    fs::DirBuilder::new().mode(0o700).create(&cfg)?;
-    let client_key = dir.join(CLIENT_KEY);
-    let host_key_path = cfg.join("ssh_host_ed25519_key");
-    let keygen = |key: &Path| {
-        check_command(
-            Command::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-                .arg(key),
-        )
-    };
-    // Independent processes: running them together takes about a third of the time.
-    let prepare = |first: Job, second: Job| {
-        run_parallel(&[
-            // omvm logs in with its own key so the host agent only signs for guest processes.
-            &|| keygen(&client_key),
-            &|| keygen(&host_key_path),
-            &|| Disk::Storage.create_from_template(state, dir, storage_gib, shared),
-            first,
-            second,
-        ])
-    };
-    match base {
-        Base::Fresh(path, size) => prepare(
-            &|| Disk::Overlay.create_from_template(state, dir, *size, shared),
-            &|| base::copy(path, dir),
-        ),
-        Base::Image(image, size) => prepare(&|| base::copy(image, dir), &|| {
-            copy_overlay(image, dir)?;
-            if let Some(size) = size {
-                Disk::Overlay.resize_unpublished(dir, *size)?;
+impl LockedVm {
+    pub fn load(state: &Path, name: &str) -> Result<Self> {
+        Self::find(state, name)?.ok_or_else(|| not_found(name))
+    }
+
+    /// Looks after locking. None if there is no such VM.
+    pub fn find(state: &Path, name: &str) -> Result<Option<Self>> {
+        let vm = Vm::named(state, name)?.lock()?;
+        Ok(is_vm(vm.dir())?.then_some(vm))
+    }
+
+    /// `find` for deletion with `-f`: a VM directory that still cannot be read after
+    /// restoring its permissions counts as a VM.
+    pub fn find_forced(state: &Path, name: &str) -> Result<Option<Self>> {
+        let vm = Vm::named(state, name)?.lock()?;
+        let found = is_vm(vm.dir()).or_else(|_| {
+            // The lease in it tells whether a worker runs.
+            fs::set_permissions(vm.dir(), Permissions::from_mode(0o700))?;
+            is_vm(vm.dir())
+        });
+        Ok(found.unwrap_or(true).then_some(vm))
+    }
+
+    pub fn unlock(self) -> Vm {
+        self.vm
+    }
+
+    pub fn into_stopped(self) -> Result<StoppedVm> {
+        if self.running()? {
+            return Err(err("VM is running; stop it first"));
+        }
+        Ok(StoppedVm(self))
+    }
+
+    /// The VM's lease, or None while a worker holds it.
+    pub fn lease(&self) -> io::Result<Option<WorkerLease>> {
+        let file = lock::open(&self.lease_path())?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(WorkerLease(file))),
+                Err(TryLockError::WouldBlock) if lock::held(&file)? => return Ok(None),
+                // Only a probe was in the way.
+                Err(TryLockError::WouldBlock) => std::thread::sleep(PROBE_INTERVAL),
+                Err(TryLockError::Error(e)) => return Err(e),
             }
-            Ok(())
-        }),
-    }?;
-    fs::rename(client_key.with_extension("pub"), cfg.join("key.pub"))?;
-    vm.write_known_hosts(dir)?;
-    save_config(dir, config)
+        }
+    }
+}
+
+impl Deref for StoppedVm {
+    type Target = Vm;
+
+    fn deref(&self) -> &Vm {
+        &self.0
+    }
+}
+
+impl StoppedVm {
+    pub fn into_locked(self) -> LockedVm {
+        self.0
+    }
+
+    pub fn save(&self, config: &Config) -> Result<()> {
+        save_config(self.dir(), config)
+    }
+
+    /// Replaces `disk` with a resized copy; returns false at the same size. Syncing the
+    /// directory after a successful rename is the caller's responsibility.
+    pub fn resize(&self, disk: Disk, size_gib: u32) -> Result<bool> {
+        disk.resize(&self.0.lock, size_gib)
+    }
 }
 
 fn save_config(dir: &Path, config: &Config) -> Result<()> {
     Ok(file::save(&dir.join(CONFIG), &config.text())?)
-}
-
-type Job<'a> = &'a (dyn Fn() -> Result<()> + Sync);
-
-/// Runs `jobs` on their own threads and returns the first error.
-fn run_parallel(jobs: &[Job]) -> Result<()> {
-    parallel::map(jobs, jobs.len(), |job| job().map_err(|e| e.to_string()))
-        .into_iter()
-        .collect::<std::result::Result<_, _>>()
-        .map_err(err)
 }
 
 /// Copy the overlay and the provisioning marker.
@@ -428,6 +418,7 @@ pub fn copy_overlay(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 pub fn scratch(name: &str) -> Vm {
     let state = crate::scratch(name);
+    fs::create_dir(state.join(lock::DIR)).unwrap();
     fs::create_dir(state.join("vm")).unwrap();
     fs::write(state.join("vm").join(CONFIG), "").unwrap();
     Vm::load(&state, "vm").unwrap()
@@ -439,14 +430,12 @@ mod tests {
 
     #[test]
     fn probes_do_not_look_like_a_worker() {
-        let vm = scratch("lease");
-        fs::create_dir_all(vm.state().join(crate::lock::DIR)).unwrap();
-        let guard = crate::lock::lifecycle(vm.state(), vm.name()).unwrap();
+        let vm = scratch("lease").lock().unwrap();
         assert!(!vm.running().unwrap());
         assert!(!vm.lease_path().exists());
         // Closing is not enough to unlock: a process that another test is spawning
         // may briefly share the descriptor.
-        vm.lease(&guard).unwrap().unwrap().unlock().unwrap();
+        vm.lease().unwrap().unwrap().unlock().unwrap();
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| (0..2000).for_each(|_| assert!(!vm.running().unwrap())));
@@ -456,16 +445,27 @@ mod tests {
         let probe = File::open(vm.lease_path()).unwrap();
         probe.try_lock_shared().unwrap();
         std::thread::scope(|scope| {
-            let lease = scope.spawn(|| vm.lease(&guard).unwrap());
+            let lease = scope.spawn(|| vm.lease().unwrap());
             std::thread::sleep(Duration::from_millis(20));
             probe.unlock().unwrap();
             let lease = lease.join().unwrap().unwrap();
             assert!(vm.running().unwrap());
-            assert!(vm.lease(&guard).unwrap().is_none());
+            assert!(vm.lease().unwrap().is_none());
             lease.unlock().unwrap();
         });
         assert!(!vm.running().unwrap());
         fs::remove_dir_all(vm.state()).unwrap();
+    }
+
+    #[test]
+    fn a_running_vm_is_not_a_stopped_one() {
+        let vm = scratch("stopped").lock().unwrap();
+        let state = vm.state().to_owned();
+        let vm = vm.into_stopped().unwrap().into_locked();
+        let lease = vm.lease().unwrap().unwrap();
+        assert!(vm.into_stopped().is_err());
+        drop(lease);
+        fs::remove_dir_all(state).unwrap();
     }
 
     #[test]
@@ -488,7 +488,7 @@ mod tests {
     fn a_vm_is_found_only_by_a_valid_name_in_its_state_directory() {
         let vm = scratch("load");
         let state = vm.state();
-        let loaded = Vm::load_dir(&vm.dir()).unwrap();
+        let loaded = Vm::load_dir(vm.dir()).unwrap();
         assert_eq!((loaded.state(), loaded.name()), (state, "vm"));
         for dir in [Path::new("/"), &state.join("other")] {
             assert!(Vm::load_dir(dir).is_err(), "{}", dir.display());
@@ -499,26 +499,21 @@ mod tests {
         fs::write(invalid.join(CONFIG), "").unwrap();
         let e = Vm::load_dir(&invalid).err().unwrap();
         assert!(e.to_string().starts_with("invalid VM name"), "{e}");
-        fs::create_dir(state.join(lock::DIR)).unwrap();
-        let guard = lock::lifecycle(state, "vm").unwrap();
-        let e = NewVm::new(state, "vm", &guard).err().unwrap();
-        assert_eq!(e.to_string(), "VM vm already exists");
-        assert!(NewVm::new(state, "../vm", &guard).is_err());
-        let other = lock::lifecycle(state, "other").unwrap();
-        assert!(NewVm::new(state, "other", &other).is_ok());
         fs::remove_dir_all(state).unwrap();
     }
 
     #[test]
-    fn a_recreated_vm_is_not_the_opened_one() {
+    fn a_deleted_or_recreated_vm_is_not_the_opened_one() {
         let vm = scratch("identity");
         let dir = vm.open_dir().unwrap();
-        assert!(vm.is_dir(&dir).unwrap());
+        let same = || vm.clone().lock_same(&dir).unwrap().is_some();
+        assert!(same());
         dir.lock().unwrap();
         assert!(vm.provisioning().unwrap());
-        atomic_dir::remove(&vm.dir()).unwrap();
+        crate::atomic_dir::remove(vm.dir()).unwrap();
+        assert!(!same());
         fs::create_dir(vm.dir()).unwrap();
-        assert!(!vm.is_dir(&dir).unwrap());
+        assert!(!same());
         assert!(!vm.provisioning().unwrap());
         fs::remove_dir_all(vm.state()).unwrap();
     }

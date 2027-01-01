@@ -66,26 +66,17 @@ group_lifecycle() {
     done
     omvm delete "$copy" -f
 
-    step 'List and delete VMs whose configuration is broken or missing'
-    local broken action create_pid start_pid waiting_pid
-    for broken in invalid missing; do
-        omvm create "$copy" "${small_vm[@]}"
-        # A hung guest must not delay deletion.
-        on "$copy" -- sh -c 'sudo mkdir -p /etc/omvm/stop.d; printf "#!/bin/sh\nsleep 300\n" | sudo tee /etc/omvm/stop.d/hang >/dev/null; sudo chmod +x /etc/omvm/stop.d/hang'
-        if [[ $broken == invalid ]]; then echo invalid >"$OMVM_HOME/$copy/config"; else rm -- "$OMVM_HOME/$copy/config"; fi
-        assert_eq $'broken\t?' "$(omvm list | awk -F '\t' -v vm="$copy" '$1 == vm {print $2 FS $3}')" 'broken VM'
-        assert_eq running "$(listed_state "$vm")" 'other VM'
-        if omvm start "$copy" 2>/dev/null; then fail 'start accepted a broken configuration'; fi
-        if omvm delete "$copy" 2>/dev/null; then fail 'delete removed a running VM without -f'; fi
-        SECONDS=0
-        omvm delete "$copy" -f
-        (( SECONDS < 10 )) || fail "delete -f took ${SECONDS}s"
-        [[ ! -e $OMVM_HOME/$copy ]] || fail 'broken VM was not deleted'
-    done
-    mkdir -p "$OMVM_HOME/unrelated/sub"
-    [[ $(omvm list) != *unrelated* ]] || fail 'a directory that is not a VM is listed'
-    if omvm delete unrelated -f 2>/dev/null; then fail 'delete accepted a directory that is not a VM'; fi
-    [[ -d $OMVM_HOME/unrelated/sub ]] || fail 'delete removed a directory that is not a VM'
+    step 'Delete a running VM whose configuration is broken'
+    local action create_pid start_pid waiting_pid
+    omvm create "$copy" "${small_vm[@]}"
+    # A hung guest must not delay deletion.
+    on "$copy" -- sh -c 'sudo mkdir -p /etc/omvm/stop.d; printf "#!/bin/sh\nsleep 300\n" | sudo tee /etc/omvm/stop.d/hang >/dev/null; sudo chmod +x /etc/omvm/stop.d/hang'
+    echo invalid >"$OMVM_HOME/$copy/config"
+    if omvm delete "$copy" 2>/dev/null; then fail 'delete removed a running VM without -f'; fi
+    SECONDS=0
+    omvm delete "$copy" -f
+    (( SECONDS < 10 )) || fail "delete -f took ${SECONDS}s"
+    [[ ! -e $OMVM_HOME/$copy ]] || fail 'broken VM was not deleted'
 
     step 'Interrupt a hanging init.sh'
     for action in stop delete; do

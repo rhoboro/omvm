@@ -7,8 +7,8 @@ use super::{A, AAAA, IN};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,12 +17,13 @@ const STREAM_IDLE: Duration = Duration::from_secs(20);
 // Other local processes can reach the server too, so it serves only as many queries and
 // streams at once as the NAT sends.
 const MAX_THREADS: usize = super::MAX_DNS_UDP_FDS + crate::DNS_TCP_FLOWS;
-/// The server's sockets: its own two and one per thread.
+/// The server's sockets: its own two and at most one per accepted TCP stream.
 pub(crate) const DESCRIPTORS: usize = 2 + MAX_THREADS;
 const RETURN_INTERMEDIATES: u32 = 0x1000;
 const MORE_COMING: u32 = 0x1;
 const ADD: u32 = 0x2;
 const NO_SUCH_RECORD: i32 = -65554;
+const ANY: u16 = 255;
 
 type ServiceRef = *mut c_void;
 type QueryReply = extern "C" fn(
@@ -58,8 +59,12 @@ unsafe extern "C" {
 
 /// The server's address, the same for UDP and TCP, starting it on first use.
 pub(super) fn address() -> Option<SocketAddr> {
-    static ADDRESS: OnceLock<Option<SocketAddr>> = OnceLock::new();
-    *ADDRESS.get_or_init(|| start().ok())
+    static ADDRESS: Mutex<Option<SocketAddr>> = Mutex::new(None);
+    let mut address = ADDRESS.lock().ok()?;
+    if address.is_none() {
+        *address = start().ok();
+    }
+    *address
 }
 
 fn start() -> io::Result<SocketAddr> {
@@ -69,14 +74,26 @@ fn start() -> io::Result<SocketAddr> {
         let Ok(tcp) = TcpListener::bind(address) else {
             continue;
         };
-        thread::spawn(move || serve_udp(udp));
-        thread::spawn(move || {
-            for stream in tcp.incoming().flatten() {
-                spawn(move || {
-                    let _ = serve_stream(stream);
-                });
+        // Hand off UDP only once both threads started. A failed TCP spawn
+        // drops the sender, releasing the waiting thread and both sockets.
+        let (send, recv) = mpsc::channel();
+        thread::Builder::new().spawn(move || {
+            if let Ok(socket) = recv.recv() {
+                serve_udp(Arc::new(socket));
             }
-        });
+        })?;
+        thread::Builder::new().spawn(move || {
+            for stream in tcp.incoming() {
+                match stream {
+                    Ok(stream) => spawn(move || {
+                        let _ = serve_stream(stream);
+                    }),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => thread::sleep(Duration::from_millis(100)),
+                }
+            }
+        })?;
+        send.send(udp).map_err(io::Error::other)?;
         return Ok(address);
     }
     Err(io::Error::other(
@@ -87,46 +104,57 @@ fn start() -> io::Result<SocketAddr> {
 /// Runs `f` on a new thread unless MAX_THREADS are running.
 fn spawn(f: impl FnOnce() + Send + 'static) {
     static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let slot = Slot;
     if RUNNING.fetch_add(1, Ordering::Relaxed) >= MAX_THREADS {
-        RUNNING.fetch_sub(1, Ordering::Relaxed);
         return;
     }
-    let spawned = thread::Builder::new().spawn(move || {
+    // Dropping the closure releases the slot even if the thread cannot start.
+    let _ = thread::Builder::new().spawn(move || {
+        let _slot = slot;
         f();
-        RUNNING.fetch_sub(1, Ordering::Relaxed);
     });
-    if spawned.is_err() {
-        RUNNING.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 /// Answers each datagram on its own thread.
-fn serve_udp(socket: UdpSocket) {
+fn serve_udp(socket: Arc<UdpSocket>) {
     let mut buf = vec![0; 65535];
-    while let Ok((n, peer)) = socket.recv_from(&mut buf) {
-        let (Ok(socket), query) = (socket.try_clone(), buf[..n].to_vec()) else {
+    loop {
+        let (n, peer) = match socket.recv_from(&mut buf) {
+            Ok(datagram) => datagram,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        let query = &buf[..n];
+        let Some(query) = wire::Query::parse(query) else {
             continue;
         };
+        let query = query.to_owned();
+        let socket = Arc::clone(&socket);
         spawn(move || {
-            if let Some(question) = wire::question(&query) {
-                let limit = wire::udp_limit(&query, question.len());
-                let _ = socket.send_to(&respond(question, limit), peer);
-            }
+            let query = query.as_query();
+            let _ = socket.send_to(&respond(query, query.udp_limit()), peer);
         });
     }
 }
 
 fn serve_stream(mut stream: TcpStream) -> io::Result<()> {
     stream.set_read_timeout(Some(STREAM_IDLE))?;
+    stream.set_write_timeout(Some(STREAM_IDLE))?;
     loop {
         let mut len = [0; 2];
         stream.read_exact(&mut len)?;
         let mut query = vec![0; usize::from(u16::from_be_bytes(len))];
         stream.read_exact(&mut query)?;
-        let Some(question) = wire::question(&query) else {
+        let Some(query) = wire::Query::parse(&query) else {
             return Ok(());
         };
-        let response = respond(question, usize::from(u16::MAX));
+        let response = respond(query, usize::from(u16::MAX));
         let mut frame = (response.len() as u16).to_be_bytes().to_vec();
         frame.extend_from_slice(&response);
         stream.write_all(&frame)?;
@@ -135,8 +163,8 @@ fn serve_stream(mut stream: TcpStream) -> io::Result<()> {
 
 /// A name without records of the asked type is NXDOMAIN only if it has no address
 /// either, and a failed lookup is SERVFAIL. A response over `limit` is truncated.
-fn respond(question: &[u8], limit: usize) -> Vec<u8> {
-    let (name, kind, class) = wire::query_name(question);
+fn respond(query: wire::Query<'_>, limit: usize) -> Vec<u8> {
+    let (name, kind, class) = query.name();
     let deadline = Instant::now() + LOOKUP_TIMEOUT;
     let (rcode, answers) = match lookup(name, kind, class, deadline) {
         Some(Answer::Records(records)) => (0, records),
@@ -147,13 +175,7 @@ fn respond(question: &[u8], limit: usize) -> Vec<u8> {
         },
         None => (2, Vec::new()),
     };
-    let response = wire::response(question, rcode, &answers);
-    if response.len() <= limit {
-        return response;
-    }
-    let mut truncated = wire::response(question, rcode, &[]);
-    truncated[2] |= 0x02;
-    truncated
+    wire::response(query, rcode, &answers, limit)
 }
 
 fn has_address(name: &[u8], deadline: Instant) -> Option<bool> {
@@ -177,6 +199,8 @@ enum Answer {
 
 #[derive(Default)]
 struct Lookup {
+    /// The asked type.
+    kind: u16,
     records: Vec<Record>,
     missing: bool,
     failed: bool,
@@ -186,7 +210,10 @@ struct Lookup {
 /// The first answer from mDNSResponder by `deadline`, or None for a failure.
 fn lookup(name: &[u8], kind: u16, class: u16, deadline: Instant) -> Option<Answer> {
     let fullname = CString::new(wire::presentation(name)).ok()?;
-    let mut state = Lookup::default();
+    let mut state = Lookup {
+        kind,
+        ..Default::default()
+    };
     let mut service: ServiceRef = std::ptr::null_mut();
     // SAFETY: `state` outlives `service`, which is deallocated below.
     let error = unsafe {
@@ -208,15 +235,22 @@ fn lookup(name: &[u8], kind: u16, class: u16, deadline: Instant) -> Option<Answe
     let fd = unsafe { DNSServiceRefSockFD(service) };
     while !state.done && !state.failed {
         let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            state.failed = true;
+            break;
+        }
         let mut pollfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: poll reads and updates one initialized entry; the reply callback gets
-        // `state` through its context.
+        // SAFETY: poll reads and updates one initialized entry.
         let ready = unsafe { libc::poll(&mut pollfd, 1, left.as_millis().max(1) as i32) };
-        if left.is_zero() || ready <= 0 || unsafe { DNSServiceProcessResult(service) } != 0 {
+        if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        // SAFETY: `service` is valid, and the reply callback gets `state` through its context.
+        if ready <= 0 || unsafe { DNSServiceProcessResult(service) } != 0 {
             state.failed = true;
         }
     }
@@ -248,7 +282,7 @@ extern "C" fn reply(
     let state = unsafe { &mut *context.cast::<Lookup>() };
     match error {
         0 if flags & ADD != 0 => {
-            // SAFETY: dns_sd passes a NUL-terminated name and `len` bytes of record data.
+            // SAFETY: dns_sd passes a NUL-terminated name.
             let name = unsafe { CStr::from_ptr(fullname) }
                 .to_str()
                 .ok()
@@ -256,6 +290,7 @@ extern "C" fn reply(
             let data = if len == 0 {
                 Vec::new()
             } else {
+                // SAFETY: dns_sd passes `len` bytes of record data.
                 unsafe { std::slice::from_raw_parts(data.cast::<u8>(), usize::from(len)) }.to_vec()
             };
             match name {
@@ -273,7 +308,40 @@ extern "C" fn reply(
         NO_SUCH_RECORD => state.missing = true,
         _ => state.failed = true,
     }
-    if flags & MORE_COMING == 0 {
+    // A cached alias can arrive alone, before mDNSResponder has asked for its target.
+    let answered = |r: &Record| r.kind == state.kind || state.kind == ANY;
+    if flags & MORE_COMING == 0 && (state.missing || state.records.iter().any(answered)) {
         state.done = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_lookup_waits_past_the_alias() {
+        let mut state = Lookup {
+            kind: A,
+            ..Default::default()
+        };
+        let mut deliver = |kind, data: &[u8]| {
+            reply(
+                std::ptr::null_mut(),
+                ADD,
+                0,
+                0,
+                c"alias.example.".as_ptr(),
+                kind,
+                IN,
+                data.len() as u16,
+                data.as_ptr().cast(),
+                60,
+                (&raw mut state).cast(),
+            );
+            state.done
+        };
+        assert!(!deliver(5, b"\x04name\x07example\0"));
+        assert!(deliver(A, &[192, 0, 2, 1]));
     }
 }

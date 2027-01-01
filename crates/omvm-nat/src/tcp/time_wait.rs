@@ -22,6 +22,13 @@ impl TimeWait {
         while self.flows.len() >= MAX_FLOWS {
             self.pop_oldest();
         }
+        // Reopening a flow leaves its old deadline behind. Compact in batches
+        // rather than scanning the queue on every new connection.
+        if self.expiry.len() >= 2 * MAX_FLOWS {
+            self.expiry.retain(|&(until, flow)| {
+                self.flows.get(&flow).and_then(Tcp::deadline) == Some(until)
+            });
+        }
         self.expiry.push_back((until, flow));
         self.flows.insert(flow, tcp);
     }
@@ -50,7 +57,6 @@ impl TimeWait {
 
     fn pop_oldest(&mut self) {
         let (until, flow) = self.expiry.pop_front().expect("each flow has an expiry");
-        // A reused flow may have a newer entry in the queue.
         if self.flows.get(&flow).and_then(Tcp::deadline) == Some(until) {
             self.flows.remove(&flow);
         }

@@ -1,8 +1,8 @@
 //! One NAT event loop: collect interests, wait, then service host sockets before the guest.
-use crate::{BATCH, Flow, Nat};
+use crate::{BATCH, Flow, Nat, dns::QueryKey};
 use std::{
     io,
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd},
     time::{Duration, Instant},
 };
 
@@ -22,13 +22,33 @@ enum Event {
     UdpListener(usize),
     Tcp(Flow, Option<Instant>),
     Udp(u16),
-    DnsUdp(u32),
+    DnsUdp(QueryKey),
     Ping(u16),
 }
 
 impl Nat {
+    // Refreshing a mapping can only postpone expiry. An early wakeup is harmless.
+    pub(crate) fn track_idle(&mut self, expires: Instant) {
+        self.idle_deadline = Some(self.idle_deadline.map_or(expires, |t| t.min(expires)));
+    }
+
+    pub(crate) fn expire_idle(&mut self, now: Instant) {
+        let mut next: Option<Instant> = None;
+        let mut keep = |expires| {
+            if expires <= now {
+                return false;
+            }
+            next = Some(next.map_or(expires, |t| t.min(expires)));
+            true
+        };
+        self.udp.retain(|_, flow| keep(flow.expires));
+        self.pings.retain(|_, flow| keep(flow.expires));
+        self.udp_forwards.retain(keep);
+        self.idle_deadline = next;
+    }
+
     /// Run until the worker closes its lifetime pipe. Dropping `self` closes every host socket.
-    pub fn run(mut self, lifetime: RawFd) -> io::Result<()> {
+    pub fn run(mut self, lifetime: BorrowedFd<'_>) -> io::Result<()> {
         let mut packet = vec![0; u16::MAX as usize + crate::wire::ETH_LEN];
         let mut fds = Vec::new();
         let mut events = Vec::new();
@@ -37,9 +57,9 @@ impl Nat {
             fds.clear();
             events.clear();
             fds.extend([
-                pollfd(lifetime, libc::POLLIN),
+                pollfd(Some(lifetime), libc::POLLIN),
                 pollfd(
-                    self.out.socket.as_raw_fd(),
+                    Some(self.out.socket.as_fd()),
                     libc::POLLIN
                         | if self.out.backlogged() {
                             NIC_WRITABLE
@@ -49,13 +69,7 @@ impl Nat {
                 ),
             ]);
             let dns_deadline = self.dns_udp.deadline();
-            let idle_deadline = self
-                .udp
-                .values()
-                .map(|f| f.expires)
-                .chain(self.udp_forwards.values().map(|f| f.expires))
-                .chain(self.pings.values().map(|f| f.expires))
-                .min();
+
             let tcp_deadline = self.host_interests(|event, fd, interest| {
                 events.push(event);
                 fds.push(pollfd(fd, interest));
@@ -68,7 +82,7 @@ impl Nat {
             let ack = self.out.ack_pending().then_some(Duration::from_millis(1));
             let deadline = [
                 dns_deadline,
-                idle_deadline,
+                self.idle_deadline,
                 self.time_wait.deadline(),
                 tcp_deadline,
                 retry.map(|d| Instant::now() + d),
@@ -103,10 +117,8 @@ impl Nat {
             if fds[1].revents & libc::POLLIN != 0 {
                 self.receive_frames(&mut packet, now)?;
             }
-            if idle_deadline.is_some_and(|deadline| now >= deadline) {
-                self.udp.retain(|_, flow| now < flow.expires);
-                self.udp_forwards.retain(|_, flow| now < flow.expires);
-                self.pings.retain(|_, flow| now < flow.expires);
+            if self.idle_deadline.is_some_and(|deadline| now >= deadline) {
+                self.expire_idle(now);
             }
             if dns_deadline.is_some_and(|deadline| now >= deadline) {
                 self.dns_udp.tick(now);
@@ -115,7 +127,10 @@ impl Nat {
         }
     }
 
-    fn host_interests(&self, mut add: impl FnMut(Event, RawFd, libc::c_short)) -> Option<Instant> {
+    fn host_interests(
+        &self,
+        mut add: impl FnMut(Event, Option<BorrowedFd<'_>>, libc::c_short),
+    ) -> Option<Instant> {
         let backlogged = self.out.backlogged();
         let mut deadline: Option<Instant> = None;
         for (&key, tcp) in self.tcp.iter() {
@@ -129,26 +144,34 @@ impl Nat {
                 interest &= !(libc::POLLIN | libc::POLLPRI);
             }
             if interest != 0 || timer.is_some() {
-                let fd = if interest == 0 { -1 } else { tcp.as_raw_fd() };
+                let fd = tcp.host_fd().filter(|_| interest != 0);
                 add(Event::Tcp(key, timer), fd, interest);
             }
         }
         for (i, fwd) in self.tcp_listeners.iter().enumerate() {
-            add(Event::TcpListener(i), fwd.socket.as_raw_fd(), libc::POLLIN);
+            add(
+                Event::TcpListener(i),
+                Some(fwd.socket.as_fd()),
+                libc::POLLIN,
+            );
         }
         // Leave datagrams in host socket buffers until the NIC takes the queued frames.
         if !backlogged {
             for (i, fwd) in self.udp_listeners.iter().enumerate() {
-                add(Event::UdpListener(i), fwd.socket.as_raw_fd(), libc::POLLIN);
+                add(
+                    Event::UdpListener(i),
+                    Some(fwd.socket.as_fd()),
+                    libc::POLLIN,
+                );
             }
             for (&port, udp) in &self.udp {
-                add(Event::Udp(port), udp.socket.as_raw_fd(), libc::POLLIN);
+                add(Event::Udp(port), Some(udp.socket.as_fd()), libc::POLLIN);
             }
             for (&id, ping) in &self.pings {
-                add(Event::Ping(id), ping.as_raw_fd(), libc::POLLIN);
+                add(Event::Ping(id), Some(ping.socket.as_fd()), libc::POLLIN);
             }
             for (key, fd) in self.dns_udp.sockets() {
-                add(Event::DnsUdp(key), fd, libc::POLLIN);
+                add(Event::DnsUdp(key), Some(fd), libc::POLLIN);
             }
         }
         deadline
@@ -201,9 +224,10 @@ impl Nat {
     }
 }
 
-fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
+/// poll skips an entry without a descriptor.
+fn pollfd(fd: Option<BorrowedFd<'_>>, events: libc::c_short) -> libc::pollfd {
     libc::pollfd {
-        fd,
+        fd: fd.map_or(-1, |fd| fd.as_raw_fd()),
         events,
         revents: 0,
     }

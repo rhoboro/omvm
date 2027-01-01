@@ -1,20 +1,29 @@
 //! Commands that replace omvm with an OpenSSH client, and its proxy.
-use crate::{Result, err, guest, guest_script, lifecycle, lock, name, ssh, vm::Vm};
+use crate::{
+    Result,
+    args::{ExecOptions, StatsOptions},
+    err, guest, guest_script, lifecycle, name, ssh,
+    vm::Vm,
+};
 use std::convert::Infallible;
 use std::io::{self, IsTerminal};
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::process::Stdio;
 
-pub fn stats(vm: &Vm, interval: u32, count: u32) -> Result<Infallible> {
+pub fn stats(vm: &Vm, options: &StatsOptions) -> Result<Infallible> {
     if !vm.running()? {
         return Err(err("VM is not running"));
     }
     let mut client = ssh::command_running(vm, None, true)?;
+    let interval = options.interval_secs;
+    // omvm-stats takes 0 as no limit.
+    let count = options.count.map_or(0, NonZeroU32::get);
     let redraw = u8::from(io::stdout().is_terminal());
     let remote = format!(
         "exec /bin/sh -c {} omvm-stats {interval} {count} {redraw} {}",
-        guest::quote(guest::STATS),
-        guest::quote(vm.name())
+        guest::Quoted(guest::STATS),
+        guest::Quoted(vm.name())
     );
     ssh::exec(client.stdin(Stdio::null()).arg(remote))
 }
@@ -24,19 +33,16 @@ pub fn ssh(vm: &Vm) -> Result<Infallible> {
     ssh::exec(&mut ssh::command(vm, tty()))
 }
 
-pub fn exec(vm: &Vm, stdin: bool, tty: bool, command: &[String]) -> Result<Infallible> {
+pub fn exec(vm: &Vm, options: &ExecOptions) -> Result<Infallible> {
     // The guest's terminal would echo piped input into the output.
-    if stdin && tty && !io::stdin().is_terminal() {
+    if options.stdin && options.tty && !io::stdin().is_terminal() {
         return Err(err("-i with -t needs a terminal on stdin"));
     }
     // SSH sends one command string, which the guest's shell parses.
-    let remote = command
-        .iter()
-        .map(|arg| guest::quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut client = ssh::command(vm, tty);
-    if !stdin {
+    let mut remote = String::new();
+    guest::append_args(&mut remote, &options.command);
+    let mut client = ssh::command(vm, options.tty);
+    if !options.stdin {
         client.stdin(Stdio::null());
     }
     ssh::exec(client.arg(remote))
@@ -51,14 +57,14 @@ pub fn proxy(state: &Path, config_dir: &Path, name: &str) -> Result<()> {
     if let Some(ready) = ssh::connect_ready(&socket) {
         return ssh::relay_ready(ready);
     }
-    let guard = lock::lifecycle(state, name)?;
+    let vm = vm.lock()?;
     // The command that held the lock may have started the VM, perhaps in rescue mode.
     if let Some(ready) = ssh::connect_ready(&socket) {
-        drop(guard);
+        drop(vm);
         return ssh::relay_ready(ready);
     }
-    lifecycle::start(&vm, false, config_dir, &guard)?;
-    drop(guard);
+    lifecycle::start(&vm, false, config_dir)?;
+    drop(vm);
     ssh::relay_guest(&socket)
 }
 

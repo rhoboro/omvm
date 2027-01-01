@@ -10,3 +10,6 @@ license.workspace = true
 libc.workspace = true
 omvm-sansio-netstack = { path = "../omvm-sansio-netstack" }
 omvm-sansio-model = { path = "../omvm-sansio-model" }
+
+[lints]
+workspace = true

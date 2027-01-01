@@ -196,11 +196,9 @@ pub(super) fn signal_group(pid: libc::pid_t, signal: libc::c_int) {
 
 /// How waiting for the script ended.
 enum End {
-    /// The script exited by itself.
     Exited,
     /// The worker closed or wrote to the control socket.
     Cancelled,
-    /// The action's deadline passed.
     TimedOut,
 }
 

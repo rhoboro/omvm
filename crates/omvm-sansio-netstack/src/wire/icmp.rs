@@ -52,6 +52,39 @@ pub fn echo(
     true
 }
 
+/// What an ICMP error reports.
+#[derive(Clone, Copy)]
+pub struct IcmpError {
+    /// Type and code.
+    pub kind: [u8; 2],
+    /// The header bytes after the checksum.
+    pub rest: [u8; 4],
+}
+
+impl IcmpError {
+    pub const NET_UNREACHABLE: Self = Self::new(3, 0);
+    pub const HOST_UNREACHABLE: Self = Self::new(3, 1);
+    pub const PROTOCOL_UNREACHABLE: Self = Self::new(3, 2);
+    pub const PORT_UNREACHABLE: Self = Self::new(3, 3);
+    pub const PROHIBITED: Self = Self::new(3, 13);
+    pub const TTL_EXCEEDED: Self = Self::new(11, 0);
+
+    const fn new(kind: u8, code: u8) -> Self {
+        Self {
+            kind: [kind, code],
+            rest: [0; 4],
+        }
+    }
+
+    pub const fn fragmentation_needed(mtu: u16) -> Self {
+        let [high, low] = mtu.to_be_bytes();
+        Self {
+            kind: [3, 4],
+            rest: [0, 0, high, low],
+        }
+    }
+}
+
 /// The datagram that an ICMP error quotes.
 pub struct Quote<'a> {
     pub src: Ipv4Addr,
@@ -85,8 +118,7 @@ pub fn icmp_error(
     mac: Mac,
     from: Ipv4Addr,
     to: Ipv4Addr,
-    kind: [u8; 2],
-    rest: [u8; 4],
+    error: IcmpError,
     quote: &Quote<'_>,
     packet: &mut Vec<u8>,
 ) {
@@ -100,9 +132,9 @@ pub fn icmp_error(
         2 * IPV4_MIN_LEN + 8 + data.len(),
     );
     let icmp = packet.len();
-    packet.extend_from_slice(&kind);
+    packet.extend_from_slice(&error.kind);
     packet.extend_from_slice(&[0, 0]);
-    packet.extend_from_slice(&rest);
+    packet.extend_from_slice(&error.rest);
     let inner = packet.len();
     packet.resize(inner + IPV4_MIN_LEN, 0);
     let ip = &mut packet[inner..];

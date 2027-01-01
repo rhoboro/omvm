@@ -7,6 +7,7 @@ use crate::{
     sys,
     vm::{self, Vm},
 };
+use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 
@@ -89,28 +90,40 @@ fn on_off(on: bool) -> String {
 
 /// Pad columns for a terminal; keep tab-separated fields for scripts.
 fn write_table<const N: usize>(rows: &[[String; N]]) -> Result<()> {
-    let terminal = io::stdout().is_terminal();
-    let widths: [usize; N] =
-        std::array::from_fn(|i| rows.iter().map(|row| row[i].len()).max().unwrap_or(0));
-    let mut text = String::new();
-    for row in rows {
-        if terminal {
-            let cells: Vec<_> = row
-                .iter()
-                .zip(widths)
-                .map(|(cell, width)| format!("{cell:width$}"))
-                .collect();
-            text.push_str(cells.join("   ").trim_end());
-        } else {
-            text.push_str(&row.join("\t"));
-        }
-        text.push('\n');
-    }
+    let text = table(rows, io::stdout().is_terminal());
     Ok(sys::write_stdout(format_args!("{text}"))?)
 }
 
+fn table<const N: usize>(rows: &[[String; N]], terminal: bool) -> String {
+    let widths: [usize; N] = if terminal {
+        std::array::from_fn(|i| rows.iter().map(|row| row[i].len()).max().unwrap_or(0))
+    } else {
+        [0; N]
+    };
+    let separator = if terminal { "   " } else { "\t" };
+    let mut text = String::new();
+    for row in rows {
+        let start = text.len();
+        for (i, cell) in row.iter().enumerate() {
+            if i > 0 {
+                text.push_str(separator);
+            }
+            if terminal && i + 1 < N {
+                write!(text, "{cell:width$}", width = widths[i]).unwrap();
+            } else {
+                text.push_str(cell);
+            }
+        }
+        if terminal {
+            text.truncate(start + text[start..].trim_end().len());
+        }
+        text.push('\n');
+    }
+    text
+}
+
 fn disk_columns(disk: Disk, vm: &Vm) -> (String, String) {
-    match disk.usage(&vm.dir()) {
+    match disk.usage(vm.dir()) {
         Ok((size, bytes)) => (
             size.map_or_else(|| "?".into(), |size| size.to_string()),
             format!("{:.1}", bytes as f64 / f64::from(1 << 30)),
@@ -158,13 +171,21 @@ mod tests {
     use std::fs::{self, File};
 
     #[test]
+    fn table_preserves_empty_fields_only_where_needed() {
+        let rows =
+            [["VM", "IP", "MAC"], ["a", "", "x"], ["b", "", ""]].map(|row| row.map(String::from));
+        assert_eq!(table(&rows, false), "VM\tIP\tMAC\na\t\tx\nb\t\t\n");
+        assert_eq!(table(&rows, true), "VM   IP   MAC\na         x\nb\n");
+    }
+
+    #[test]
     fn disk_columns_distinguish_missing_images_from_invalid_capacities() {
         let state = super::super::two_vms("disk-columns");
         let vm = Vm::load(&state, "a").unwrap();
         let disk = Disk::Overlay;
         let columns = |size: &str, used: &str| (size.to_owned(), used.to_owned());
         assert_eq!(disk_columns(disk, &vm), columns("?", "?"));
-        let file = File::create(disk.path(&vm.dir())).unwrap();
+        let file = File::create(disk.path(vm.dir())).unwrap();
         assert_eq!(disk_columns(disk, &vm), columns("?", "0.0"));
         file.set_len(1 << 30).unwrap();
         assert_eq!(disk_columns(disk, &vm), columns("1", "0.0"));

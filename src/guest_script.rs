@@ -23,14 +23,11 @@ fn setup_command(script: &str, args: &[String]) -> String {
     let source = format!("{PRELUDE}{script}");
     let mut command = format!(
         "exec /bin/sh -c {} omvm-setup {} {}",
-        guest::quote(LOCKED),
-        guest::quote(&format!("{}/setup.lock", guest::STAGE_DIR)),
-        guest::quote(&source)
+        guest::Quoted(LOCKED),
+        guest::Quoted(&format!("{}/setup.lock", guest::STAGE_DIR)),
+        guest::Quoted(&source)
     );
-    for arg in args {
-        command.push(' ');
-        command.push_str(&guest::quote(arg));
-    }
+    guest::append_args(&mut command, args);
     command
 }
 

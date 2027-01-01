@@ -63,7 +63,7 @@ libkrun connects guest vsock ports to Unix sockets on the host. From the guest, 
 | 6001 | `<VM>/agent.sock` | Guest | SSH agent (`--ssh-agent`), relayed from the guest's `/run/ssh-agent.sock` to the host's `SSH_AUTH_SOCK` |
 | 6004 | `<VM>/action.sock` | Guest | Host actions (`--actions`) |
 
-For ports the host connects to, libkrun creates the socket. For ports the guest connects to, it connects to an existing socket (the SSH agent or the worker's server for host actions).
+For ports the host connects to, libkrun creates the socket. For ports the guest connects to, it connects to a socket that the worker serves.
 
 See [filesystem.md](filesystem.md) for what the guest does on stop and freeze.
 

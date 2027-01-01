@@ -1,7 +1,7 @@
 //! Retransmission timeout (RFC 6298) and congestion control (RFC 5681, with the
 //! NewReno partial-ACK rule of RFC 6582) for data sent to the guest.
 
-use super::seq_after;
+use super::Seq;
 use std::time::Duration;
 
 const INITIAL_RTO: Duration = Duration::from_secs(1);
@@ -47,12 +47,18 @@ impl Rto {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Loss {
+    DuplicateAcks,
+    Timeout,
+}
+
 pub(super) struct Congestion {
     pub(super) cwnd: usize,
     ssthresh: usize,
     dup_acks: u8,
-    // Highest sequence sent when loss was detected, and whether by duplicate ACKs.
-    recover: Option<(u32, bool)>,
+    // Highest sequence sent when loss was detected.
+    recover: Option<(Seq, Loss)>,
 }
 
 impl Congestion {
@@ -71,10 +77,11 @@ impl Congestion {
     }
 
     /// Returns whether a partial ACK after a loss calls for retransmitting the next segment.
-    pub(super) fn on_ack(&mut self, acked: usize, ack: u32, flight: usize, mss: usize) -> bool {
+    pub(super) fn on_ack(&mut self, acked: usize, ack: Seq, flight: usize, mss: usize) -> bool {
         self.dup_acks = 0;
-        if let Some((recover, fast)) = self.recover {
-            if !seq_after(recover, ack) {
+        if let Some((recover, loss)) = self.recover {
+            let fast = loss == Loss::DuplicateAcks;
+            if !recover.after(ack) {
                 self.recover = None;
                 if fast {
                     self.cwnd = self.ssthresh.min(flight + mss);
@@ -95,15 +102,15 @@ impl Congestion {
     }
 
     /// Returns whether the third duplicate ACK calls for a fast retransmit.
-    pub(super) fn on_duplicate_ack(&mut self, flight: usize, snd_nxt: u32, mss: usize) -> bool {
+    pub(super) fn on_duplicate_ack(&mut self, flight: usize, snd_nxt: Seq, mss: usize) -> bool {
         self.dup_acks = self.dup_acks.saturating_add(1);
         match self.recover {
-            Some((_, true)) => self.cwnd += mss,
-            Some(_) => {}
+            Some((_, Loss::DuplicateAcks)) => self.cwnd += mss,
+            Some((_, Loss::Timeout)) => {}
             None if self.dup_acks == 3 => {
                 self.ssthresh = (flight / 2).max(2 * mss);
                 self.cwnd = self.ssthresh + 3 * mss;
-                self.recover = Some((snd_nxt, true));
+                self.recover = Some((snd_nxt, Loss::DuplicateAcks));
                 return true;
             }
             None => {}
@@ -112,13 +119,13 @@ impl Congestion {
     }
 
     /// `first` is false for later timeouts of the same segment, which keep `ssthresh`.
-    pub(super) fn on_timeout(&mut self, flight: usize, snd_nxt: u32, mss: usize, first: bool) {
+    pub(super) fn on_timeout(&mut self, flight: usize, snd_nxt: Seq, mss: usize, first: bool) {
         if first {
             self.ssthresh = (flight / 2).max(2 * mss);
         }
         self.cwnd = mss;
         self.dup_acks = 0;
-        self.recover = Some((snd_nxt, false));
+        self.recover = Some((snd_nxt, Loss::Timeout));
     }
 }
 
@@ -147,29 +154,29 @@ mod tests {
         let mss = 1000;
         let mut cc = Congestion::new(mss);
         assert_eq!(cc.cwnd, 4 * mss);
-        assert!(!cc.on_ack(mss, 1000, 0, mss));
+        assert!(!cc.on_ack(mss, Seq(1000), 0, mss));
         assert_eq!(cc.cwnd, 5 * mss);
 
         let flight = 10 * mss;
-        assert!(!cc.on_duplicate_ack(flight, 20_000, mss));
-        assert!(!cc.on_duplicate_ack(flight, 20_000, mss));
-        assert!(cc.on_duplicate_ack(flight, 20_000, mss));
+        assert!(!cc.on_duplicate_ack(flight, Seq(20_000), mss));
+        assert!(!cc.on_duplicate_ack(flight, Seq(20_000), mss));
+        assert!(cc.on_duplicate_ack(flight, Seq(20_000), mss));
         assert_eq!(cc.cwnd, 8 * mss);
-        assert!(!cc.on_duplicate_ack(flight, 20_000, mss));
+        assert!(!cc.on_duplicate_ack(flight, Seq(20_000), mss));
         assert_eq!(cc.cwnd, 9 * mss);
         // A partial ACK retransmits the next hole; a full ACK deflates the window.
-        assert!(cc.on_ack(2 * mss, 12_000, 8 * mss, mss));
-        assert!(!cc.on_ack(8 * mss, 20_000, 0, mss));
+        assert!(cc.on_ack(2 * mss, Seq(12_000), 8 * mss, mss));
+        assert!(!cc.on_ack(8 * mss, Seq(20_000), 0, mss));
         assert_eq!(cc.cwnd, mss);
 
-        cc.on_timeout(flight, 30_000, mss, true);
+        cc.on_timeout(flight, Seq(30_000), mss, true);
         assert_eq!(cc.cwnd, mss);
         assert_eq!(cc.ssthresh, 5 * mss);
-        cc.on_timeout(2 * mss, 30_000, mss, false);
+        cc.on_timeout(2 * mss, Seq(30_000), mss, false);
         assert_eq!(cc.ssthresh, 5 * mss);
         // After a timeout, partial ACKs retransmit while the window slow-starts.
-        assert!(cc.on_ack(mss, 25_000, flight, mss));
+        assert!(cc.on_ack(mss, Seq(25_000), flight, mss));
         assert_eq!(cc.cwnd, 2 * mss);
-        assert!(!cc.on_duplicate_ack(flight, 30_000, mss));
+        assert!(!cc.on_duplicate_ack(flight, Seq(30_000), mss));
     }
 }

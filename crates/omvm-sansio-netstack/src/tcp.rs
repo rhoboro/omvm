@@ -6,10 +6,12 @@
 mod receive;
 mod recovery;
 mod send;
+mod seq;
 #[cfg(test)]
 mod tests;
 
 use recovery::{Congestion, Rto};
+pub use seq::Seq;
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -34,8 +36,8 @@ const INITIAL_PERSIST: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 pub struct Segment<'a> {
-    pub seq: u32,
-    pub ack: u32,
+    pub seq: Seq,
+    pub ack: Seq,
     pub flags: u8,
     pub window: u16,
     pub mss: Option<u16>,
@@ -59,13 +61,24 @@ enum Phase {
     SynSent,
     AckWait,
     Established,
-    Closing,
+    /// We sent our FIN. If the guest closed first, it leads to CLOSED instead of TIME_WAIT.
+    Closing {
+        guest_first: bool,
+    },
     TimeWait(Instant),
     Closed,
 }
 
+/// The guest's FIN. It is acknowledged once the application has taken all data before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerFin {
+    Awaited,
+    Received,
+    Delivered,
+}
+
 struct Flight {
-    seq: u32,
+    seq: Seq,
     flags: u8,
     data: Vec<u8>,
     sent_at: Instant,
@@ -73,9 +86,12 @@ struct Flight {
     retransmitted: bool,
 }
 
+/// The connection is over. After its remaining output, its flow can be dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Closed;
+
 #[must_use]
 pub enum Input<'a> {
-    Closed,
     Handled,
     /// The application must process these bytes before the ACK. For ordinary
     /// streams they are already queued and `framed` is empty.
@@ -91,17 +107,17 @@ pub struct Tcp {
     phase: Phase,
     mtu: u16,
     mss: usize,
-    iss: u32,
-    snd_una: u32,
-    snd_nxt: u32,
-    rcv_nxt: u32,
+    iss: Seq,
+    snd_una: Seq,
+    snd_nxt: Seq,
+    rcv_nxt: Seq,
     // Right edge of the window last advertised to the guest.
-    rcv_adv: u32,
+    rcv_adv: Seq,
     peer_window: usize,
     max_peer_window: usize,
     peer_scale: Option<u8>,
-    snd_wl1: u32,
-    snd_wl2: u32,
+    snd_wl1: Seq,
+    snd_wl2: Seq,
     persist_at: Option<Instant>,
     persist_interval: Duration,
     rto: Rto,
@@ -114,26 +130,23 @@ pub struct Tcp {
     pending: VecDeque<send::Pending>,
     // Guest → host: bytes not yet written to the host stream.
     rx: VecDeque<u8>,
-    ahead: Option<(u32, Vec<u8>)>,
+    ahead: Option<(Seq, Vec<u8>)>,
     socket_eof: bool,
     ack_pending: bool,
-    rx_fin: bool,
-    peer_fin: bool,
-    // The guest closed first, so our FIN leads to CLOSED instead of TIME_WAIT.
-    passive_close: bool,
+    peer_fin: PeerFin,
     // Last urgent octet of each direction not yet delivered (RFC 9293 section 3.8.5).
-    rx_urgent: Option<u32>,
-    tx_urgent: Option<u32>,
+    rx_urgent: Option<Seq>,
+    tx_urgent: Option<Seq>,
 }
 
 impl Tcp {
     /// Start a connection to the guest.
-    pub fn active(isn: u32, mtu: u16) -> Self {
+    pub fn active(isn: Seq, mtu: u16) -> Self {
         Self::new(isn, mtu, Phase::SynSent)
     }
 
     /// Hold the SYN until the application calls `connected`.
-    pub fn passive(syn: Segment<'_>, isn: u32, mtu: u16) -> Self {
+    pub fn passive(syn: Segment<'_>, isn: Seq, mtu: u16) -> Self {
         let mut tcp = Self::new(isn, mtu, Phase::AwaitHost);
         tcp.receive_syn(syn);
         tcp
@@ -141,7 +154,7 @@ impl Tcp {
 
     /// Accept a SYN for a local service that processes complete frames before
     /// forwarding. Its receive window accounts for partial frames as well.
-    pub fn framed(syn: Segment<'_>, isn: u32, mtu: u16) -> Self {
+    pub fn framed(syn: Segment<'_>, isn: Seq, mtu: u16) -> Self {
         let mut tcp = Self::passive(syn, isn, mtu);
         tcp.framed = true;
         tcp.connected();
@@ -155,20 +168,20 @@ impl Tcp {
     }
 
     pub fn can_transfer(&self) -> bool {
-        matches!(self.phase, Phase::Established | Phase::Closing)
+        matches!(self.phase, Phase::Established | Phase::Closing { .. })
     }
 
-    pub fn next_receive(&self) -> u32 {
+    pub fn next_receive(&self) -> Seq {
         self.rcv_nxt
     }
 
     pub fn peer_finished(&self) -> bool {
-        self.peer_fin
+        self.peer_fin != PeerFin::Awaited
     }
 
     fn receive_syn(&mut self, syn: Segment<'_>) {
         self.mss = segment_mss(self.mtu, syn.mss);
-        self.rcv_nxt = syn.seq.wrapping_add(1);
+        self.rcv_nxt = syn.seq + 1;
         self.rcv_adv = self.rcv_nxt;
         self.peer_window = usize::from(syn.window);
         self.peer_scale = syn.window_scale;
@@ -176,7 +189,7 @@ impl Tcp {
         self.snd_wl2 = syn.ack;
     }
 
-    fn new(isn: u32, mtu: u16, phase: Phase) -> Self {
+    fn new(isn: Seq, mtu: u16, phase: Phase) -> Self {
         Self {
             framed: false,
             reserved: 0,
@@ -186,13 +199,13 @@ impl Tcp {
             iss: isn,
             snd_una: isn,
             snd_nxt: isn,
-            rcv_nxt: 0,
-            rcv_adv: 0,
+            rcv_nxt: Seq(0),
+            rcv_adv: Seq(0),
             peer_window: 0,
             max_peer_window: 0,
             peer_scale: None,
-            snd_wl1: 0,
-            snd_wl2: 0,
+            snd_wl1: Seq(0),
+            snd_wl2: Seq(0),
             persist_at: None,
             persist_interval: INITIAL_PERSIST,
             rto: Rto::default(),
@@ -206,9 +219,7 @@ impl Tcp {
             ahead: None,
             socket_eof: false,
             ack_pending: false,
-            rx_fin: false,
-            peer_fin: false,
-            passive_close: false,
+            peer_fin: PeerFin::Awaited,
             rx_urgent: None,
             tx_urgent: None,
         }
@@ -216,12 +227,19 @@ impl Tcp {
 
     /// Acts on a Destination Unreachable from the guest for the segment at `seq`: protocol
     /// and port unreachable are hard errors that abort a connection being opened (RFC 1122
-    /// section 4.2.3.9). Returns whether the connection remains.
-    pub fn guest_unreachable(&mut self, code: u8, seq: u32) -> bool {
+    /// section 4.2.3.9).
+    pub fn guest_unreachable(&mut self, code: u8, seq: Seq) -> Result<(), Closed> {
         if self.phase == Phase::SynSent && seq == self.iss && matches!(code, 2 | 3) {
             self.phase = Phase::Closed;
         }
-        self.phase != Phase::Closed
+        self.check_open()
+    }
+
+    fn check_open(&self) -> Result<(), Closed> {
+        if self.phase == Phase::Closed {
+            return Err(Closed);
+        }
+        Ok(())
     }
 
     pub fn is_time_wait(&self) -> bool {
@@ -229,16 +247,16 @@ impl Tcp {
     }
 
     /// RFC 1122 section 4.2.2.13: only a SYN beyond the old connection reopens it from TIME_WAIT.
-    pub fn accepts_reopen(&self, seq: u32) -> bool {
-        seq_after(seq, self.rcv_nxt)
+    pub fn accepts_reopen(&self, seq: Seq) -> bool {
+        seq.after(self.rcv_nxt)
     }
 
     /// Raises `isn` above every sequence number this connection used.
-    pub fn reopen_isn(&self, isn: u32) -> u32 {
-        if seq_after(isn, self.snd_nxt) {
+    pub fn reopen_isn(&self, isn: Seq) -> Seq {
+        if isn.after(self.snd_nxt) {
             isn
         } else {
-            self.snd_nxt.wrapping_add(1)
+            self.snd_nxt + 1
         }
     }
 
@@ -256,16 +274,16 @@ impl Tcp {
         );
     }
 
-    pub fn poll(&mut self, now: Instant) -> Input<'static> {
+    pub fn poll(&mut self, now: Instant) -> Result<Input<'static>, Closed> {
         self.assert_output_drained();
         match self.phase {
-            Phase::Closed => return Input::Closed,
-            Phase::AwaitHost => return Input::Handled,
+            Phase::Closed => return Err(Closed),
+            Phase::AwaitHost => return Ok(Input::Handled),
             Phase::TimeWait(until) => {
                 return if now < until {
-                    Input::Handled
+                    Ok(Input::Handled)
                 } else {
-                    Input::Closed
+                    Err(Closed)
                 };
             }
             _ => {}
@@ -276,22 +294,21 @@ impl Tcp {
             self.send_flight(SYN, Vec::new(), now);
         }
 
-        if self.rto_at.is_some_and(|at| now >= at) && !self.retransmission_timeout(now) {
-            self.phase = Phase::Closed;
-            return Input::Closed;
+        if self.rto_at.is_some_and(|at| now >= at) {
+            self.retransmission_timeout(now)?;
         }
-        Input::Flush { framed: &[] }
+        Ok(Input::Flush { framed: &[] })
     }
 
     /// After guest input or application reads, set `send_data` to use the available
     /// window. A timer-only turn just checks persist probes and close state.
-    pub fn finish(&mut self, now: Instant, send_data: bool) -> bool {
+    pub fn finish(&mut self, now: Instant, send_data: bool) -> Result<(), Closed> {
         if send_data {
             self.send_data(now);
         }
         self.send_persist_probe(now);
         self.finish_close(now);
-        self.phase != Phase::Closed
+        self.check_open()
     }
 
     pub fn reset_and_close(&mut self) {
@@ -300,8 +317,11 @@ impl Tcp {
     }
 
     fn finish_close(&mut self, now: Instant) {
-        if self.phase == Phase::Closing && self.flights.is_empty() && self.rx_fin {
-            self.phase = if self.passive_close {
+        if let Phase::Closing { guest_first } = self.phase
+            && self.flights.is_empty()
+            && self.peer_fin == PeerFin::Delivered
+        {
+            self.phase = if guest_first {
                 Phase::Closed
             } else {
                 Phase::TimeWait(now + TIME_WAIT)
@@ -320,8 +340,8 @@ impl Tcp {
         if !bytes.is_empty()
             && let Some(urgent) = self.rx_urgent
         {
-            let front = self.rcv_nxt.wrapping_sub(self.rx.len() as u32);
-            match urgent.wrapping_sub(front) as usize {
+            let front = self.rcv_nxt - self.rx.len();
+            match urgent.since(front) {
                 0 => {
                     bytes = &bytes[..1];
                     urgent_byte = true;
@@ -347,10 +367,10 @@ impl Tcp {
 
     /// Returns true once, when the application should close its write half.
     pub fn acknowledge_received(&mut self) -> bool {
-        let shutdown = self.peer_fin && self.rx.is_empty() && !self.rx_fin;
+        let shutdown = self.peer_fin == PeerFin::Received && self.rx.is_empty();
         if shutdown {
-            self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-            self.rx_fin = true;
+            self.rcv_nxt = self.rcv_nxt + 1;
+            self.peer_fin = PeerFin::Delivered;
         }
         if self.ack_pending || shutdown {
             self.ack_pending = false;
@@ -364,7 +384,7 @@ impl Tcp {
     }
 
     pub fn mark_urgent(&mut self) {
-        self.tx_urgent = Some(self.snd_nxt.wrapping_add(self.tx.len() as u32));
+        self.tx_urgent = Some(self.snd_nxt + self.tx.len());
     }
 
     pub fn tx_room(&self) -> usize {
@@ -406,10 +426,10 @@ fn segment_mss(mtu: u16, offered: Option<u16>) -> usize {
 /// (RFC 9293 section 3.10.7.1).
 pub fn reset(segment: &Segment<'_>) -> Reply<'static> {
     let (seq, ack, flags) = if segment.flags & ACK != 0 {
-        (segment.ack, 0, RST)
+        (segment.ack, Seq(0), RST)
     } else {
         let len = sequence_len(segment.flags, segment.payload.len());
-        (0, segment.seq.wrapping_add(len), RST | ACK)
+        (Seq(0), segment.seq + len, RST | ACK)
     };
     Reply {
         seq,
@@ -423,14 +443,10 @@ pub fn reset(segment: &Segment<'_>) -> Reply<'static> {
     }
 }
 
-fn sequence_len(flags: u8, payload_len: usize) -> u32 {
-    payload_len as u32 + u32::from(flags & SYN != 0) + u32::from(flags & FIN != 0)
+fn sequence_len(flags: u8, payload_len: usize) -> usize {
+    payload_len + usize::from(flags & SYN != 0) + usize::from(flags & FIN != 0)
 }
 
 fn scale_window(window: u16, scale: Option<u8>) -> usize {
     usize::from(window) << scale.unwrap_or(0)
-}
-
-pub fn seq_after(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) > 0
 }

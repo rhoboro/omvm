@@ -1,8 +1,8 @@
 //! Locks between omvm processes: flocks on files in the state directory's `.locks`.
-use crate::{Result, err, file, name};
+use crate::{Result, err, file};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,24 +15,36 @@ pub struct StateGuard {
     _file: File,
 }
 
-/// Serializes state that VMs share: the base and images.
+/// Proof that the lifecycle lock of the VM in `dir` is held.
+pub struct LifecycleGuard {
+    _file: File,
+    dir: PathBuf,
+}
+
+impl LifecycleGuard {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// Serializes disk preparation and directory publication.
 pub fn state(state: &Path) -> Result<StateGuard> {
     Ok(StateGuard {
         _file: lock(&state.join(DIR).join(".state"))?,
     })
 }
 
-/// Proof that a VM's lifecycle lock is held. Functions that need it take a reference.
-pub struct LifecycleGuard {
-    _file: File,
+/// Serializes writers of networks.conf independently of disk operations.
+pub fn networks(state: &Path) -> Result<File> {
+    lock(&state.join(DIR).join(".networks"))
 }
 
-/// Serializes changes to the VM `name`.
+/// Serializes changes to the VM `name`, until the guard is dropped. Use `Vm::lock`.
 pub fn lifecycle(state: &Path, name: &str) -> Result<LifecycleGuard> {
-    name::check("VM", name)?;
     // Kept apart from the VM directory, so the lock outlives deletion and re-creation.
     Ok(LifecycleGuard {
         _file: lock(&state.join(DIR).join(name))?,
+        dir: state.join(name),
     })
 }
 
@@ -87,9 +99,9 @@ fn wait_free(file: File, timeout: Duration, mut on_tick: impl FnMut()) -> io::Re
         return Ok(true);
     }
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    thread::Builder::new().spawn(move || {
         let _ = tx.send(file.lock_shared().and_then(|()| file.unlock()));
-    });
+    })?;
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -99,7 +111,9 @@ fn wait_free(file: File, timeout: Duration, mut on_tick: impl FnMut()) -> io::Re
         match rx.recv_timeout(TICK.min(remaining)) {
             Ok(result) => return result.map(|()| true),
             Err(mpsc::RecvTimeoutError::Timeout) => on_tick(),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("lock waiter exited without a result"));
+            }
         }
     }
 }

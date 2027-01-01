@@ -1,32 +1,65 @@
 //! Per-query, nonblocking UDP DNS forwarding.
 
 use super::{hosts, wire};
-use omvm_sansio_netstack::dns::DnsCache;
+use omvm_sansio_netstack::dns::{DnsCache, wire::OwnedQuery};
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr, UdpSocket},
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsFd, BorrowedFd},
     time::{Duration, Instant},
 };
 
 /// Maximum number of outstanding queries, with one socket each.
 pub(crate) const MAX_DNS_UDP_FDS: usize = 32;
-// The macOS system resolver may wait on slower servers, as for a VPN.
-const RESOLVER_TIMEOUT: Duration =
-    Duration::from_secs(if cfg!(target_os = "macos") { 5 } else { 1 });
+/// When to try the next resolver.
+const SWITCH_TIMEOUT: Duration = Duration::from_secs(1);
+/// When to give up on the last resolver, which may itself wait on slower servers.
+const LAST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The guest's source port and DNS ID. Each pair has one outstanding query.
+pub(crate) type QueryKey = (u16, u16);
 
 pub(crate) struct DnsUdp {
     gateway: Ipv4Addr,
-    queries: HashMap<u32, Query>,
+    queries: HashMap<QueryKey, Pending>,
     cache: DnsCache,
 }
 
-struct Query {
-    bytes: Vec<u8>,
-    question_end: usize,
-    resolvers: std::vec::IntoIter<SocketAddr>,
+struct Pending {
+    query: OwnedQuery,
     socket: UdpSocket,
-    deadline: Instant,
+    sent: Instant,
+    fallback: Fallback,
+}
+
+enum Fallback {
+    Untried(std::vec::IntoIter<SocketAddr>),
+    /// `socket` is the last one: only now may a timeout drop the query.
+    Exhausted,
+}
+
+impl Pending {
+    fn deadline(&self) -> Instant {
+        self.sent
+            + match self.fallback {
+                Fallback::Untried(_) => SWITCH_TIMEOUT,
+                Fallback::Exhausted => LAST_TIMEOUT,
+            }
+    }
+
+    /// Sends the query to the next resolver; false if none is left.
+    fn switch(&mut self, now: Instant) -> bool {
+        let Fallback::Untried(resolvers) = &mut self.fallback else {
+            return false;
+        };
+        let Some(socket) = open_next(resolvers, self.query.bytes()) else {
+            self.fallback = Fallback::Exhausted;
+            return false;
+        };
+        self.socket = socket;
+        self.sent = now;
+        true
+    }
 }
 
 impl DnsUdp {
@@ -46,58 +79,57 @@ impl DnsUdp {
         now: Instant,
         resolvers: impl FnOnce() -> Vec<SocketAddr>,
     ) -> Option<Vec<u8>> {
-        let question = wire::question(bytes)?;
-        if let Some(response) = hosts::answer(question, self.gateway) {
+        let query = wire::Query::parse(bytes)?;
+        if let Some(response) = hosts::answer(query, self.gateway, query.udp_limit()) {
             return Some(response);
         }
-        if let Some(response) = self.cache.get(bytes, question.len(), now) {
+        if let Some(response) = self.cache.get(query, now) {
             return Some(response);
         }
         if self.queries.len() >= MAX_DNS_UDP_FDS || bytes.len() > crate::wire::MAX_UDP_PAYLOAD {
             return None;
         }
-        // One outstanding DNS transaction per guest source port and DNS ID.
-        let key =
-            (u32::from(source_port) << 16) | u32::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+        let key = (source_port, query.id());
         if self.queries.contains_key(&key) {
             return None;
         }
         let mut resolvers = resolvers().into_iter();
-        let socket = open_next(&mut resolvers, bytes)?;
+        let socket = open_next(&mut resolvers, query.bytes())?;
         self.queries.insert(
             key,
-            Query {
-                bytes: bytes.to_vec(),
-                question_end: question.len(),
-                resolvers,
+            Pending {
+                query: query.to_owned(),
                 socket,
-                deadline: now + RESOLVER_TIMEOUT,
+                sent: now,
+                fallback: Fallback::Untried(resolvers),
             },
         );
         None
     }
 
-    pub(crate) fn sockets(&self) -> impl Iterator<Item = (u32, RawFd)> + '_ {
+    pub(crate) fn sockets(&self) -> impl Iterator<Item = (QueryKey, BorrowedFd<'_>)> + '_ {
         self.queries
             .iter()
-            .map(|(&key, query)| (key, query.socket.as_raw_fd()))
+            .map(|(&key, query)| (key, query.socket.as_fd()))
     }
 
-    pub(crate) fn ready(&mut self, key: u32, now: Instant, buf: &mut [u8]) -> Option<(u16, usize)> {
-        let query = self.queries.get_mut(&key)?;
-        match query.socket.recv(buf) {
-            Ok(length)
-                if wire::response_matches(&query.bytes[..query.question_end], &buf[..length]) =>
-            {
-                self.cache
-                    .insert(&query.bytes, query.question_end, &buf[..length], now);
+    pub(crate) fn ready(
+        &mut self,
+        key: QueryKey,
+        now: Instant,
+        buf: &mut [u8],
+    ) -> Option<(u16, usize)> {
+        let pending = self.queries.get_mut(&key)?;
+        let query = pending.query.as_query();
+        match pending.socket.recv(buf) {
+            Ok(length) if self.cache.accept(query, &buf[..length], now) => {
                 self.queries.remove(&key);
-                Some(((key >> 16) as u16, length))
+                Some((key.0, length))
             }
             Ok(_) => None,
             Err(error) if crate::sys::retryable(&error) => None,
             Err(_) => {
-                if !retry(query, now) {
+                if !pending.switch(now) {
                     self.queries.remove(&key);
                 }
                 None
@@ -106,12 +138,14 @@ impl DnsUdp {
     }
 
     pub(crate) fn tick(&mut self, now: Instant) {
-        self.queries
-            .retain(|_, query| now < query.deadline || retry(query, now));
+        // Without another resolver, `switch` moves the deadline to that of the last one.
+        self.queries.retain(|_, query| {
+            now < query.deadline() || query.switch(now) || now < query.deadline()
+        });
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.queries.values().map(|query| query.deadline).min()
+        self.queries.values().map(Pending::deadline).min()
     }
 }
 
@@ -130,18 +164,9 @@ fn open_next(resolvers: &mut impl Iterator<Item = SocketAddr>, bytes: &[u8]) -> 
     })
 }
 
-fn retry(query: &mut Query, now: Instant) -> bool {
-    let Some(socket) = open_next(&mut query.resolvers, &query.bytes) else {
-        return false;
-    };
-    query.socket = socket;
-    query.deadline = now + RESOLVER_TIMEOUT;
-    true
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{DnsUdp, RESOLVER_TIMEOUT};
+    use super::{DnsUdp, LAST_TIMEOUT, SWITCH_TIMEOUT};
     use std::{
         net::{Ipv4Addr, SocketAddr, UdpSocket},
         time::{Duration, Instant},
@@ -185,7 +210,7 @@ mod tests {
         let request = query();
         let mut relay = DnsUdp::new(Ipv4Addr::new(10, 0, 2, 2));
         relay.submit(53000, &request, now, || vec![address]);
-        relay.submit(53000, &request, now + RESOLVER_TIMEOUT, || vec![address]);
+        relay.submit(53000, &request, now + SWITCH_TIMEOUT, || vec![address]);
         assert_eq!(relay.sockets().count(), 1);
 
         check_response(&mut relay, resolver, 53000, now);
@@ -201,8 +226,30 @@ mod tests {
         let mut relay = DnsUdp::new(Ipv4Addr::new(10, 0, 2, 2));
         relay.submit(53001, &request, now, || vec![primary_addr, secondary_addr]);
         let (key, _) = relay.sockets().next().unwrap();
-        relay.tick(now + RESOLVER_TIMEOUT);
+        relay.tick(now + SWITCH_TIMEOUT);
         assert_eq!(relay.sockets().next().unwrap().0, key);
-        check_response(&mut relay, secondary, 53001, now + RESOLVER_TIMEOUT);
+        check_response(&mut relay, secondary, 53001, now + SWITCH_TIMEOUT);
+    }
+
+    #[test]
+    fn the_last_resolver_may_answer_after_the_switch_timeout() {
+        let (resolver, address) = resolver();
+        let now = Instant::now();
+        let mut relay = DnsUdp::new(Ipv4Addr::new(10, 0, 2, 2));
+        relay.submit(53002, &query(), now, || vec![address]);
+        relay.tick(now + SWITCH_TIMEOUT);
+        assert_eq!(relay.deadline(), Some(now + LAST_TIMEOUT));
+        check_response(&mut relay, resolver, 53002, now + SWITCH_TIMEOUT);
+    }
+
+    #[test]
+    fn the_last_resolver_times_out() {
+        let (_resolver, address) = resolver();
+        let now = Instant::now();
+        let mut relay = DnsUdp::new(Ipv4Addr::new(10, 0, 2, 2));
+        relay.submit(53003, &query(), now, || vec![address]);
+        relay.tick(now + SWITCH_TIMEOUT);
+        relay.tick(now + LAST_TIMEOUT);
+        assert_eq!(relay.deadline(), None);
     }
 }

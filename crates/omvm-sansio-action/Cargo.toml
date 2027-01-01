@@ -8,3 +8,6 @@ license.workspace = true
 
 [dependencies]
 omvm-sansio-model = { path = "../omvm-sansio-model" }
+
+[lints]
+workspace = true

@@ -8,14 +8,14 @@ mod time_wait;
 use crate::dns::DnsTcp;
 pub(crate) use flows::TcpFlows;
 pub(crate) use omvm_sansio_netstack::tcp::{
-    ACK, MAX_BUFFER, PSH, RST, Reply, SYN, Segment, reset, seq_after,
+    ACK, Closed, MAX_BUFFER, PSH, RST, SYN, Segment, Seq, reset,
 };
 use omvm_sansio_netstack::tcp::{Input, Tcp as Endpoint};
-use socket::{HostSocket, prepare_stream};
+use socket::{Connect, HostSocket, prepare_stream};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr, TcpStream},
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsFd, BorrowedFd},
     time::{Duration, Instant},
 };
 pub(crate) use time_wait::TimeWait;
@@ -25,12 +25,38 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct Tcp {
     endpoint: Endpoint,
-    host: Option<HostSocket>,
+    upstream: Upstream,
     // The host signalled urgent data that has not been located in its stream yet.
     oob_pending: bool,
-    // Why the host connection attempt failed.
-    connect_error: Option<i32>,
-    dns: Option<DnsTcp>,
+}
+
+/// Where the guest's data goes.
+enum Upstream {
+    Host(HostSocket),
+    /// The gateway terminates TCP. Only non-local questions need a resolver.
+    Dns {
+        dns: DnsTcp,
+        resolver: Option<HostSocket>,
+    },
+    /// TIME_WAIT holds no host resources.
+    Released,
+}
+
+impl Upstream {
+    fn host(&self) -> Option<&HostSocket> {
+        match self {
+            Self::Host(host) => Some(host),
+            Self::Dns { resolver, .. } => resolver.as_ref(),
+            Self::Released => None,
+        }
+    }
+
+    fn dns(&self) -> Option<&DnsTcp> {
+        match self {
+            Self::Dns { dns, .. } => Some(dns),
+            Self::Host(_) | Self::Released => None,
+        }
+    }
 }
 
 impl Tcp {
@@ -39,51 +65,55 @@ impl Tcp {
         target: SocketAddr,
         local: u16,
         syn: Segment<'_>,
-        isn: u32,
+        isn: Seq,
         mtu: u16,
         now: Instant,
     ) -> io::Result<Self> {
         let host = HostSocket::connect(target, Some(local), now + CONNECT_TIMEOUT)?;
-        Ok(Self::new(Some(host), Endpoint::passive(syn, isn, mtu)))
+        Ok(Self::new(
+            Upstream::Host(host),
+            Endpoint::passive(syn, isn, mtu),
+        ))
     }
 
     pub(crate) fn outbound_dns(
         targets: Vec<SocketAddr>,
         gateway: Ipv4Addr,
         syn: Segment<'_>,
-        isn: u32,
+        isn: Seq,
         mtu: u16,
         now: Instant,
     ) -> Self {
-        // The gateway terminates TCP locally. Only non-local questions need a resolver.
-        let mut tcp = Self::new(None, Endpoint::framed(syn, isn, mtu));
-        tcp.dns = Some(DnsTcp::new(targets, gateway, now));
-        tcp
+        let upstream = Upstream::Dns {
+            dns: DnsTcp::new(targets, gateway, now),
+            resolver: None,
+        };
+        Self::new(upstream, Endpoint::framed(syn, isn, mtu))
     }
 
-    pub(crate) fn inbound(stream: TcpStream, isn: u32, mtu: u16) -> io::Result<Self> {
+    pub(crate) fn inbound(stream: TcpStream, isn: Seq, mtu: u16) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
-        prepare_stream(stream.as_raw_fd())?;
+        prepare_stream(stream.as_fd())?;
         Ok(Self::new(
-            Some(HostSocket::connected(stream)),
+            Upstream::Host(HostSocket::connected(stream)),
             Endpoint::active(isn, mtu),
         ))
     }
 
-    fn new(host: Option<HostSocket>, endpoint: Endpoint) -> Self {
+    fn new(upstream: Upstream, endpoint: Endpoint) -> Self {
         Self {
             endpoint,
-            host,
+            upstream,
             oob_pending: false,
-            connect_error: None,
-            dns: None,
         }
     }
 
     pub(crate) fn events(&self) -> libc::c_short {
-        let Some(host) = &self.host else { return 0 };
-        if host.deadline.is_some() {
+        let Some(host) = self.upstream.host() else {
+            return 0;
+        };
+        if host.connect_deadline().is_some() {
             return libc::POLLOUT;
         }
         if !self.endpoint.can_transfer() {
@@ -102,20 +132,16 @@ impl Tcp {
     }
 
     pub(crate) fn local_port(&self) -> Option<u16> {
-        Some(self.host.as_ref()?.stream.local_addr().ok()?.port())
+        Some(self.upstream.host()?.stream.local_addr().ok()?.port())
     }
 
     /// The error of a failed host connection attempt and the sequence number of the
     /// guest's SYN.
-    pub(crate) fn connect_error(&self) -> Option<(i32, u32)> {
-        Some((
-            self.connect_error?,
-            self.endpoint.next_receive().wrapping_sub(1),
-        ))
-    }
-
-    fn connect_deadline(&self) -> Option<Instant> {
-        self.host.as_ref()?.deadline
+    pub(crate) fn connect_error(&self) -> Option<(i32, Seq)> {
+        match self.upstream.host()?.connect {
+            Connect::Failed { errno } => Some((errno, self.endpoint.next_receive() - 1)),
+            Connect::Pending { .. } | Connect::Done => None,
+        }
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
@@ -123,8 +149,8 @@ impl Tcp {
             return self.endpoint.deadline();
         }
         [
-            self.connect_deadline(),
-            self.dns.as_ref().map(|dns| dns.idle_deadline),
+            self.upstream.host().and_then(HostSocket::connect_deadline),
+            self.upstream.dns().map(|dns| dns.idle_deadline),
             self.endpoint.deadline(),
         ]
         .into_iter()
@@ -132,12 +158,11 @@ impl Tcp {
         .min()
     }
 
-    pub(crate) fn input(&mut self, segment: Segment<'_>, now: Instant) -> bool {
-        match self.endpoint.input(segment, now) {
-            Input::Closed => return false,
-            Input::Handled => return true,
+    pub(crate) fn input(&mut self, segment: Segment<'_>, now: Instant) -> Result<(), Closed> {
+        match self.endpoint.input(segment, now)? {
+            Input::Handled => return Ok(()),
             Input::Flush { framed } => {
-                if let Some(dns) = &mut self.dns {
+                if let Upstream::Dns { dns, .. } = &mut self.upstream {
                     if segment.has_data_or_fin() {
                         dns.refresh(now);
                     }
@@ -146,84 +171,95 @@ impl Tcp {
                         || (self.endpoint.peer_finished() && !dns.requests.is_empty())
                     {
                         self.endpoint.reset_and_close();
-                        return false;
+                        return Err(Closed);
                     }
                     self.endpoint.reserve_received(dns.requests.len());
                 }
-                if !self.flush_guest_data(now) {
-                    return false;
-                }
+                self.flush_guest_data(now)?;
             }
         }
         self.finish(now, true)
     }
 
-    pub(crate) fn poll(&mut self, events: libc::c_short, bytes: &mut [u8], now: Instant) -> bool {
+    pub(crate) fn poll(
+        &mut self,
+        events: libc::c_short,
+        bytes: &mut [u8],
+        now: Instant,
+    ) -> Result<(), Closed> {
         if self.endpoint.is_time_wait() {
-            return self.deadline().is_some_and(|until| now < until);
+            return match self.deadline() {
+                Some(until) if now < until => Ok(()),
+                _ => Err(Closed),
+            };
         }
         if self
-            .dns
-            .as_ref()
+            .upstream
+            .dns()
             .is_some_and(|dns| now >= dns.idle_deadline)
         {
             self.endpoint.reset_and_close();
-            return false;
+            return Err(Closed);
         }
-        let connecting = self.connect_deadline().is_some();
-        if let Some(host) = &mut self.host
-            && let Err(error) = host.poll_connect(events, now)
-        {
-            if self.dns.is_none() {
-                self.connect_error = Some(error);
-                return false;
+        match &mut self.upstream {
+            Upstream::Host(host) if host.connect_deadline().is_some() => {
+                match host.poll_connect(events, now) {
+                    Connect::Pending { .. } => {}
+                    Connect::Done => {
+                        let _ = crate::icmp::host_error::watch(host.stream.as_fd(), false);
+                        self.endpoint.connected();
+                    }
+                    Connect::Failed { .. } => return Err(Closed),
+                }
             }
-            self.host = None;
+            Upstream::Dns { resolver, .. } => {
+                if let Some(host) = resolver
+                    && let Connect::Failed { .. } = host.poll_connect(events, now)
+                {
+                    *resolver = None;
+                }
+            }
+            Upstream::Host(_) | Upstream::Released => {}
         }
-        if self.dns.is_none() && self.connect_deadline().is_none() && connecting {
-            let _ = crate::icmp::host_error::watch(self.fd(), false);
-            self.endpoint.connected();
-        }
-        match self.endpoint.poll(now) {
-            Input::Closed => return false,
-            Input::Handled => return true,
+        match self.endpoint.poll(now)? {
+            Input::Handled => return Ok(()),
             Input::Flush { .. } => {}
         }
-        if !self.flush_guest_data(now) {
-            return false;
-        }
+        self.flush_guest_data(now)?;
         self.oob_pending |= events & libc::POLLPRI != 0;
-        let read = self.connect_deadline().is_none()
+        let read = self.upstream.host().is_some_and(HostSocket::is_connected)
             && events & (libc::POLLIN | libc::POLLPRI | libc::POLLHUP | libc::POLLERR) != 0
             && self.endpoint.can_transfer();
-        if read && !self.read_socket(bytes, now) {
-            return false;
+        if read {
+            self.read_socket(bytes, now)?;
         }
         self.finish(now, read)
     }
 
-    fn finish(&mut self, now: Instant, send_data: bool) -> bool {
-        let open = self.endpoint.finish(now, send_data);
+    fn finish(&mut self, now: Instant, send_data: bool) -> Result<(), Closed> {
+        self.endpoint.finish(now, send_data)?;
         if self.endpoint.is_time_wait() {
-            self.host = None;
+            self.upstream = Upstream::Released;
         }
-        open
+        Ok(())
     }
 
     /// For DNS, only complete, non-local questions enter `rx`. On connect
     /// failure the same bytes are still queued for the next resolver.
-    fn flush_guest_data(&mut self, now: Instant) -> bool {
-        if self.host.is_none()
+    fn flush_guest_data(&mut self, now: Instant) -> Result<(), Closed> {
+        if let Upstream::Dns {
+            dns,
+            resolver: resolver @ None,
+        } = &mut self.upstream
             && !self.endpoint.received().0.is_empty()
-            && let Some(dns) = &mut self.dns
         {
             let Some(host) = dns.resolvers.find_map(|target| {
                 HostSocket::connect(target, None, now + DNS_CONNECT_TIMEOUT).ok()
             }) else {
                 self.endpoint.reset_and_close();
-                return false;
+                return Err(Closed);
             };
-            self.host = Some(host);
+            *resolver = Some(host);
         }
         self.flush_socket()
     }
@@ -231,22 +267,10 @@ impl Tcp {
     fn tx_room(&self) -> usize {
         self.endpoint
             .tx_room()
-            .saturating_sub(self.dns.as_ref().map_or(0, |dns| dns.responses.len()))
+            .saturating_sub(self.upstream.dns().map_or(0, |dns| dns.responses.len()))
     }
 
-    fn fd(&self) -> RawFd {
-        self.host
-            .as_ref()
-            .expect("socket I/O needs a host connection")
-            .stream
-            .as_raw_fd()
-    }
-}
-
-impl AsRawFd for Tcp {
-    fn as_raw_fd(&self) -> RawFd {
-        self.host
-            .as_ref()
-            .map_or(-1, |host| host.stream.as_raw_fd())
+    pub(crate) fn host_fd(&self) -> Option<BorrowedFd<'_>> {
+        Some(self.upstream.host()?.stream.as_fd())
     }
 }

@@ -2,8 +2,7 @@
 //! sets right after their shebang, the replies of `/omvm-init` on its vsock ports, and
 //! the lines that the host reads from the guest's console. The tests check the scripts
 //! against these definitions.
-use std::fmt::Display;
-use std::fmt::Write as _;
+use std::fmt::{self, Display, Write as _};
 
 /// Starts and stops the guest, as its init. See `vmm`.
 pub const INIT: &str = include_str!("../guest/omvm-init");
@@ -19,9 +18,31 @@ pub const ACTION: &str = include_str!("../guest/omvm-action");
 /// The guest's directory, on a tmpfs, for what omvm sets up at each boot.
 pub const STAGE_DIR: &str = "/run/omvm";
 
-/// `s` as a single-quoted word for the guest's shell.
-pub fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+/// A single word for the guest's shell, including empty arguments.
+pub struct Quoted<'a>(pub &'a str);
+
+impl Display for Quoted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_char('\'')?;
+        let mut rest = self.0;
+        while let Some((before, after)) = rest.split_once('\'') {
+            f.write_str(before)?;
+            f.write_str("'\\''")?;
+            rest = after;
+        }
+        f.write_str(rest)?;
+        f.write_char('\'')
+    }
+}
+
+/// Append positional arguments to a shell command, or build one from scratch.
+pub fn append_args(command: &mut String, args: &[String]) {
+    for arg in args {
+        if !command.is_empty() {
+            command.push(' ');
+        }
+        write!(command, "{}", Quoted(arg)).unwrap();
+    }
 }
 
 /// Text from the guest without control characters, with which the guest could drive the
@@ -107,7 +128,7 @@ impl Variables {
         let (shebang, body) = script.split_once('\n').expect("guest script has a shebang");
         let mut text = format!("{shebang}\n");
         for (Variable(name), value) in &self.assignments {
-            let _ = writeln!(text, "{name}={}", quote(value));
+            writeln!(text, "{name}={}", Quoted(value)).unwrap();
         }
         text.push_str(body);
         text
@@ -237,14 +258,25 @@ mod tests {
 
     #[test]
     fn escapes_shell_arguments() {
-        for value in ["", "abc", "space space", "it's\n$HOME`date`", "'(cmd);*"] {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("printf %s {}", quote(value)))
-                .output()
-                .unwrap();
-            assert_eq!(out.stdout, value.as_bytes());
-        }
+        let args = [
+            "",
+            "abc",
+            "space space",
+            "it's\n$HOME`date`",
+            "'(cmd);*",
+            "''",
+            "末尾'",
+        ]
+        .map(String::from);
+        let mut command = String::new();
+        append_args(&mut command, &args);
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf '%s\\0' {command}"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, format!("{}\0", args.join("\0")).as_bytes());
     }
 
     #[test]

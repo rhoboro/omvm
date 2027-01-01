@@ -6,14 +6,13 @@
 mod dl;
 
 use libc::{c_int, c_void};
-use std::cell::Cell;
 use std::error::Error;
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 /// An opaque libkrun object. Configuration objects are consumed by the object they are
 /// added to, and the worker exits with the VM, so none is destroyed.
@@ -38,6 +37,12 @@ fn bytes(b: &[u8]) -> Bytes {
 
 fn path(p: &Path) -> Bytes {
     bytes(p.as_os_str().as_bytes())
+}
+
+fn checked_handle(op: &str, handle: Handle) -> Result<Handle> {
+    (!handle.is_null())
+        .then_some(handle)
+        .ok_or_else(|| format!("{op}: failed").into())
 }
 
 /// NET_FEATURE_GUEST_CSUM | NET_FEATURE_GUEST_TSO4 for every NIC: without a TSO feature,
@@ -145,6 +150,15 @@ struct VtableHandle {
 }
 
 unsafe extern "C" fn push(message: *mut c_void, piece: Bytes) -> bool {
+    if message.is_null() {
+        return false;
+    }
+    if piece.len == 0 {
+        return true;
+    }
+    if piece.data.is_null() {
+        return false;
+    }
     // SAFETY: `message` is the Vec that `describe` lends for this call, and libkrun
     // passes a valid string.
     unsafe {
@@ -231,6 +245,28 @@ fn parse_version(version: &str) -> Option<[u32; 3]> {
     ])
 }
 
+impl Krun {
+    fn check<T: Outcome>(&self, op: &str, call: impl FnOnce(ErrorOut) -> T) -> Result<T> {
+        checked(op, self.krun_error_message, PUSH_STR, call)
+    }
+}
+
+/// What the guest may do with a disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// The side that opens the connections of a mapped vsock port.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Client {
+    /// libkrun creates the Unix socket.
+    Host,
+    /// The Unix socket must already exist.
+    Guest,
+}
+
 /// One libkrun VM configuration. libkrun copies every string argument during
 /// the call, so the temporary strings below may be dropped right after.
 pub struct Context {
@@ -241,9 +277,13 @@ pub struct Context {
     devices: Handle,
     /// Added to `devices` at `start`, after every port is mapped.
     vsock: Handle,
-    nics: Cell<u32>,
+    nics: u32,
 }
 
+#[expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "every call passes live handles of the loaded library and arguments that outlive the call"
+)]
 impl Context {
     pub fn new() -> Result<Self> {
         let handle = dl::open(SONAME).map_err(|e| format!("load {SUPPORTED}: {e}"))?;
@@ -263,28 +303,27 @@ impl Context {
             .map_err(|e| format!("load libkrun_init from {SUPPORTED}: {e}"))?;
         // SAFETY: libkrun_init.so.0 comes with libkrun 2.
         let init = unsafe { Init::load(init) }?;
-        let mut ctx = Self {
-            vmm: unsafe { (krun.krun_vmm_builder_new)() },
-            payload: ptr::null_mut(),
-            devices: unsafe { (krun.krun_mmio_device_manager_new)() },
-            vsock: ptr::null_mut(),
-            nics: Cell::new(0),
-            krun,
-            init,
-        };
+        let vmm = checked_handle("create VMM builder", unsafe {
+            (krun.krun_vmm_builder_new)()
+        })?;
+        let devices = checked_handle("create MMIO device manager", unsafe {
+            (krun.krun_mmio_device_manager_new)()
+        })?;
         // Warnings and errors, without colors, written to the worker's console log.
         const WARN: u32 = 2;
         const NO_COLOR: u32 = 2;
-        ctx.check("log level", |e| unsafe {
-            (ctx.krun.krun_init_log)(libc::STDERR_FILENO, WARN, NO_COLOR, 0, e)
+        krun.check("log level", |e| unsafe {
+            (krun.krun_init_log)(libc::STDERR_FILENO, WARN, NO_COLOR, 0, e)
         })?;
-        ctx.payload = ctx.check("load libkrunfw 6", |e| unsafe {
-            (ctx.krun.krun_payload_load_krunfw)(e)
+        let payload = krun.check("load libkrunfw 6", |e| unsafe {
+            (krun.krun_payload_load_krunfw)(e)
         })?;
         // The guest's output goes to the worker's stdout and stderr.
-        let console = unsafe { (ctx.krun.krun_console_device_builder)() };
-        ctx.check("add console", |e| unsafe {
-            (ctx.krun.krun_console_builder_add_default_console)(
+        let console = checked_handle("create console builder", unsafe {
+            (krun.krun_console_device_builder)()
+        })?;
+        krun.check("add console", |e| unsafe {
+            (krun.krun_console_builder_add_default_console)(
                 console,
                 libc::STDIN_FILENO,
                 libc::STDOUT_FILENO,
@@ -292,41 +331,46 @@ impl Context {
                 e,
             )
         })?;
-        let console = ctx.check("add console", |e| unsafe {
-            (ctx.krun.krun_console_builder_build)(console, e)
+        let console = krun.check("add console", |e| unsafe {
+            (krun.krun_console_builder_build)(console, e)
         })?;
-        ctx.add_device(console);
-        let rng = ctx.check("add entropy device", |e| unsafe {
-            (ctx.krun.krun_rng_device_new)(e)
+        let rng = krun.check("add entropy device", |e| unsafe {
+            (krun.krun_rng_device_new)(e)
         })?;
-        ctx.add_device(rng);
         // No TSI: without a NIC the guest has no IP networking.
-        ctx.vsock = ctx.check("add vsock", |e| unsafe {
-            (ctx.krun.krun_vsock_device_new)(GUEST_CID, 0, e)
+        let vsock = krun.check("add vsock", |e| unsafe {
+            (krun.krun_vsock_device_new)(GUEST_CID, 0, e)
         })?;
+        let mut ctx = Self {
+            krun,
+            init,
+            vmm,
+            payload,
+            devices,
+            vsock,
+            nics: 0,
+        };
+        ctx.add_device(console);
+        ctx.add_device(rng);
         Ok(ctx)
     }
 
-    fn check<T: Outcome>(&self, op: &str, call: impl FnOnce(ErrorOut) -> T) -> Result<T> {
-        checked(op, self.krun.krun_error_message, PUSH_STR, call)
-    }
-
-    fn add_device(&self, device: Handle) {
+    fn add_device(&mut self, device: Handle) {
         unsafe { (self.krun.krun_mmio_device_manager_add)(self.devices, device) }
     }
 
-    pub fn set_resources(&self, cpus: u8, mem_mib: u32) -> Result<()> {
-        self.check("configure VM", |e| unsafe {
+    pub fn set_resources(&mut self, cpus: u8, mem_mib: u32) -> Result<()> {
+        self.krun.check("configure VM", |e| unsafe {
             (self.krun.krun_vmm_builder_vcpus)(self.vmm, cpus, e)
         })?;
-        self.check("configure VM", |e| unsafe {
+        self.krun.check("configure VM", |e| unsafe {
             (self.krun.krun_vmm_builder_ram_mib)(self.vmm, mem_mib, e)
         })?;
         // Fewer page faults on guest memory: `start` is about 7% faster on x86_64 in nested
         // KVM. Building the VM fails on a kernel without transparent huge pages.
         #[cfg(target_os = "linux")]
         if Path::new("/sys/kernel/mm/transparent_hugepage").exists() {
-            self.check("use huge pages", |e| unsafe {
+            self.krun.check("use huge pages", |e| unsafe {
                 (self.krun.krun_vmm_builder_transparent_huge_pages)(self.vmm, true, e)
             })?;
         }
@@ -335,9 +379,9 @@ impl Context {
 
     /// Gives memory that the guest frees back to the host. macOS otherwise keeps every
     /// page the guest has written to; other hosts already do this and ignore the mode.
-    pub fn reclaim_free_memory(&self) -> Result<()> {
+    pub fn reclaim_free_memory(&mut self) -> Result<()> {
         const REPLACE: u32 = 1;
-        let balloon = self.check("enable memory reclaim", |e| unsafe {
+        let balloon = self.krun.check("enable memory reclaim", |e| unsafe {
             (self.krun.krun_balloon_device_new)(e)
         })?;
         unsafe { (self.krun.krun_balloon_device_set_free_page_reporting_mode)(balloon, REPLACE) };
@@ -349,28 +393,35 @@ impl Context {
     /// with `data`, hiding a host file of the same name, as the workload of libkrun's
     /// init. The kernel consumes the `kernel_params` it knows.
     pub fn set_root(
-        &self,
+        &mut self,
         dir: &Path,
         init: &str,
         data: &'static [u8],
         kernel_params: &[&str],
     ) -> Result<()> {
-        let overlay = unsafe { (self.krun.krun_fs_overlay_new)() };
-        self.check(&format!("add {init} to the root"), |e| unsafe {
-            (self.krun.krun_fs_overlay_add_file)(
-                overlay,
-                bytes(init.as_bytes()),
-                bytes(data),
-                0o700,
-                false,
-                e,
-            )
+        let overlay = checked_handle("create filesystem overlay", unsafe {
+            (self.krun.krun_fs_overlay_new)()
         })?;
-        let config = unsafe { (self.init.krun_init_config_builder)() };
+        self.krun
+            .check(&format!("add {init} to the root"), |e| unsafe {
+                (self.krun.krun_fs_overlay_add_file)(
+                    overlay,
+                    bytes(init.as_bytes()),
+                    bytes(data),
+                    0o700,
+                    false,
+                    e,
+                )
+            })?;
+        let config = checked_handle("create guest init builder", unsafe {
+            (self.init.krun_init_config_builder)()
+        })?;
         let program = format!("/{init}");
         unsafe { (self.init.krun_init_builder_arg)(config, bytes(program.as_bytes())) };
         // Not destroyed: the overlay borrows the config for the life of the VM.
-        let config = unsafe { (self.init.krun_init_builder_build)(config) };
+        let config = checked_handle("build guest init", unsafe {
+            (self.init.krun_init_builder_build)(config)
+        })?;
         checked(
             "set guest init",
             self.init.krun_init_error_message,
@@ -382,13 +433,15 @@ impl Context {
                 (self.krun.krun_payload_append_cmdline)(self.payload, bytes(param.as_bytes()))
             };
         }
-        let root = self.check(&format!("share {}", dir.display()), |e| unsafe {
-            (self.krun.krun_fs_device_new_read_only)(bytes(ROOT_TAG.as_bytes()), path(dir), e)
-        })?;
+        let root = self
+            .krun
+            .check(&format!("share {}", dir.display()), |e| unsafe {
+                (self.krun.krun_fs_device_new_read_only)(bytes(ROOT_TAG.as_bytes()), path(dir), e)
+            })?;
         // Nothing changes `dir` while the VM runs, so the guest keeps file data across
         // opens instead of reading BusyBox again for each command.
         const ALWAYS: u32 = 2;
-        self.check("cache the root", |e| unsafe {
+        self.krun.check("cache the root", |e| unsafe {
             (self.krun.krun_fs_device_set_cache_policy)(root, ALWAYS, e)
         })?;
         unsafe { (self.krun.krun_fs_device_set_overlay)(root, overlay) };
@@ -397,20 +450,20 @@ impl Context {
     }
 
     /// Attaches a raw disk image as a virtio-blk device.
-    pub fn add_disk(&self, name: &str, disk: &Path, read_only: bool) -> Result<()> {
+    pub fn add_disk(&mut self, name: &str, disk: &Path, access: Access) -> Result<()> {
         const RAW: u32 = 0;
-        let device = self.check(&format!("attach {name}"), |e| unsafe {
+        let device = self.krun.check(&format!("attach {name}"), |e| unsafe {
             (self.krun.krun_block_device_new)(bytes(name.as_bytes()), path(disk), RAW, e)
         })?;
+        let read_only = access == Access::ReadOnly;
         unsafe { (self.krun.krun_block_device_set_read_only)(device, read_only) };
         self.add_device(device);
         Ok(())
     }
 
-    /// Connects the guest's vsock `port` to a host Unix socket. With `listen`,
-    /// libkrun creates the socket and the host connects to the guest; otherwise
-    /// the guest connects to an existing host socket.
-    pub fn map_vsock_port(&self, port: u32, socket: &Path, listen: bool) {
+    /// Connects the guest's vsock `port` to a host Unix socket, to which `client` connects.
+    pub fn map_vsock_port(&mut self, port: u32, socket: &Path, client: Client) {
+        let listen = client == Client::Host;
         unsafe {
             (self.krun.krun_vsock_device_add_unix_port)(self.vsock, port, path(socket), listen)
         }
@@ -419,11 +472,12 @@ impl Context {
     /// Adds a virtio-net device with `mac`, whose frames go through `socket`, a datagram
     /// socket, one frame each. libkrun sends no handshake on a socket it is given
     /// (`NET_FLAG_VFKIT` applies only to a path).
-    pub fn add_net(&self, socket: OwnedFd, mac: [u8; 6]) -> Result<()> {
-        let id = format!("net{}", self.nics.replace(self.nics.get() + 1));
+    pub fn add_net(&mut self, socket: OwnedFd, mac: [u8; 6]) -> Result<()> {
+        let id = format!("net{}", self.nics);
+        self.nics += 1;
         // libkrun owns the fd from the call on, also on failure.
         let fd = socket.into_raw_fd();
-        let device = self.check("attach virtio-net", |e| unsafe {
+        let device = self.krun.check("attach virtio-net", |e| unsafe {
             (self.krun.krun_net_device_new_unixgram_fd)(
                 bytes(id.as_bytes()),
                 fd,
@@ -439,22 +493,24 @@ impl Context {
 
     /// Requests nested virtualization. Whether the guest gets /dev/kvm depends
     /// on the host (Apple M3 and macOS 15 or later, or nested KVM on Linux).
-    pub fn enable_nested_virt(&self) {
+    pub fn enable_nested_virt(&mut self) {
         unsafe { (self.krun.krun_vmm_builder_nested_virt)(self.vmm, true) }
     }
 
     /// Boots the VM. On success libkrun exits the process when the guest powers
     /// off, so this only returns on failure.
-    pub fn start(self) -> Result<()> {
+    pub fn start(mut self) -> Result<()> {
         self.add_device(self.vsock);
         unsafe {
             (self.krun.krun_vmm_builder_payload)(self.vmm, self.payload);
             (self.krun.krun_vmm_builder_devices)(self.vmm, self.devices);
         }
-        let vmm = self.check("build VM (check hypervisor access)", |e| unsafe {
-            (self.krun.krun_vmm_builder_build)(self.vmm, e)
-        })?;
-        self.check("enter VM", |e| unsafe {
+        let vmm = self
+            .krun
+            .check("build VM (check hypervisor access)", |e| unsafe {
+                (self.krun.krun_vmm_builder_build)(self.vmm, e)
+            })?;
+        self.krun.check("enter VM", |e| unsafe {
             (self.krun.krun_vmm_run_and_exit)(vmm, e)
         })?;
         Ok(())
@@ -464,6 +520,13 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn null_ffi_handles_are_errors() {
+        assert!(checked_handle("create", ptr::null_mut()).is_err());
+        let handle = 1usize as Handle;
+        assert_eq!(checked_handle("create", handle).unwrap(), handle);
+    }
 
     #[test]
     fn versions_come_from_installed_file_names() {

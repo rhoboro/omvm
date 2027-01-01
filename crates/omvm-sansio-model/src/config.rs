@@ -40,60 +40,79 @@ impl Default for Config {
     }
 }
 
-impl Config {
-    pub fn change_nat(
-        &mut self,
-        nat: bool,
-        removed: &[HostPort],
-        added: &[PortMapping],
-    ) -> Result<()> {
-        let mut mapped: HashSet<_> = self.ports.iter().map(|p| p.host).collect();
-        for host in removed {
-            if !mapped.remove(host) {
-                return Err(err(format!("host port {host} is not mapped")));
-            }
-        }
-        let mut ports: Vec<_> = self
-            .ports
-            .iter()
-            .copied()
-            .filter(|p| mapped.contains(&p.host))
-            .collect();
-        for port in added {
-            if !mapped.insert(port.host) {
-                return Err(err(format!("duplicate host port {}", port.host)));
-            }
-            ports.push(*port);
-        }
-        if !nat && !ports.is_empty() {
-            return Err(err("port mappings require NAT"));
-        }
-        if !nat && !self.host_ports.is_empty() {
-            return Err(err("host ports require NAT"));
-        }
-        self.nat = nat;
-        self.ports = ports;
-        Ok(())
-    }
+#[derive(Default)]
+pub struct NatChanges {
+    pub enabled: Option<bool>,
+    pub added_ports: Vec<PortMapping>,
+    pub removed_ports: Vec<HostPort>,
+    pub added_host_ports: Vec<HostPort>,
+    pub removed_host_ports: Vec<HostPort>,
+}
 
-    /// Changes the host ports. `change_nat` checks them against the NAT setting.
-    pub fn change_host_ports(&mut self, removed: &[HostPort], added: &[HostPort]) -> Result<()> {
-        for port in removed {
-            let Some(i) = self.host_ports.iter().position(|p| p == port) else {
-                return Err(err(format!("host port {port} is not set")));
-            };
-            self.host_ports.remove(i);
+fn unique_ports(ports: impl ExactSizeIterator<Item = HostPort>) -> Result<()> {
+    let mut seen = HashSet::with_capacity(ports.len());
+    for port in ports {
+        if !seen.insert(port) {
+            return Err(err(format!("duplicate host port {port}")));
         }
-        for port in added {
-            if port.number == 53 {
-                return Err(err("host port 53 is the gateway DNS"));
+    }
+    Ok(())
+}
+
+/// Remove before appending, so replacing a port keeps the order of the others.
+fn updated_ports<T: Copy>(
+    current: &[T],
+    removed: &[HostPort],
+    added: &[T],
+    host: impl Fn(&T) -> HostPort,
+    missing: &str,
+) -> Result<Vec<T>> {
+    let mut ports = Vec::with_capacity(current.len() + added.len());
+    if removed.is_empty() {
+        ports.extend_from_slice(current);
+    } else {
+        let mut keep: HashSet<_> = current.iter().map(&host).collect();
+        for &port in removed {
+            if !keep.remove(&port) {
+                return Err(err(format!("host port {port} is not {missing}")));
             }
-            if self.host_ports.contains(port) {
-                return Err(err(format!("duplicate host port {port}")));
-            }
-            self.host_ports.push(*port);
         }
-        Ok(())
+        ports.extend(
+            current
+                .iter()
+                .filter(|port| keep.contains(&host(port)))
+                .copied(),
+        );
+    }
+    ports.extend_from_slice(added);
+    Ok(ports)
+}
+
+impl Config {
+    pub fn with_nat(&self, changes: &NatChanges) -> Result<Self> {
+        let host_ports = updated_ports(
+            &self.host_ports,
+            &changes.removed_host_ports,
+            &changes.added_host_ports,
+            |&p| p,
+            "set",
+        )?;
+        Self::validate_host_ports(&host_ports)?;
+        let ports = updated_ports(
+            &self.ports,
+            &changes.removed_ports,
+            &changes.added_ports,
+            |p| p.host,
+            "mapped",
+        )?;
+        let next = Self {
+            nat: changes.enabled.unwrap_or(self.nat),
+            ports,
+            host_ports,
+            ..*self
+        };
+        next.validate_mappings()?;
+        Ok(next)
     }
 
     pub fn parse(text: &str) -> Result<Self> {
@@ -102,8 +121,6 @@ impl Config {
         if lines.next() != Some(FORMAT) {
             return Err(err("unsupported VM configuration version"));
         }
-        let mut ports = Vec::new();
-        let mut host_ports = Vec::new();
         for line in lines {
             let (k, v) = line
                 .split_once('\t')
@@ -111,8 +128,8 @@ impl Config {
             match k {
                 "cpu" => c.cpu = cpus(v)?,
                 "mem" => c.mem = memory_mib(v.parse()?)?,
-                "port" => ports.extend(port_mappings(v)?),
-                "host-port" => host_ports.extend(self::host_ports(v)?),
+                "port" => c.ports.extend(port_mappings(v)?),
+                "host-port" => c.host_ports.extend(host_ports(v)?),
                 "nat" if v == "off" => c.nat = false,
                 "ssh-agent" if v == "on" => c.ssh_agent = true,
                 "actions" if v == "on" => c.actions = true,
@@ -121,14 +138,39 @@ impl Config {
                 _ => return Err(err("unknown VM configuration field")),
             }
         }
-        c.change_host_ports(&[], &host_ports)?;
-        c.change_nat(c.nat, &[], &ports)?;
+        Self::validate_host_ports(&c.host_ports)?;
+        c.validate_mappings()?;
         Ok(c)
     }
 
+    fn validate_host_ports(ports: &[HostPort]) -> Result<()> {
+        unique_ports(ports.iter().copied())?;
+        if ports.iter().any(|port| port.number == 53) {
+            return Err(err("host port 53 is the gateway DNS"));
+        }
+        Ok(())
+    }
+
+    fn validate_mappings(&self) -> Result<()> {
+        unique_ports(self.ports.iter().map(|port| port.host))?;
+        if !self.nat && !self.ports.is_empty() {
+            return Err(err("port mappings require NAT"));
+        }
+        if !self.nat && !self.host_ports.is_empty() {
+            return Err(err("host ports require NAT"));
+        }
+        Ok(())
+    }
+
     pub fn ports_text(&self) -> String {
-        let ports: Vec<_> = self.ports.iter().map(PortMapping::to_string).collect();
-        ports.join(",")
+        let mut text = String::new();
+        for port in &self.ports {
+            if !text.is_empty() {
+                text.push(',');
+            }
+            write!(text, "{port}").unwrap();
+        }
+        text
     }
 
     pub fn text(&self) -> String {
@@ -192,7 +234,7 @@ fn memory_mib(mib: u32) -> Result<u32> {
     Ok(mib)
 }
 
-pub fn port_mappings(value: &str) -> Result<Vec<PortMapping>> {
+pub fn port_mappings(value: &str) -> Result<impl ExactSizeIterator<Item = PortMapping> + use<>> {
     let (value, protocol) = split_protocol(value)?;
     let (host, guest) = value
         .split_once(':')
@@ -201,20 +243,15 @@ pub fn port_mappings(value: &str) -> Result<Vec<PortMapping>> {
     if host.len() != guest.len() {
         return Err(err("host and guest port ranges must have the same length"));
     }
-    Ok(host
-        .zip(guest)
-        .map(|(number, guest)| PortMapping {
-            host: HostPort { number, protocol },
-            guest,
-        })
-        .collect())
+    Ok(host.zip(guest).map(move |(number, guest)| PortMapping {
+        host: HostPort { number, protocol },
+        guest,
+    }))
 }
 
-pub fn host_ports(value: &str) -> Result<Vec<HostPort>> {
+pub fn host_ports(value: &str) -> Result<impl ExactSizeIterator<Item = HostPort> + use<>> {
     let (range, protocol) = split_protocol(value)?;
-    Ok(port_range(range)?
-        .map(|number| HostPort { number, protocol })
-        .collect())
+    Ok(port_range(range)?.map(move |number| HostPort { number, protocol }))
 }
 
 fn port_range(value: &str) -> Result<RangeInclusive<u16>> {
@@ -263,7 +300,7 @@ mod tests {
     use super::*;
 
     fn mapping(value: &str) -> PortMapping {
-        port_mappings(value).unwrap()[0]
+        port_mappings(value).unwrap().next().unwrap()
     }
 
     #[test]
@@ -278,9 +315,12 @@ mod tests {
         c.ssh_agent = true;
         c.nested = true;
         c.actions = true;
-        c.change_nat(true, &[], &[mapping("2222:22"), mapping("2222:53/udp")])
-            .unwrap();
-        c.change_host_ports(&[], &host_ports("8080-8081/udp").unwrap())
+        c = c
+            .with_nat(&NatChanges {
+                added_ports: vec![mapping("2222:22"), mapping("2222:53/udp")],
+                added_host_ports: host_ports("8080-8081/udp").unwrap().collect(),
+                ..NatChanges::default()
+            })
             .unwrap();
         let text = c.text();
         assert!(text.ends_with("host-port\t8080/udp\nhost-port\t8081/udp\n"));
@@ -336,6 +376,14 @@ mod tests {
         assert!(cpus("33").is_err());
         assert_eq!(memory("512M").unwrap(), 512);
         assert_eq!(memory("16G").unwrap(), 16384);
+        let duplicate = "omvm-1\nhost-port\t8000\nhost-port\t8000\n";
+        assert!(Config::parse(duplicate).is_err());
+        let duplicate_before_gateway = "omvm-1\nhost-port\t53\nhost-port\t8000\nhost-port\t8000\n";
+        let error = match Config::parse(duplicate_before_gateway) {
+            Ok(_) => panic!("duplicate port must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "duplicate host port 8000");
         for bad in [
             "", "M", "512", "255M", "1K", "16g", "-1G", "4194304G", "１Ｇ",
         ] {
@@ -378,16 +426,16 @@ mod tests {
         for bad in ["0/udp", "65536/udp", "1/udp/tcp", "1:2/udp"] {
             assert!(host_ports(bad).is_err(), "{bad}");
         }
-        let mut c = Config::default();
-        c.change_nat(true, &[], &[mapping("12345:80"), mapping("12345:53/udp")])
-            .unwrap();
-        assert!(c.change_nat(true, &[], &[mapping("12345:54/udp")]).is_err());
-        assert!(c.change_nat(true, &[], &[mapping("12345:81/tcp")]).is_err());
+        let text = "omvm-1\nport\t12345:80\nport\t12345:53/udp\n";
+        assert!(Config::parse(text).is_ok());
+        for duplicate in ["12345:54/udp", "12345:81/tcp"] {
+            assert!(Config::parse(&format!("{text}port\t{duplicate}\n")).is_err());
+        }
     }
 
     #[test]
     fn port_ranges() {
-        let ports = port_mappings("1-1024:1-1024/udp").unwrap();
+        let ports: Vec<_> = port_mappings("1-1024:1-1024/udp").unwrap().collect();
         assert_eq!(ports.len(), 1024);
         assert_eq!(ports.first(), Some(&mapping("1:1/udp")));
         assert_eq!(ports.last(), Some(&mapping("1024:1024/udp")));

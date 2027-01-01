@@ -1,4 +1,4 @@
-# Chapter 4: The Base System, Sparse Disks, and Image Management — `src/base.rs`, `src/disk.rs`, `src/image.rs`, `src/atomic_dir.rs`
+# Chapter 4: The Base System, Sparse Disks, and Image Management — `src/base.rs`, `src/base_build.rs`, `src/disk.rs`, `src/image.rs`, `src/atomic_dir.rs`
 
 English | [日本語](../ja/omvm_internals/04-base-disks-and-images.md)
 
@@ -40,7 +40,7 @@ Copy-on-write filesystems (APFS on macOS; Btrfs and XFS on Linux) can create a l
 How does a hard link (`link(2)` / `fs::hard_link`) differ from a CoW clone, and why does `omvm` use both?
 
 - A CoW clone creates a distinct inode with its own metadata that initially points to the same physical blocks. Modifying one file does not affect the other. However, because the inodes are distinct, the host kernel may maintain separate page cache entries for each clone.
-- A hard link creates a second directory entry pointing to the exact same inode. Because `base.img` is attached read-only (`read_only = true`) and never modified after creation, `base::copy` hard-links `base.img` into every VM and image directory. Every running VM on the host therefore shares a single host kernel page cache for the Ubuntu base system.
+- A hard link creates a second directory entry pointing to the exact same inode. Because `base.img` is attached read-only (`Access::ReadOnly`) and never modified after creation, `base::copy` hard-links `base.img` into every VM and image directory. Every running VM on the host therefore shares a single host kernel page cache for the Ubuntu base system.
 
 ### 4. Freezing a Live Filesystem (`fsfreeze`)
 
@@ -73,20 +73,26 @@ pub fn save(path: &Path, contents: &str) -> io::Result<()> {
 fn write_and_rename(path: &Path, contents: &str, sync: bool) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".new");
+    // Left by an interrupted replacement, perhaps with another mode.
     remove_if_exists(Path::new(&tmp))?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.write_all(contents.as_bytes())?;
-    // fsync(2) rather than sync_all, which on macOS also flushes the drive's cache
-    // (F_FULLFSYNC) and slowed `create` by about 10 ms.
-    // SAFETY: fsync takes a descriptor that `file` keeps open.
-    if sync && unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    fs::rename(tmp, path)
+    let result = (|| {
+        file.write_all(contents.as_bytes())?;
+        // fsync(2) rather than sync_all, which on macOS also flushes the drive's cache
+        // (F_FULLFSYNC) and slowed `create` by about 10 ms.
+        // SAFETY: fsync takes a descriptor that `file` keeps open.
+        if sync && unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        fs::rename(&tmp, path)
+    })();
+    result.inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 ```
 
@@ -130,7 +136,13 @@ fn stage(
 
 /// Deletes `dir` after renaming it away, so an interruption never leaves it partial.
 pub fn remove(dir: &Path) -> Result<()> {
-    let trash = dir.with_file_name(format!("{TRASH_PREFIX}{}", std::process::id()));
+    // Named after `dir`, so that trash that cannot be deleted does not keep the others.
+    let name = dir.file_name().expect("removed directories have a name");
+    let trash = dir.with_file_name(format!(
+        "{TRASH_PREFIX}{}-{}",
+        name.display(),
+        std::process::id()
+    ));
     remove_if_exists(&trash)?;
     fs::rename(dir, &trash)?;
     remove_if_exists(&trash).map_err(Into::into)
@@ -138,10 +150,10 @@ pub fn remove(dir: &Path) -> Result<()> {
 ```
 
 1. `publish`: Sweeps any leftover `.staging-*` or `.trash-*` directories, creates `.staging-<PID>`, runs the `fill` closure inside it, and renames it to `dest` only on success.
-2. `remove`: Renames `dir` to `.trash-<PID>` first and then deletes the contents recursively. Even if `rm` is interrupted halfway through, the VM or image name has already vanished atomically, and the next `sweep` cleans up the trash directory.
+2. `remove`: Renames `dir` to `.trash-<NAME>-<PID>` first and then deletes the contents recursively. Even if `rm` is interrupted halfway through, the VM or image name has already vanished atomically, and the next `sweep` cleans up the trash directory.
 3. `replace` and `restore` (used when rebuilding `.base/`): Because `rename(2)` cannot overwrite a non-empty directory, `replace_by_rename` first renames the existing `.base` to `.previous-.base`, then renames `.staging-<PID>` to `.base`, and finally deletes `.previous-.base`. If the process is killed between the two renames, the next call to `restore` sees that `.base` is missing while `.previous-.base` exists, and automatically renames `.previous-.base` back into place.
 
-## 4.3 Building the Ubuntu Base (`src/base.rs`, `guest/omvm-build`)
+## 4.3 Building the Ubuntu Base (`src/base_build.rs`, `guest/omvm-build`)
 
 How can an unprivileged process on macOS or Linux unpack an Ubuntu rootfs into an ext4 image with `root:root` ownership and run `apt-get install openssh-server socat`? macOS cannot mount ext4 at all, and an unprivileged Linux user cannot `mount` or `chown` files to `root`.
 
@@ -149,7 +161,7 @@ How can an unprivileged process on macOS or Linux unpack an Ubuntu rootfs into a
 
 ```mermaid
 sequenceDiagram
-    participant Host as Host (omvm init / base::build_in)
+    participant Host as Host (omvm init / base_build::build_in)
     participant Builder as Throwaway VM (omvm __build)
     participant Script as Guest (/omvm-build)
 
@@ -165,12 +177,12 @@ sequenceDiagram
     Host->>Host: Atomically replace .base/ via atomic_dir::replace
 ```
 
-Let us look at `build_in` in `src/base.rs`:
+Let us look at `build_in` in `src/base_build.rs`:
 
 ```rust
-// src/base.rs
+// src/base_build.rs
 fn build_in(dir: &Path) -> Result<()> {
-    let root = root(dir);
+    let root = base::root(dir);
     fs::create_dir(&root)?;
     let inputs = root.join("build");
     fs::create_dir(&inputs)?;
@@ -187,18 +199,18 @@ fn build_in(dir: &Path) -> Result<()> {
     // guest/omvm-build unpacks this onto the base disk.
     eprintln!("base: downloading Ubuntu Base {UBUNTU_VERSION}");
     download(&inputs.join("ubuntu.tar.gz"), &ubuntu_url(), UBUNTU.sha256)?;
-    disk::format(&disk(dir), DISK_BYTES, LABEL)?;
+    disk::format(&base::disk(dir), DISK_BYTES, base::LABEL)?;
     let (stdout, log) = run_builder(dir)?;
     vmm::remove_nat_files(dir)?;
-    let stdout = String::from_utf8_lossy(&stdout).into_owned();
-    let Some(text) = stdout.trim_end().strip_suffix(DONE) else {
+    let stdout = String::from_utf8_lossy(&stdout);
+    let Some(text) = stdout.trim_end().strip_suffix(base::DONE) else {
         for line in stdout.lines().chain(String::from_utf8_lossy(&log).lines()) {
             eprintln!("{}", printable(line));
         }
         return Err(err("building the Ubuntu base failed"));
     };
     fs::write(versions(dir), printable(text.trim()))?;
-    mark_format(dir)?;
+    base::mark_format(dir)?;
     fs::remove_dir_all(inputs)?;
     prune_boot_root(&root).map_err(Into::into)
 }
@@ -263,7 +275,8 @@ When a user resizes a stopped VM's disk with `omvm update NAME --overlay 40`, ru
 
 ```rust
 // src/disk.rs
-    pub fn resize(self, dir: &Path, size_gib: u32, _guard: &LifecycleGuard) -> Result<bool> {
+    pub fn resize(self, vm: &LifecycleGuard, size_gib: u32) -> Result<bool> {
+        let dir = vm.dir();
         if !self.needs_resize(dir, size_gib)? {
             return Ok(false);
         }
@@ -311,24 +324,26 @@ Finally, let us look at how `image::save` snapshots a VM:
 
 ```rust
 // src/image.rs
-pub fn save(vm: &vm::Vm, name: &str, guard: &LifecycleGuard, shared: &StateGuard) -> Result<()> {
+pub fn save(vm: &vm::LockedVm, name: &str, shared: &StateGuard) -> Result<()> {
     let state = vm.state();
     let dest = path(state, name)?;
     if dest.exists() {
         return Err(err(format!("image {name} already exists")));
     }
+    // The image records the current format, so its VM must have it too.
     vm.config()?;
     let running = vm.running()?;
+    // The image would lack the provisioned marker and hold a half-provisioned system.
     if running && vm.provisioning()? {
         return Err(err("init.sh is running; wait for it to finish"));
     }
     file::create_private_dir(&dir(state))?;
     atomic_dir::publish(&dest, shared, |staged| {
         // The lifecycle lock keeps the base unchanged; only the overlay needs a freeze.
-        let copy_base = || base::copy(&vm.dir(), staged);
-        let copy_overlay = || vm::copy_overlay(&vm.dir(), staged);
+        let copy_base = || base::copy(vm.dir(), staged);
+        let copy_overlay = || vm::copy_overlay(vm.dir(), staged);
         if running {
-            lifecycle::while_frozen(vm, guard, copy_base, copy_overlay)?;
+            lifecycle::while_frozen(vm, copy_base, copy_overlay)?;
         } else {
             copy_base()?;
             copy_overlay()?;
@@ -343,8 +358,7 @@ When the VM is running, `lifecycle::while_frozen` coordinates with the guest's `
 ```rust
 // src/lifecycle/mod.rs
 pub fn while_frozen(
-    vm: &Vm,
-    _guard: &lock::LifecycleGuard,
+    vm: &LockedVm,
     meanwhile: impl FnOnce() -> Result<()>,
     copy: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
@@ -357,12 +371,12 @@ pub fn while_frozen(
     };
     let mut stream = UnixStream::connect(vm.freeze_socket()).map_err(|_| not_frozen())?;
     meanwhile()?;
-    if !receives(&stream, guest::FROZEN, FREEZE_TIMEOUT) {
+    if !sys::receives(&stream, guest::FROZEN, FREEZE_TIMEOUT) {
         return Err(not_frozen());
     }
     let copied = copy();
-    let thawed =
-        stream.write_all(guest::THAW).is_ok() && receives(&stream, guest::THAWED, FREEZE_TIMEOUT);
+    let thawed = stream.write_all(guest::THAW).is_ok()
+        && sys::receives(&stream, guest::THAWED, FREEZE_TIMEOUT);
     copied?;
     if !thawed {
         return Err(err(format!(

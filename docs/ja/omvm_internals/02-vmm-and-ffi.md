@@ -39,6 +39,7 @@ pub fn open(path: &CStr) -> Result<*mut c_void> {
     if why.is_null() {
         return Err("unknown loader error".into());
     }
+    // SAFETY: a non-null dlerror message is NUL-terminated.
     Err(unsafe { CStr::from_ptr(why) }
         .to_string_lossy()
         .into_owned()
@@ -58,8 +59,9 @@ pub unsafe fn symbol<F: Copy>(handle: *mut c_void, name: &str, missing: &str) ->
 
 /// The resolved file of the loaded library that defines `symbol`.
 pub fn file(symbol: *const c_void) -> Result<PathBuf> {
-    // SAFETY: Dl_info is plain data, and dladdr only writes to it.
+    // SAFETY: Dl_info is plain data, valid as zeros.
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: dladdr accepts any address and only writes to `info`.
     if unsafe { libc::dladdr(symbol, &mut info) } == 0 || info.dli_fname.is_null() {
         return Err("cannot find the file of a loaded library".into());
     }
@@ -214,29 +216,37 @@ impl Context {
             .map_err(|e| format!("load libkrun_init from {SUPPORTED}: {e}"))?;
         // SAFETY: libkrun_init.so.0 comes with libkrun 2.
         let init = unsafe { Init::load(init) }?;
-        let mut ctx = Self {
-            vmm: unsafe { (krun.krun_vmm_builder_new)() },
-            payload: ptr::null_mut(),
-            devices: unsafe { (krun.krun_mmio_device_manager_new)() },
-            vsock: ptr::null_mut(),
-            nics: Cell::new(0),
-            krun,
-            init,
-        };
+        let vmm = checked_handle("create VMM builder", unsafe {
+            (krun.krun_vmm_builder_new)()
+        })?;
+        let devices = checked_handle("create MMIO device manager", unsafe {
+            (krun.krun_mmio_device_manager_new)()
+        })?;
         // Warnings and errors, without colors, written to the worker's console log.
         const WARN: u32 = 2;
         const NO_COLOR: u32 = 2;
-        ctx.check("log level", |e| unsafe {
-            (ctx.krun.krun_init_log)(libc::STDERR_FILENO, WARN, NO_COLOR, 0, e)
+        krun.check("log level", |e| unsafe {
+            (krun.krun_init_log)(libc::STDERR_FILENO, WARN, NO_COLOR, 0, e)
         })?;
-        ctx.payload = ctx.check("load libkrunfw 6", |e| unsafe {
-            (ctx.krun.krun_payload_load_krunfw)(e)
+        let payload = krun.check("load libkrunfw 6", |e| unsafe {
+            (krun.krun_payload_load_krunfw)(e)
         })?;
-        // ... adds the console and the entropy device
+        // ... creates the console and the entropy device
         // No TSI: without a NIC the guest has no IP networking.
-        ctx.vsock = ctx.check("add vsock", |e| unsafe {
-            (ctx.krun.krun_vsock_device_new)(GUEST_CID, 0, e)
+        let vsock = krun.check("add vsock", |e| unsafe {
+            (krun.krun_vsock_device_new)(GUEST_CID, 0, e)
         })?;
+        let mut ctx = Self {
+            krun,
+            init,
+            vmm,
+            payload,
+            devices,
+            vsock,
+            nics: 0,
+        };
+        ctx.add_device(console);
+        ctx.add_device(rng);
         Ok(ctx)
     }
 ```
@@ -249,9 +259,9 @@ libkrun 2 は渡されたデバイスだけを VM に接続するため、コン
 // crates/omvm-libkrun/src/lib.rs
     /// Gives memory that the guest frees back to the host. macOS otherwise keeps every
     /// page the guest has written to; other hosts already do this and ignore the mode.
-    pub fn reclaim_free_memory(&self) -> Result<()> {
+    pub fn reclaim_free_memory(&mut self) -> Result<()> {
         const REPLACE: u32 = 1;
-        let balloon = self.check("enable memory reclaim", |e| unsafe {
+        let balloon = self.krun.check("enable memory reclaim", |e| unsafe {
             (self.krun.krun_balloon_device_new)(e)
         })?;
         unsafe { (self.krun.krun_balloon_device_set_free_page_reporting_mode)(balloon, REPLACE) };
@@ -263,28 +273,35 @@ libkrun 2 は渡されたデバイスだけを VM に接続するため、コン
     /// with `data`, hiding a host file of the same name, as the workload of libkrun's
     /// init. The kernel consumes the `kernel_params` it knows.
     pub fn set_root(
-        &self,
+        &mut self,
         dir: &Path,
         init: &str,
         data: &'static [u8],
         kernel_params: &[&str],
     ) -> Result<()> {
-        let overlay = unsafe { (self.krun.krun_fs_overlay_new)() };
-        self.check(&format!("add {init} to the root"), |e| unsafe {
-            (self.krun.krun_fs_overlay_add_file)(
-                overlay,
-                bytes(init.as_bytes()),
-                bytes(data),
-                0o700,
-                false,
-                e,
-            )
+        let overlay = checked_handle("create filesystem overlay", unsafe {
+            (self.krun.krun_fs_overlay_new)()
         })?;
-        let config = unsafe { (self.init.krun_init_config_builder)() };
+        self.krun
+            .check(&format!("add {init} to the root"), |e| unsafe {
+                (self.krun.krun_fs_overlay_add_file)(
+                    overlay,
+                    bytes(init.as_bytes()),
+                    bytes(data),
+                    0o700,
+                    false,
+                    e,
+                )
+            })?;
+        let config = checked_handle("create guest init builder", unsafe {
+            (self.init.krun_init_config_builder)()
+        })?;
         let program = format!("/{init}");
         unsafe { (self.init.krun_init_builder_arg)(config, bytes(program.as_bytes())) };
         // Not destroyed: the overlay borrows the config for the life of the VM.
-        let config = unsafe { (self.init.krun_init_builder_build)(config) };
+        let config = checked_handle("build guest init", unsafe {
+            (self.init.krun_init_builder_build)(config)
+        })?;
         checked(
             "set guest init",
             self.init.krun_init_error_message,
@@ -296,13 +313,15 @@ libkrun 2 は渡されたデバイスだけを VM に接続するため、コン
                 (self.krun.krun_payload_append_cmdline)(self.payload, bytes(param.as_bytes()))
             };
         }
-        let root = self.check(&format!("share {}", dir.display()), |e| unsafe {
-            (self.krun.krun_fs_device_new_read_only)(bytes(ROOT_TAG.as_bytes()), path(dir), e)
-        })?;
+        let root = self
+            .krun
+            .check(&format!("share {}", dir.display()), |e| unsafe {
+                (self.krun.krun_fs_device_new_read_only)(bytes(ROOT_TAG.as_bytes()), path(dir), e)
+            })?;
         // Nothing changes `dir` while the VM runs, so the guest keeps file data across
         // opens instead of reading BusyBox again for each command.
         const ALWAYS: u32 = 2;
-        self.check("cache the root", |e| unsafe {
+        self.krun.check("cache the root", |e| unsafe {
             (self.krun.krun_fs_device_set_cache_policy)(root, ALWAYS, e)
         })?;
         unsafe { (self.krun.krun_fs_device_set_overlay)(root, overlay) };
@@ -321,16 +340,18 @@ libkrun 2 は渡されたデバイスだけを VM に接続するため、コン
 
 ```rust
 // crates/omvm-libkrun/src/lib.rs
-    pub fn start(self) -> Result<()> {
+    pub fn start(mut self) -> Result<()> {
         self.add_device(self.vsock);
         unsafe {
             (self.krun.krun_vmm_builder_payload)(self.vmm, self.payload);
             (self.krun.krun_vmm_builder_devices)(self.vmm, self.devices);
         }
-        let vmm = self.check("build VM (check hypervisor access)", |e| unsafe {
-            (self.krun.krun_vmm_builder_build)(self.vmm, e)
-        })?;
-        self.check("enter VM", |e| unsafe {
+        let vmm = self
+            .krun
+            .check("build VM (check hypervisor access)", |e| unsafe {
+                (self.krun.krun_vmm_builder_build)(self.vmm, e)
+            })?;
+        self.krun.check("enter VM", |e| unsafe {
             (self.krun.krun_vmm_run_and_exit)(vmm, e)
         })?;
         Ok(())
@@ -364,16 +385,18 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
     let actions = config.actions && !rescue;
     // Bind NAT ports in parallel with libkrun setup.
     let nat = subnet
-        .map(|subnet| nat::launch(&vm.dir(), &config, subnet))
+        .map(|subnet| nat::launch(vm.dir(), &config, subnet))
         .transpose()?;
 
-    let ctx = Context::new()?;
+    let mut ctx = Context::new()?;
     ctx.set_resources(config.cpu, config.mem)?;
     ctx.reclaim_free_memory()?;
     if config.nested {
         ctx.enable_nested_virt();
     }
 
+    // Without an ownership record, only the current subnet's DNS line is recognized.
+    // An invalid OMVM_NAT_SUBNET is ignored when NAT is off.
     let dns = subnet
         .or_else(|| NatSubnet::from_env().ok())
         .map(NatSubnet::gateway);
@@ -389,28 +412,28 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
 
     // Storage: the guest mounts these by tag and label in /omvm-init.
     for disk in Disk::ALL {
-        ctx.add_disk(disk.name(), &disk.path(&vm.dir()), false)?;
+        ctx.add_disk(disk.name(), &disk.path(vm.dir()), Access::ReadWrite)?;
     }
-    ctx.add_disk("base", &base::disk(&vm.dir()), true)?;
-    ctx.map_vsock_port(SSH_PORT, &vm.ssh_socket(), true);
-    ctx.map_vsock_port(CONTROL_PORT, &vm.control_socket(), true);
-    ctx.map_vsock_port(FREEZE_PORT, &vm.freeze_socket(), true);
+    ctx.add_disk("base", &base::disk(vm.dir()), Access::ReadOnly)?;
+    ctx.map_vsock_port(SSH_PORT, &vm.ssh_socket(), Client::Host);
+    ctx.map_vsock_port(CONTROL_PORT, &vm.control_socket(), Client::Host);
+    ctx.map_vsock_port(FREEZE_PORT, &vm.freeze_socket(), Client::Host);
 
     if let Some(host) = agent_socket {
         agent::serve(&vm.agent_socket(), host)?;
-        ctx.map_vsock_port(AGENT_PORT, &vm.agent_socket(), false);
+        ctx.map_vsock_port(AGENT_PORT, &vm.agent_socket(), Client::Guest);
     }
     if actions {
-        ctx.map_vsock_port(ACTION_PORT, &vm.action_socket(), false);
+        ctx.map_vsock_port(ACTION_PORT, &vm.action_socket(), Client::Guest);
     }
 
     // The guest names NICs in the order they are added: the NAT's is eth0.
-    let _nat = nat.map(|nat| nat.connect(&ctx)).transpose()?;
+    let _nat = nat.map(|nat| nat.connect(&mut ctx)).transpose()?;
     // A rescue boot leaves the VM's root, and so its names, alone.
     if !rescue {
-        variables.extend(lan::start(&ctx, vm)?);
+        variables.extend(lan::start(&mut ctx, vm)?);
     }
-    set_root(&ctx, &vm.dir(), guest::INIT, variables)?;
+    set_root(&mut ctx, vm.dir(), guest::INIT, variables)?;
     ctx.start()
 }
 ```
@@ -418,12 +441,14 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
 この約60行の関数に、VM の全構成が凝縮されています。処理の順番にも細やかな工夫があります。
 
 1. `omvm __nat` 子プロセスの先行起動：`Context::new()` で `libkrun` を `dlopen` するよりも前に、`nat::launch` で NAT 子プロセス（`omvm __nat`）をスポーンしています。子プロセス側でのポート転送リスナーのバインドや初期化の裏で `libkrun` のロード、コンテキスト設定、ディスクや vsock の登録を並列に進め、最後の `Pending::connect` で準備完了シグナルを待って NIC ソケットを渡しています。
-2. ディスクの登録：`Disk::ALL`（`overlay.img` と `storage.img`）を読み書き可能（`read_only = false`）で、`base.img` を読み取り専用（`read_only = true`）で登録します。
+2. ディスクの登録：`Disk::ALL`（`overlay.img` と `storage.img`）を読み書き可能（`Access::ReadWrite`）で、`base.img` を読み取り専用（`Access::ReadOnly`）で登録します。
 3. vsock ポートのマッピング：
-   - ホストからゲストへ接続する3つのポート（`22` → `ssh.sock`、`6002` → `ctl.sock`、`6003` → `freeze.sock`）は `listen = true` で登録します。これらは `libkrun` がホスト上に Unix ソケットファイルを作成して待ち受けます。
-   - ゲストからホストへ接続する2つのポート（`6001` → ワーカーが作った `agent.sock`、`6004` → ワーカーが作った `action.sock`）は `listen = false` で登録します。
+   - ホストからゲストへ接続する3つのポート（`22` → `ssh.sock`、`6002` → `ctl.sock`、`6003` → `freeze.sock`）は `Client::Host` で登録します。これらは `libkrun` がホスト上に Unix ソケットファイルを作成して待ち受けます。
+   - ゲストからホストへ接続する2つのポート（`6001` → ワーカーが作った `agent.sock`、`6004` → ワーカーが作った `action.sock`）は `Client::Guest` で登録します。
 4. NIC の追加順序：ゲストの Linux カーネルは、追加された順に `eth0`、`eth1`、`eth2`... とインターフェース名を付けます。まず NAT の NIC を `Pending::connect` で追加して `eth0` とし、続いてプライベートネットワークの NIC を追加します（プライベートネットワーク側は MAC アドレスでインターフェースを識別するため、何番になっても問題ありません）。
 5. カーネルパラメータ `cryptomgr.notests=1`：Linux カーネルは起動時に暗号アルゴリズム（AES や SHA など）の自己診断テストを実行しますが、これに毎回約 40 ミリ秒かかります。Kata Containers などの軽量 VM と同様、この自己診断をスキップすることで起動時間を短縮しています。
+
+`worker` は `run` を呼ぶ前に、`SIGTERM` を待つスレッドも起動します（`stop_on_term`）。シグナルを受けると、`omvm stop` と同じ停止要求を `ctl.sock` に送るので、ゲストはページキャッシュを書き戻してから電源を切ります。起動中などでゲストが要求を受け付けなければ、ワーカーはすぐに終了します。macOS では、「アプリのバックグラウンドアクティビティ」でオフのアプリを終了すると、そのアプリの SSH 接続から起動したワーカーに `loginwindow` が `SIGTERM` を送ります。
 
 ## 2.5 スクリプトへの変数埋め込みとインメモリ提供（`src/guest.rs`）
 
@@ -435,8 +460,8 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
 
 ```rust
 // src/vmm/mod.rs
-fn set_root(ctx: &Context, dir: &Path, script: &str, variables: Variables) -> Result<()> {
-    // libkrun reads the script for the life of the VM, which is the life of this process.
+fn set_root(ctx: &mut Context, dir: &Path, script: &str, variables: Variables) -> Result<()> {
+    // libkrun borrows the script for the lifetime of this worker process.
     let init = variables.after_shebang(script).leak();
     ctx.set_root(
         &base::root(dir),
@@ -451,9 +476,21 @@ fn set_root(ctx: &Context, dir: &Path, script: &str, variables: Variables) -> Re
 
 ```rust
 // src/guest.rs
-/// `s` as a single-quoted word for the guest's shell.
-pub fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+/// A single word for the guest's shell, including empty arguments.
+pub struct Quoted<'a>(pub &'a str);
+
+impl Display for Quoted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_char('\'')?;
+        let mut rest = self.0;
+        while let Some((before, after)) = rest.split_once('\'') {
+            f.write_str(before)?;
+            f.write_str("'\\''")?;
+            rest = after;
+        }
+        f.write_str(rest)?;
+        f.write_char('\'')
+    }
 }
 
 impl Variables {
@@ -467,7 +504,7 @@ impl Variables {
         let (shebang, body) = script.split_once('\n').expect("guest script has a shebang");
         let mut text = format!("{shebang}\n");
         for (Variable(name), value) in &self.assignments {
-            let _ = writeln!(text, "{name}={}", quote(value));
+            writeln!(text, "{name}={}", Quoted(value)).unwrap();
         }
         text.push_str(body);
         text

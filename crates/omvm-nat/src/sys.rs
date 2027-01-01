@@ -3,7 +3,7 @@
 use std::{
     io,
     net::{Ipv4Addr, UdpSocket},
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd},
 };
 
 pub(crate) fn retryable(error: &io::Error) -> bool {
@@ -13,26 +13,56 @@ pub(crate) fn retryable(error: &io::Error) -> bool {
     )
 }
 
+/// This host's interface addresses, freed on drop.
+struct Interfaces(*mut libc::ifaddrs);
+
+impl Interfaces {
+    fn list() -> io::Result<Self> {
+        let mut list = std::ptr::null_mut();
+        // SAFETY: getifaddrs stores a list that stays valid until freeifaddrs.
+        if unsafe { libc::getifaddrs(&mut list) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(list))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &libc::ifaddrs> {
+        // SAFETY: the list lives as long as `self`, and its links are null or valid.
+        let first = unsafe { self.0.as_ref() };
+        // SAFETY: as above.
+        std::iter::successors(first, |entry| unsafe { entry.ifa_next.as_ref() })
+    }
+}
+
+impl Drop for Interfaces {
+    fn drop(&mut self) {
+        // SAFETY: the list came from getifaddrs and is freed once.
+        unsafe { libc::freeifaddrs(self.0) };
+    }
+}
+
+/// The address family of an entry of `Interfaces`.
+fn family(entry: &libc::ifaddrs) -> Option<libc::c_int> {
+    // SAFETY: an entry's address is null or valid.
+    let address = unsafe { entry.ifa_addr.as_ref() }?;
+    Some(address.sa_family.into())
+}
+
+/// The IPv4 address of an entry of `Interfaces`.
+fn ipv4(entry: &libc::ifaddrs) -> Option<Ipv4Addr> {
+    if family(entry)? != libc::AF_INET {
+        return None;
+    }
+    // SAFETY: an AF_INET address is a sockaddr_in.
+    let address = unsafe { *entry.ifa_addr.cast::<libc::sockaddr_in>() };
+    Some(Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()))
+}
+
 /// Whether `ip` is an address of one of this host's interfaces. An error counts as yes.
 pub(crate) fn is_host_address(ip: Ipv4Addr) -> bool {
-    let mut list = std::ptr::null_mut();
-    // SAFETY: getifaddrs returns a list that stays valid until freeifaddrs.
-    if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return true;
-    }
-    let mut found = false;
-    let mut cursor = list;
-    while let Some(entry) = unsafe { cursor.as_ref() } {
-        if let Some(address) = unsafe { entry.ifa_addr.as_ref() }
-            && i32::from(address.sa_family) == libc::AF_INET
-        {
-            let address = unsafe { *entry.ifa_addr.cast::<libc::sockaddr_in>() };
-            found |= address.sin_addr.s_addr == u32::from_ne_bytes(ip.octets());
-        }
-        cursor = entry.ifa_next;
-    }
-    unsafe { libc::freeifaddrs(list) };
-    found
+    Interfaces::list().map_or(true, |list| {
+        list.iter().any(|entry| ipv4(entry) == Some(ip))
+    })
 }
 
 pub(crate) fn sockaddr(ip: Ipv4Addr, port: u16) -> libc::sockaddr_in {
@@ -49,7 +79,7 @@ pub(crate) fn sockaddr(ip: Ipv4Addr, port: u16) -> libc::sockaddr_in {
 }
 
 pub(crate) fn set_option(
-    fd: RawFd,
+    fd: BorrowedFd<'_>,
     level: libc::c_int,
     option: libc::c_int,
     value: libc::c_int,
@@ -57,7 +87,7 @@ pub(crate) fn set_option(
     // SAFETY: the option value is a c_int that outlives the call.
     let result = unsafe {
         libc::setsockopt(
-            fd,
+            fd.as_raw_fd(),
             level,
             option,
             (&value as *const libc::c_int).cast(),
@@ -71,37 +101,23 @@ pub(crate) fn set_option(
     }
 }
 
-pub(crate) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
-    // SAFETY: fcntl only reads and sets the descriptor's status flags.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 pub(crate) fn prepare_udp(socket: &UdpSocket) -> io::Result<()> {
     socket.set_nonblocking(true)?;
     // macOS defaults to a 9 KiB UDP send buffer, which drops datagrams of a burst. On
     // failure the default buffer remains.
     if cfg!(target_os = "macos") {
-        let _ = set_option(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            1 << 20,
-        );
+        let _ = set_option(socket.as_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, 1 << 20);
     }
     Ok(())
 }
 
 /// Binds to `port` on every local address; 0 picks a free port.
-pub(crate) fn bind_any(fd: RawFd, port: u16) -> io::Result<()> {
+pub(crate) fn bind_any(fd: BorrowedFd<'_>, port: u16) -> io::Result<()> {
     let address = sockaddr(Ipv4Addr::UNSPECIFIED, port);
     // SAFETY: the address outlives the call.
     let result = unsafe {
         libc::bind(
-            fd,
+            fd.as_raw_fd(),
             (&address as *const libc::sockaddr_in).cast(),
             size_of_val(&address) as libc::socklen_t,
         )
@@ -115,7 +131,7 @@ pub(crate) fn bind_any(fd: RawFd, port: u16) -> io::Result<()> {
 
 /// Sends with this TTL and DF bit. `current` caches the last setting.
 pub(crate) fn set_path(
-    fd: RawFd,
+    fd: BorrowedFd<'_>,
     current: &mut Option<(u8, bool)>,
     ttl: u8,
     df: bool,
@@ -152,37 +168,18 @@ pub(crate) fn interface_mtu(dst: Ipv4Addr) -> Option<u16> {
     let SocketAddr::V4(local) = probe.local_addr().ok()? else {
         return None;
     };
-    let mut list = std::ptr::null_mut();
-    // SAFETY: getifaddrs returns a list that stays valid until freeifaddrs.
-    if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return None;
-    }
-    let (mut name, mut links) = (None, Vec::new());
-    let mut cursor = list;
-    while let Some(entry) = unsafe { cursor.as_ref() } {
-        if let Some(address) = unsafe { entry.ifa_addr.as_ref() } {
-            let entry_name = unsafe { CStr::from_ptr(entry.ifa_name) };
-            match i32::from(address.sa_family) {
-                libc::AF_INET
-                    if unsafe {
-                        (*entry.ifa_addr.cast::<libc::sockaddr_in>())
-                            .sin_addr
-                            .s_addr
-                    } == u32::from_ne_bytes(local.ip().octets()) =>
-                {
-                    name = Some(entry_name.to_owned());
-                }
-                libc::AF_LINK if !entry.ifa_data.is_null() => {
-                    let mtu = unsafe { (*entry.ifa_data.cast::<libc::if_data>()).ifi_mtu };
-                    links.push((entry_name.to_owned(), mtu));
-                }
-                _ => {}
-            }
-        }
-        cursor = entry.ifa_next;
-    }
-    unsafe { libc::freeifaddrs(list) };
-    let name = name?;
-    let (_, mtu) = links.into_iter().find(|(link, _)| *link == name)?;
+    let interfaces = Interfaces::list().ok()?;
+    // SAFETY: an entry's name is a NUL-terminated string.
+    let name = |entry: &libc::ifaddrs| unsafe { CStr::from_ptr(entry.ifa_name) }.to_owned();
+    let routed = interfaces
+        .iter()
+        .filter(|entry| ipv4(entry) == Some(*local.ip()))
+        .last()
+        .map(name)?;
+    let link = interfaces.iter().find(|entry| {
+        family(entry) == Some(libc::AF_LINK) && !entry.ifa_data.is_null() && name(entry) == routed
+    })?;
+    // SAFETY: the data of an AF_LINK entry is an if_data.
+    let mtu = unsafe { (*link.ifa_data.cast::<libc::if_data>()).ifi_mtu };
     u16::try_from(mtu).ok()
 }

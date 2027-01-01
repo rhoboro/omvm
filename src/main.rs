@@ -12,6 +12,7 @@ mod action;
 mod args;
 mod atomic_dir;
 mod base;
+mod base_build;
 mod commands;
 mod completion;
 mod disk;
@@ -20,6 +21,7 @@ mod guest;
 mod guest_script;
 mod image;
 mod lifecycle;
+mod loader;
 mod lock;
 mod name;
 mod network;
@@ -196,8 +198,8 @@ fn command(action: &str, mut args: Args) -> Result<()> {
         "import" => commands::import(&config_dir, &state, &args.last("NAME")?),
         "stats" => {
             let name = args.required("NAME")?;
-            let (interval, count) = args.stats()?;
-            match commands::stats(&Vm::load(&state, &name)?, interval, count)? {}
+            let options = args.stats()?;
+            match commands::stats(&Vm::load(&state, &name)?, &options)? {}
         }
         "ssh" => {
             let name = args.last("NAME")?;
@@ -205,8 +207,8 @@ fn command(action: &str, mut args: Args) -> Result<()> {
         }
         "exec" => {
             let name = args.required("NAME")?;
-            let (stdin, tty, command) = args.exec_command()?;
-            match commands::exec(&Vm::load(&state, &name)?, stdin, tty, &command)? {}
+            let options = args.exec_command()?;
+            match commands::exec(&Vm::load(&state, &name)?, &options)? {}
         }
         "forward" => {
             let name = args.required("NAME")?;

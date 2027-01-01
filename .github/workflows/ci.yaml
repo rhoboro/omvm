@@ -42,12 +42,36 @@ jobs:
         with:
           persist-credentials: false
       - run: sh tests/guest_action.sh
+      - run: sh tests/guest_resolv.sh
       - name: Allow access to /dev/kvm
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - run: sh tests/setup-linux.sh
-      - run: tests/e2e.sh base ssh net network docker image update scripts lifecycle actions
+      - run: tests/e2e.sh base
         env:
           OMVM_BIN: ${{ github.workspace }}/target/release/omvm
+          OMVM_E2E_SAVE_BASE: ${{ runner.temp }}/base
+      - name: Run the other groups in parallel
+        shell: bash
+        run: |
+          sets=("docker lifecycle" "net update scripts" "network image ssh actions")
+          pids=()
+          for i in "${!sets[@]}"; do
+            # shellcheck disable=SC2086 # One argument per group.
+            tests/e2e.sh ${sets[i]} >"$RUNNER_TEMP/e2e-$i.log" 2>&1 &
+            pids+=("$!")
+          done
+          status=0
+          for i in "${!sets[@]}"; do
+            result=PASS
+            wait "${pids[i]}" || { result=FAIL; status=1; }
+            echo "::group::$result ${sets[i]}"
+            cat "$RUNNER_TEMP/e2e-$i.log"
+            echo '::endgroup::'
+          done
+          exit "$status"
+        env:
+          OMVM_BIN: ${{ github.workspace }}/target/release/omvm
+          OMVM_E2E_BASE: ${{ runner.temp }}/base
