@@ -5,9 +5,13 @@
 //! concurrent changes and restarts never leave older names behind.
 use super::Change;
 use crate::guest;
-use crate::{Result, err, file, lock, parallel, ssh, vm::Vm, wait};
+use crate::{
+    Result, err, file, parallel, ssh,
+    vm::{LockedVm, Vm},
+    wait,
+};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::Stdio;
 use std::thread;
@@ -41,19 +45,14 @@ pub fn retry(state: &Path, name: &str) -> Result<()> {
 
 /// Updates `vms`, up to MAX_PARALLEL_UPDATES at a time.
 fn update_all(state: &Path, vms: &[&str]) -> Result<()> {
-    let failures: Vec<String> = parallel::map(vms, MAX_PARALLEL_UPDATES, |vm| {
+    let results = parallel::map(vms, MAX_PARALLEL_UPDATES, |vm| {
         update(state, vm).map_err(|e| format!("{vm} ({e})"))
-    })
-    .into_iter()
-    .filter_map(|r| r.err())
-    .collect();
-    if failures.is_empty() {
-        return Ok(());
-    }
-    Err(err(format!(
-        "the networks were saved, but /etc/hosts was not updated in: {}; their next start updates it",
-        failures.join(", ")
-    )))
+    });
+    parallel::failed(
+        "the networks were saved, but /etc/hosts was not updated in",
+        results.into_iter().filter_map(|r| r.err()),
+    )
+    .map_err(|e| err(format!("{e}; their next start updates it")))
 }
 
 /// Writes the latest names to VM `name` if it runs.
@@ -77,8 +76,8 @@ fn update(state: &Path, name: &str) -> Result<()> {
     }
     match push(&vm, input) {
         Ok(()) => {
-            if let Ok(guard) = lock::lifecycle(state, name) {
-                record(&vm, latest.generation, &guard);
+            if let Ok(vm) = vm.lock() {
+                record(&vm, latest.generation);
             }
             Ok(())
         }
@@ -92,7 +91,7 @@ fn update(state: &Path, name: &str) -> Result<()> {
 /// a network. `/omvm-init` logs it before sshd starts, so the first such line of the
 /// console, which each start creates anew, is its own; later ones may come from guest
 /// processes. Without it, the previous note, which is no newer, stays.
-pub fn record_boot(vm: &Vm, guard: &lock::LifecycleGuard) {
+pub fn record_boot(vm: &LockedVm) {
     let Ok(networks) = super::load(vm.state()) else {
         return;
     };
@@ -106,14 +105,14 @@ pub fn record_boot(vm: &Vm, guard: &lock::LifecycleGuard) {
         .and_then(|g| g.parse().ok())
         .filter(|&g| g <= networks.generation);
     if let Some(generation) = generation {
-        record(vm, generation, guard);
+        record(vm, generation);
     }
 }
 
 /// Notes that VM `vm`'s guest has the names of `generation` or later, unless a newer
 /// generation is noted. Without the note, the addresses its old names point at stay
 /// unassigned for longer.
-fn record(vm: &Vm, generation: u64, _guard: &lock::LifecycleGuard) {
+fn record(vm: &LockedVm, generation: u64) {
     if generation > recorded(vm) {
         let _ = file::replace(&vm.hosts_generation(), &format!("{generation}\n"));
     }
@@ -132,22 +131,24 @@ pub(super) fn applied(state: &Path, name: &str) -> Option<u64> {
 }
 
 fn running(vm: &Vm) -> Result<bool> {
-    let _guard = lock::lifecycle(vm.state(), vm.name())?;
+    let vm = vm.clone().lock()?;
     Ok(vm.running()? && !vm.rescue().exists())
 }
 
 /// Runs the guest's hosts script with `input` over SSH, without starting the VM.
 fn push(vm: &Vm, input: String) -> Result<()> {
-    let script = format!("sudo -n sh -c {}", guest::quote(&super::hosts_script()));
+    let script = format!("sudo -n sh -c {}", guest::Quoted(&super::hosts_script()));
+    let (reader, mut writer) = io::pipe()?;
+    // Start the writer first so a thread creation failure cannot orphan SSH.
+    // The guest may close stdin early if it already has a newer generation.
+    thread::Builder::new().spawn(move || writer.write_all(input.as_bytes()))?;
     let mut child = ssh::command_running(vm, None, false)?
         .arg(script)
-        .stdin(Stdio::piped())
+        .stdin(reader)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    // Beside the wait, so the timeout covers it. A failed write shows in the exit status.
-    thread::spawn(move || stdin.write_all(input.as_bytes()));
+
     let timed_out = format!("timed out after {}s", TIMEOUT.as_secs());
     if let Err(e) = wait::until(TIMEOUT, &timed_out, || Ok(child.try_wait()?.is_some())) {
         let _ = child.kill();
@@ -175,9 +176,8 @@ mod tests {
 
     #[test]
     fn only_the_first_generation_line_of_the_boot_counts() {
-        let vm = crate::vm::scratch("record-boot");
+        let vm = crate::vm::scratch("record-boot").lock().unwrap();
         let state = vm.state();
-        fs::create_dir(state.join(lock::DIR)).unwrap();
         let nat = crate::vmm::NatSubnet::DEFAULT.subnet();
         let joined = crate::network::change(state, |networks| {
             networks.create("net", None, nat)?;
@@ -185,7 +185,6 @@ mod tests {
         });
         assert_eq!(joined.unwrap().after.generation, 1);
         let console = vm.console_log();
-        let guard = lock::lifecycle(state, vm.name()).unwrap();
         let written = guest::HOSTS_WRITTEN;
         // Beyond the networks' generation, and then followed by a guest process's line.
         for (log, recorded_after) in [
@@ -193,7 +192,7 @@ mod tests {
             (format!("boot\n{written}1\n{written}9\n"), 1),
         ] {
             fs::write(&console, log).unwrap();
-            record_boot(&vm, &guard);
+            record_boot(&vm);
             assert_eq!(recorded(&vm), recorded_after);
         }
         fs::remove_dir_all(state).unwrap();

@@ -6,7 +6,7 @@
 
 ## 10.1 外部クレートを使わない引数パーサとシェル補完（`src/args.rs`, `src/completion.rs`）
 
-Rust の CLI ツールでは `clap` などのパーサクレートを使うのが一般的ですが、`omvm` はコンパイル時間の短縮、バイナリサイズの最小化、そしてエラーメッセージや挙動の完全な制御のために、`src/args.rs`（約350行）で独自の引数パーサを実装しています。
+Rust の CLI ツールでは `clap` などのパーサクレートを使うのが一般的ですが、`omvm` はコンパイル時間の短縮、バイナリサイズの最小化、そしてエラーメッセージや挙動の完全な制御のために、`src/args.rs` で独自の引数パーサを実装しています。
 
 ### `Args` と `VmFlags` による型安全なパース（`src/args.rs`）
 
@@ -95,22 +95,25 @@ VM・イメージ・ネットワークの名前を補完するとき、`completi
 ```rust
 // src/commands.rs
 pub fn update(state: &Path, name: &str, options: &VmFlags) -> Result<()> {
-    let (vm, guard) = locked_vm(state, name)?;
-    if vm.running()? {
-        return Err(err("stop the VM before updating it"));
-    }
+    let vm = LockedVm::load(state, name)?.into_stopped()?;
     let current = vm.config()?;
-    let mut config = current.clone();
     // Before anything is saved, so invalid settings or networks change nothing.
-    options.apply(&mut config)?;
+    let config = options.updated(&current)?;
     if let Some(nets) = options.networks() {
         // On a copy, which also finds networks without a free address.
         network::set(state, &mut network::load(state)?, name, nets)?;
     }
     let changed = (config != current).then_some(&config);
-    let change = apply_update(&vm, options, changed, &guard)?;
+    let applied = apply_settings(&vm, options, changed)?;
+    let vm = vm.into_locked();
+    let change = match options.networks() {
+        Some(nets) => {
+            join(&vm, nets).map_err(|e| with_applied(format!("change networks: {e}"), &applied))?
+        }
+        None => None,
+    };
     display::print_settings(&vm, &config);
-    drop(guard);
+    drop(vm);
     match change {
         Some(change) => change.sync(state),
         None if options.networks().is_some() => network::sync::retry(state, name),
@@ -119,7 +122,7 @@ pub fn update(state: &Path, name: &str, options: &VmFlags) -> Result<()> {
 }
 ```
 
-そこで、ディスクやファイルを一切触る前に、メモリ上の `config` と `Networks` のコピーに対して `options.apply` と `set` を走らせて事前検証しています。それでもなお、2つ目のディスクのリサイズ中などにディスクフル等で失敗した場合には、`with_applied` 関数によって「失敗する前に適用完了したディスクリサイズ（`Applied before failure: overlay=40 GiB`）」をエラーメッセージに明記するようになっています。
+そこで、ディスクやファイルを一切触る前に、メモリ上で `options.updated` による新しい `config` の作成と、`Networks` のコピーに対する `set` を行って事前検証しています。それでもなお、2つ目のディスクのリサイズ中などにディスクフル等で失敗した場合には、`with_applied` 関数によって「失敗する前に適用したディスクのリサイズや設定（`Applied before failure: overlay=40 GiB, VM config`）」をエラーメッセージに明記するようになっています。
 
 ### 2. スコープ付きスレッドによる上限付き並列マップ（`src/parallel.rs`）
 
@@ -132,6 +135,10 @@ pub fn update(state: &Path, name: &str, options: &VmFlags) -> Result<()> {
 /// Runs `run` on each of `items`, up to `limit` at a time, and returns the results in
 /// the order of `items`.
 pub fn map<T: Sync, R: Send>(items: &[T], limit: usize, run: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = items.len().min(limit);
+    if workers <= 1 {
+        return items.iter().map(run).collect();
+    }
     let next = AtomicUsize::new(0);
     let worker = || {
         let mut results = Vec::new();
@@ -143,22 +150,25 @@ pub fn map<T: Sync, R: Send>(items: &[T], limit: usize, run: impl Fn(&T) -> R + 
             results.push((i, run(item)));
         }
     };
-    let mut results: Vec<(usize, R)> = thread::scope(|scope| {
-        let workers: Vec<_> = (0..items.len().min(limit))
-            .map(|_| scope.spawn(worker))
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|w| w.join().expect("parallel worker panicked"))
-            .collect()
+    let mut results = thread::scope(|scope| {
+        let threads = start_workers(workers - 1, || {
+            thread::Builder::new().spawn_scoped(scope, worker)
+        });
+        // The caller drains the queue even when no thread could start.
+        let mut results = worker();
+        for thread in threads {
+            results.extend(thread.join().expect("parallel worker panicked"));
+        }
+        results
     });
-    results.sort_by_key(|(i, _)| *i);
+    results.sort_unstable_by_key(|(i, _)| *i);
     results.into_iter().map(|(_, r)| r).collect()
 }
 ```
 
 - `std::thread::scope`（スコープ付きスレッド）を使うことで、ローカル変数の参照（`items` やクロージャ `run`、`next`）を `'static` ライフタイムを要求せずにワーカースレッドへ直接借用させることができます。
 - 固定的なチャンク分割ではなく、`AtomicUsize::fetch_add` によるワークスティーリング（早く終わったスレッドが次のインデックス `i` を取りに行く方式）を採っているため、停止に時間がかかる VM（Docker 入りなど）とすぐ止まる VM が混在していても、遊んでいるスレッドが出ず最短時間で完了します。
+- 呼び出し元のスレッドも処理に加わるので、ほかのスレッドを1つも起動できなくても最後まで完了します。
 
 ### 3. `delete --all` における一括ロックと状態変化の合成
 
@@ -169,11 +179,20 @@ pub fn map<T: Sync, R: Send>(items: &[T], limit: usize, run: impl Fn(&T) -> R + 
 ```rust
 // src/commands.rs
 pub fn delete_all(state: &Path, force: bool) -> Result<()> {
-    // Hold every lock, so that no VM starts after the check.
-    let vms = lock_all(state)?;
+    let mut failures = vec![];
+    // Hold every lock, so that no VM starts after the check. The name order prevents
+    // deadlocks between callers that hold several locks.
+    let mut vms = vec![];
+    for name in vm::names(state)? {
+        match find_to_delete(state, &name, force) {
+            Ok(vm) => vms.extend(vm),
+            Err(e) if force => failures.push(format!("{name} ({e})")),
+            Err(e) => return Err(e),
+        }
+    }
     if !force {
         let mut running = vec![];
-        for (vm, _) in &vms {
+        for vm in &vms {
             if vm.running()? {
                 running.push(vm.name());
             }
@@ -186,13 +205,10 @@ pub fn delete_all(state: &Path, force: bool) -> Result<()> {
         }
     }
     // Only stopping waits; the removals stay in order, so their changes add up.
-    let released = parallel::map(&vms, parallel_stops(), |(vm, guard)| {
-        release(vm, force, guard).map_err(|e| e.to_string())
-    });
+    let released = parallel::map(&vms, parallel_stops(), |vm| release(vm, force));
     let mut change = None;
-    let mut failures = vec![];
-    for ((vm, _), released) in vms.iter().zip(released) {
-        match released.and_then(|()| remove(vm, &mut change).map_err(|e| e.to_string())) {
+    for (vm, released) in vms.iter().zip(released) {
+        match remove(vm, released, force, &mut change) {
             Ok(()) => println!("{}", vm.name()),
             Err(e) => failures.push(format!("{} ({e})", vm.name())),
         }
@@ -202,10 +218,10 @@ pub fn delete_all(state: &Path, force: bool) -> Result<()> {
 }
 ```
 
-1. まず `lock_all` によって、辞書順にすべての VM のライフサイクルロックをまとめて取得し、`vms` ベクタに保持します。これで完了するまでどの VM も勝手に起動・変更されなくなります。
+1. まず、辞書順にすべての VM のライフサイクルロックをまとめて取得し、`vms` ベクタに保持します。これで完了するまでどの VM も勝手に起動・変更されなくなります。
 2. `-f` なしの場合は全 VM の `running()` を検査し、1台でも動いていれば何も消さずに戻ります。
 3. 時間のかかる停止処理（`release`）だけを `parallel::map`（並列数はホスト CPU 数の半分 `parallel_stops()`）で並列実行します。
-4. `remove` はネットワーク離脱を保存してから VM ディレクトリを削除します。最初の離脱前と最後の離脱後の設定だけを保持し、全ロックの解放後に `finish_delete` が一度だけ同期します。ディレクトリの削除に失敗しても、保存済みの離脱は他の VM に反映します。
+4. `remove` はネットワーク離脱を保存してから VM ディレクトリを削除します。最初の離脱前と最後の離脱後の設定だけを保持し、全ロックの解放後に `finish_delete` が一度だけ同期します。ディレクトリの削除に失敗しても、保存済みの離脱は他の VM に反映します。`-f` 付きの場合は、ワーカーの停止を確認できないときを除き、エラーがあっても削除を続けます。
 
 ## 10.3 Linux と macOS のシステムコール差分吸収（`src/sys.rs`）
 

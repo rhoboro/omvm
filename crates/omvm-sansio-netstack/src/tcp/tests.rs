@@ -2,8 +2,8 @@ use super::*;
 
 fn segment(seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Segment<'_> {
     Segment {
-        seq,
-        ack,
+        seq: Seq(seq),
+        ack: Seq(ack),
         flags,
         window: 4096,
         mss: None,
@@ -15,14 +15,19 @@ fn segment(seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Segment<'_> {
 
 fn capture(replies: &mut Vec<(u32, u32, u8, Vec<u8>)>) -> impl FnMut(Reply<'_>) + '_ {
     move |reply| {
-        replies.push((reply.seq, reply.ack, reply.flags, reply.payload.to_vec()));
+        replies.push((
+            reply.seq.0,
+            reply.ack.0,
+            reply.flags,
+            reply.payload.to_vec(),
+        ));
     }
 }
 
 fn established() -> Tcp {
-    let mut tcp = Tcp::new(10, 1500, Phase::Established);
-    tcp.rcv_nxt = 100;
-    tcp.rcv_adv = 100 + MAX_RECV_BUFFER as u32;
+    let mut tcp = Tcp::new(Seq(10), 1500, Phase::Established);
+    tcp.rcv_nxt = Seq(100);
+    tcp.rcv_adv = tcp.rcv_nxt + MAX_RECV_BUFFER;
     tcp.peer_window = u16::MAX as usize;
     tcp
 }
@@ -34,23 +39,17 @@ fn drive(
     mut send: impl FnMut(Reply<'_>),
 ) -> bool {
     let open = match tcp.input(segment, now) {
-        Input::Closed => false,
-        Input::Handled => true,
-        Input::Flush { .. } => {
+        Err(Closed) => false,
+        Ok(Input::Handled) => true,
+        Ok(Input::Flush { .. }) => {
             tcp.acknowledge_received();
-            tcp.finish(now, true)
+            tcp.finish(now, true).is_ok()
         }
     };
     while let Some(reply) = tcp.poll_transmit() {
         send(reply);
     }
     open
-}
-
-#[test]
-fn sequence_comparison_wraps() {
-    assert!(seq_after(1, u32::MAX));
-    assert!(!seq_after(u32::MAX, 1));
 }
 
 #[test]
@@ -87,7 +86,7 @@ fn syn_windows_are_unscaled_and_negotiated_shifts_are_independent() {
     assert!(drive(&mut tcp, syn_ack, now, capture(&mut replies)));
     assert_eq!(replies, [(11, 41, ACK, vec![])]);
     let ack = Segment {
-        seq: 41,
+        seq: Seq(41),
         flags: ACK,
         window_scale: None,
         urgent: 0,
@@ -101,8 +100,8 @@ fn syn_windows_are_unscaled_and_negotiated_shifts_are_independent() {
 #[test]
 fn filling_a_gap_acknowledges_buffered_bytes_once_across_wrap() {
     let mut tcp = established();
-    tcp.rcv_nxt = u32::MAX - 1;
-    tcp.rcv_adv = 6;
+    tcp.rcv_nxt = Seq(u32::MAX - 1);
+    tcp.rcv_adv = Seq(6);
     let now = Instant::now();
     for (seq, data, ack) in [
         (0, b"cd".as_slice(), u32::MAX - 1),
@@ -127,7 +126,7 @@ fn partially_overlapping_retransmission_only_appends_new_suffix() {
     let mut tcp = established();
     // "a" reached the host; "bc" is acknowledged but still buffered.
     tcp.rx.extend(b"bc");
-    tcp.rcv_nxt = 103;
+    tcp.rcv_nxt = Seq(103);
     let mut replies = Vec::new();
     assert!(drive(
         &mut tcp,
@@ -136,7 +135,7 @@ fn partially_overlapping_retransmission_only_appends_new_suffix() {
         capture(&mut replies),
     ));
     assert_eq!(tcp.received().0, b"bcde");
-    assert_eq!(tcp.rcv_nxt, 105);
+    assert_eq!(tcp.rcv_nxt, Seq(105));
 }
 
 #[test]
@@ -166,7 +165,7 @@ fn unacceptable_segments_are_acknowledged_and_dropped() {
         capture(&mut replies)
     ));
     assert_eq!(replies, [(10, 100, ACK, vec![]), (10, 100, ACK, vec![])]);
-    assert_eq!(tcp.rcv_nxt, 100);
+    assert_eq!(tcp.rcv_nxt, Seq(100));
     assert!(tcp.rx.is_empty());
 }
 
@@ -202,7 +201,7 @@ fn rst_closes_only_at_the_expected_sequence_and_syn_gets_a_challenge_ack() {
 #[test]
 fn data_beyond_the_advertised_window_is_trimmed_and_acknowledged() {
     let mut tcp = established();
-    tcp.rcv_adv = 102;
+    tcp.rcv_adv = Seq(102);
     let mut replies = Vec::new();
     assert!(drive(
         &mut tcp,
@@ -210,8 +209,8 @@ fn data_beyond_the_advertised_window_is_trimmed_and_acknowledged() {
         Instant::now(),
         capture(&mut replies)
     ));
-    assert_eq!(tcp.rcv_nxt, 102);
-    assert!(!tcp.peer_fin);
+    assert_eq!(tcp.rcv_nxt, Seq(102));
+    assert!(!tcp.peer_finished());
     assert_eq!(replies.last().unwrap().1, 102);
 }
 
@@ -253,7 +252,7 @@ fn syn_sent_rejects_a_wrong_ack_and_answers_a_simultaneous_open() {
 fn syn_received_resets_a_wrong_ack_without_closing() {
     let mut tcp = established();
     tcp.phase = Phase::AckWait;
-    tcp.snd_nxt = 11;
+    tcp.snd_nxt = Seq(11);
     let mut replies = Vec::new();
     assert!(drive(
         &mut tcp,
@@ -283,7 +282,7 @@ fn partial_delivery_reopens_the_window_once_at_one_mss() {
 #[test]
 fn window_opens_by_at_least_a_segment_and_never_shrinks() {
     let mut tcp = established();
-    tcp.rcv_adv = 100;
+    tcp.rcv_adv = Seq(100);
     tcp.rx.resize(MAX_RECV_BUFFER - 400, 0);
     assert_eq!(tcp.advertised_window(ACK), 0);
     // Below one segment of new room, the window stays closed.
@@ -292,7 +291,7 @@ fn window_opens_by_at_least_a_segment_and_never_shrinks() {
     tcp.rx.drain(..tcp.mss);
     assert_eq!(usize::from(tcp.advertised_window(ACK)), tcp.mss + 1000);
     // Buffering data the guest sent within the window does not move the edge left.
-    tcp.rcv_nxt += 100;
+    tcp.rcv_nxt = tcp.rcv_nxt + 100;
     tcp.rx.resize(MAX_RECV_BUFFER, 0);
     assert_eq!(usize::from(tcp.advertised_window(ACK)), tcp.mss + 900);
 }
@@ -305,11 +304,11 @@ fn retransmission_backs_off_and_gives_up_after_the_limit() {
     while tcp.poll_transmit().is_some() {}
     let first = tcp.deadline().unwrap();
     let mut replies = Vec::new();
-    assert!(matches!(tcp.poll(first), Input::Flush { .. }));
+    assert!(matches!(tcp.poll(first), Ok(Input::Flush { .. })));
     capture(&mut replies)(tcp.poll_transmit().unwrap());
     assert_eq!(replies, [(10, 100, ACK, b"x".to_vec())]);
     assert_eq!(tcp.deadline().unwrap() - first, (first - start) * 2);
-    assert!(matches!(tcp.poll(first + DATA_GIVE_UP), Input::Closed));
+    assert!(matches!(tcp.poll(first + DATA_GIVE_UP), Err(Closed)));
 }
 
 #[test]
@@ -340,10 +339,10 @@ fn partial_ack_trims_retransmission_to_unacknowledged_suffix() {
     let mut tcp = established();
     tcp.send_flight(ACK, b"hello".to_vec(), Instant::now());
     while tcp.poll_transmit().is_some() {}
-    tcp.acknowledge(12, Instant::now());
+    tcp.acknowledge(Seq(12), Instant::now());
     assert!(tcp.poll_transmit().is_none());
     let flight = tcp.flights.front().unwrap();
-    assert_eq!(flight.seq, 12);
+    assert_eq!(flight.seq, Seq(12));
     assert_eq!(flight.data, b"llo");
 }
 
@@ -364,14 +363,14 @@ fn zero_window_probe_does_not_consume_queued_data_or_sequence() {
     ));
     let deadline = now + INITIAL_PERSIST;
     tcp.transmit(b"x");
-    assert!(tcp.finish(now, true));
+    tcp.finish(now, true).unwrap();
     assert_eq!(tcp.deadline(), Some(deadline));
     let mut replies = Vec::new();
     let _ = tcp.poll(deadline);
-    tcp.finish(deadline, false);
+    tcp.finish(deadline, false).unwrap();
     capture(&mut replies)(tcp.poll_transmit().unwrap());
     assert_eq!(tcp.tx, VecDeque::from(*b"x"));
-    assert_eq!(tcp.snd_nxt, 10);
+    assert_eq!(tcp.snd_nxt, Seq(10));
     assert!(replies.iter().any(|reply| reply.0 == 9 && reply.3 == b"x"));
     assert_eq!(tcp.deadline(), Some(deadline + INITIAL_PERSIST * 2));
 }
@@ -379,11 +378,11 @@ fn zero_window_probe_does_not_consume_queued_data_or_sequence() {
 #[test]
 fn passive_open_waits_for_connection_and_fin_waits_for_delivery() {
     let now = Instant::now();
-    let mut tcp = Tcp::passive(segment(99, 0, SYN, &[]), 9, 1500);
-    assert!(matches!(tcp.poll(now), Input::Handled));
+    let mut tcp = Tcp::passive(segment(99, 0, SYN, &[]), Seq(9), 1500);
+    assert!(matches!(tcp.poll(now), Ok(Input::Handled)));
     tcp.connected();
     let mut replies = Vec::new();
-    assert!(matches!(tcp.poll(now), Input::Flush { .. }));
+    assert!(matches!(tcp.poll(now), Ok(Input::Flush { .. })));
     capture(&mut replies)(tcp.poll_transmit().unwrap());
     assert_eq!(replies, [(9, 100, SYN | ACK, vec![])]);
     let urgent = Segment {
@@ -406,8 +405,8 @@ fn passive_open_waits_for_connection_and_fin_waits_for_delivery() {
     assert_eq!(tcp.received(), (&b"c"[..], false));
     tcp.consume(1);
     assert!(tcp.acknowledge_received());
-    assert_eq!(tcp.poll_transmit().unwrap().ack, 103);
-    assert_eq!(tcp.poll_transmit().unwrap().ack, 104);
+    assert_eq!(tcp.poll_transmit().unwrap().ack, Seq(103));
+    assert_eq!(tcp.poll_transmit().unwrap().ack, Seq(104));
     assert!(!tcp.acknowledge_received());
     assert!(tcp.poll_transmit().is_none());
 }
@@ -415,7 +414,7 @@ fn passive_open_waits_for_connection_and_fin_waits_for_delivery() {
 #[test]
 #[should_panic(expected = "drain TCP output before the next event")]
 fn poll_requires_draining_the_previous_turn() {
-    let mut tcp = Tcp::active(10, 1500);
+    let mut tcp = Tcp::active(Seq(10), 1500);
     let now = Instant::now();
     let _ = tcp.poll(now);
     let _ = tcp.poll(now);
@@ -426,14 +425,14 @@ fn queued_payloads_precede_the_final_reset() {
     let mut tcp = established();
     tcp.mss = 3;
     tcp.transmit(b"abcdef");
-    assert!(tcp.finish(Instant::now(), true));
+    tcp.finish(Instant::now(), true).unwrap();
     tcp.reset_and_close();
     for (seq, expected) in [(10, b"abc"), (13, b"def")] {
         let reply = tcp.poll_transmit().unwrap();
-        assert_eq!(reply.seq, seq);
+        assert_eq!(reply.seq, Seq(seq));
         assert_eq!(reply.payload, expected);
     }
     let reset = tcp.poll_transmit().unwrap();
-    assert_eq!((reset.seq, reset.flags), (16, RST | ACK));
+    assert_eq!((reset.seq, reset.flags), (Seq(16), RST | ACK));
     assert!(tcp.poll_transmit().is_none());
 }

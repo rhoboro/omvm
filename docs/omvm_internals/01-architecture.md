@@ -21,7 +21,7 @@ This minimalism is immediately visible in the root `Cargo.toml`:
 # Cargo.toml
 [package]
 name = "omvm"
-version = "0.7.0"
+version = "0.8.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -169,6 +169,43 @@ The roles are summarized below:
 
 Notice that `__nat` and `__action_monitor` are handled directly from `std::env::args_os()` before `Args::parse(raw)` is called. `Args::parse(raw)` requires all CLI arguments to be valid UTF-8, whereas a guest process invoking a host action can pass arbitrary byte strings (`OsString`) that `__action_monitor` forwards untouched to the host script.
 
+### From `omvm start` to SSH
+
+The diagram below follows these processes from `omvm start` until the guest answers over SSH:
+
+```mermaid
+sequenceDiagram
+    box Host
+        participant CLI as omvm start
+        participant Worker as omvm __worker
+        participant NAT as omvm __nat
+    end
+    box Guest
+        participant Init as /omvm-init
+        participant Sshd as sshd
+    end
+
+    CLI->>Worker: Spawn with the VM's lease
+    Worker->>NAT: Spawn (if NAT is enabled)
+    par
+        CLI->>CLI: Wait for SSH on ssh.sock
+    and
+        NAT->>NAT: Bind the forwarded ports
+    and
+        Worker->>Worker: Load libkrun, attach disks and vsock ports
+    end
+    NAT-->>Worker: Ready
+    Worker->>Init: krun_vmm_run_and_exit: kernel, then libkrun's init
+    Init->>Init: Mount the disks, set up the network
+    Init->>Init: Start the SSH relay (vsock port 22)
+    Init->>Init: Mount the overlay
+    Init->>Sshd: pivot_root into the overlay and start
+    Sshd-->>CLI: SSH greeting through the relay and ssh.sock
+    Note over Worker,Sshd: The VM runs until the guest powers off, which ends the worker
+```
+
+Chapter 2 covers the worker, Chapter 3 the guest, Chapter 5 the wait for SSH, and Chapter 6 the NAT child.
+
 ## 1.4 Layout of the State Directory (`$OMVM_HOME`)
 
 All persistent files, locks, and runtime sockets live inside a single directory: `$OMVM_HOME` (which defaults to `~/.local/share/omvm`).
@@ -180,7 +217,8 @@ $OMVM_HOME/
 ├── .templates/<disk>-<GiB>g-<ver>.img # Cached empty ext4 images for default disk sizes
 ├── .images/<image-name>/              # Saved VM system snapshots (omvm image create)
 ├── .locks/
-│   ├── .state                         # Global lock protecting .base, .images, .templates, and networks.conf
+│   ├── .state                         # State lock for .base, .images, and .templates
+│   ├── .networks                      # Network lock for updates to networks.conf
 │   └── <vm-name>                      # Per-VM lifecycle lock serializing state transitions
 ├── networks.conf                      # Private networks: subnets, member IPs, retired IPs, generation counter
 └── <vm-name>/                         # Directory for an individual VM
@@ -224,14 +262,14 @@ OpenSSH refuses to read config files or private keys if their parent directory i
 Similarly, `NewVm::new` checks the length of the socket paths before doing any disk work:
 
 ```rust
-// src/vm.rs
+// src/vm/create.rs
 /// macOS limits a Unix socket path to 103 bytes plus the terminating NUL.
 const MAX_SOCKET_PATH: usize = 103;
 
 impl NewVm {
-    pub fn new(state: &Path, name: &str, _guard: &LifecycleGuard) -> Result<Self> {
-        let vm = Vm::named(state, name)?;
-        if vm.dir().exists() {
+    pub fn new(state: &Path, name: &str) -> Result<Self> {
+        let vm = Vm::named(state, name)?.lock()?;
+        if vm.dir().try_exists()? {
             return Err(err(format!("VM {name} already exists")));
         }
         if vm
@@ -243,7 +281,7 @@ impl NewVm {
                 "VM path is too long for its sockets; use a shorter name or OMVM_HOME",
             ));
         }
-        Ok(Self { vm })
+        Ok(Self(vm))
     }
 }
 ```

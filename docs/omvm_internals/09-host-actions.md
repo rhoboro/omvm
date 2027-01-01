@@ -70,7 +70,7 @@ Two Unix sockets are involved on the host:
 - `<VM>/action.sock` (mapped to guest vsock port 6004): Accepts guest requests, capped at `MAX_RUNNING` (4) concurrent actions.
 - `<VM>/actctl.sock` (host-only, never mapped into the guest): Serves `omvm action list NAME` and `omvm action cancel NAME ID` (`src/action/control.rs`). Because it uses a separate listener, listing and canceling actions always work even when all 4 guest execution slots are busy.
 
-## 9.3 Protocol v4 and the Two-Connection Design (`crates/omvm-sansio-action/src/lib.rs`)
+## 9.3 Protocol v4 and Why It Uses Separate Connections (`crates/omvm-sansio-action/src/lib.rs`)
 
 ```rust
 // crates/omvm-sansio-action/src/lib.rs

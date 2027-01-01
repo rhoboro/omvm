@@ -10,13 +10,16 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets
 cargo test --workspace
 sh tests/guest_action.sh
+sh tests/guest_resolv.sh
 ```
 
-`tests/guest_action.sh` checks the guest's host action client with a stub `socat`. `cargo test --workspace` runs the Rust unit and integration tests.
+`tests/guest_action.sh` checks the guest's host action client with a stub `socat`, and `tests/guest_resolv.sh` how `omvm-init` keeps the guest's `resolv.conf`. `cargo test --workspace` runs the Rust unit and integration tests; `tests/stopped_vm.rs` runs `omvm` on VMs that never boot.
 
 The minimum supported Rust version is `rust-version` in `Cargo.toml`. Check it with `cargo +<version> clippy --workspace --all-targets`.
 
 ## E2E tests
+
+They cover only what needs a running VM. Test everything else with the checks above.
 
 Requires Bash, Git, and Python 3.
 
@@ -46,18 +49,13 @@ Without a group, all groups except `docker` run. A step that takes more than 5 m
 | `OMVM_E2E_DYLD_LIBRARY_PATH` | Library search path on macOS |
 | `OMVM_E2E_HTTP_PORT`, `OMVM_E2E_MOVED_HTTP_PORT` | Set ports without using Python 3 |
 | `OMVM_E2E_BASE` | Clone this directory (for example, `~/.local/share/omvm/.base`) instead of building the base. Do not use it when running the `base` group |
+| `OMVM_E2E_SAVE_BASE` | Copy the base that the `base` group builds to this new directory, for `OMVM_E2E_BASE` in later runs |
 | `OMVM_E2E_IMAGE` | Create the shared VM from this image (for example, `~/.local/share/omvm/.images/e2e-tools`). If it contains Docker, `busybox-static`, and Git, `docker` and `scripts` download nothing |
 
 Create the image for `OMVM_E2E_IMAGE` as follows.
 
 ```sh
-export OMVM_CONFIG_DIR=$(mktemp -d)
-cp -R tests/scripts "$OMVM_CONFIG_DIR/"
-echo 'sudo apt-get update && sudo apt-get install -y --no-install-recommends busybox-static git' >"$OMVM_CONFIG_DIR/init.sh"
-omvm create e2e-tools --no-image --mem 1536M --disk 1 --overlay 2
-omvm run e2e-tools docker
-omvm image create e2e-tools e2e-tools
-omvm delete e2e-tools -f
+tests/image.sh
 ```
 
 From macOS, you can run the Linux E2E tests inside a `--nested` VM. `tests/setup-linux.sh` installs libkrun and the other tools, and builds `omvm` from source.
@@ -80,18 +78,9 @@ cargo build --release
 OMVM_BIN=$PWD/target/release/omvm tests/bench.py [RUNS]
 ```
 
-`RUNS` defaults to 20. It clones the base from `OMVM_BENCH_BASE` (default: `~/.local/share/omvm/.base`) and the image from `OMVM_BENCH_IMAGE` (default: `~/.local/share/omvm/.images/e2e-tools`, created as described in [E2E tests](#e2e-tests)).
+`RUNS` defaults to 20. The first run builds a base and an image and keeps them in `/tmp/omvm-bench-UID/` for the next runs. Everything else is removed after each run, and what an interrupted run left before the next. `RUNS` 0 removes the base and the image too.
 
-The figures in [performance.md](performance.md) come from a base and an image that the measured version builds in a new state directory, and 30 runs. Record adopted and rejected measures there too.
-
-```sh
-cargo build --release
-export PATH=$PWD/target/release:$PATH OMVM_HOME=$(mktemp -d)
-omvm init
-# Create the e2e-tools image as in E2E tests, then:
-OMVM_BIN=$PWD/target/release/omvm OMVM_BENCH_BASE=$OMVM_HOME/.base \
-    OMVM_BENCH_IMAGE=$OMVM_HOME/.images/e2e-tools tests/bench.py 30
-```
+The figures in [performance.md](performance.md) come from 30 runs. Record adopted and rejected measures there too.
 
 ## Policies
 

@@ -91,22 +91,25 @@ pub fn value_label(option: &str) -> Option<&'static str> {
 ```rust
 // src/commands.rs
 pub fn update(state: &Path, name: &str, options: &VmFlags) -> Result<()> {
-    let (vm, guard) = locked_vm(state, name)?;
-    if vm.running()? {
-        return Err(err("stop the VM before updating it"));
-    }
+    let vm = LockedVm::load(state, name)?.into_stopped()?;
     let current = vm.config()?;
-    let mut config = current.clone();
     // Before anything is saved, so invalid settings or networks change nothing.
-    options.apply(&mut config)?;
+    let config = options.updated(&current)?;
     if let Some(nets) = options.networks() {
         // On a copy, which also finds networks without a free address.
         network::set(state, &mut network::load(state)?, name, nets)?;
     }
     let changed = (config != current).then_some(&config);
-    let change = apply_update(&vm, options, changed, &guard)?;
+    let applied = apply_settings(&vm, options, changed)?;
+    let vm = vm.into_locked();
+    let change = match options.networks() {
+        Some(nets) => {
+            join(&vm, nets).map_err(|e| with_applied(format!("change networks: {e}"), &applied))?
+        }
+        None => None,
+    };
     display::print_settings(&vm, &config);
-    drop(guard);
+    drop(vm);
     match change {
         Some(change) => change.sync(state),
         None if options.networks().is_some() => network::sync::retry(state, name),
@@ -115,7 +118,7 @@ pub fn update(state: &Path, name: &str, options: &VmFlags) -> Result<()> {
 }
 ```
 
-If an I/O error still occurs mid-way through `apply_update` (for instance, after `overlay.img` was resized but while `storage.img` is being resized), `with_applied` appends `Applied before failure: overlay=40 GiB` to the error message so the user knows the exact state left on disk.
+If an I/O error still occurs mid-way through `apply_settings` (for instance, after `overlay.img` was resized but while `storage.img` is being resized), `with_applied` appends what was already committed, such as `Applied before failure: overlay=40 GiB, VM config`, to the error message so the user knows the exact state left on disk.
 
 ### 2. Bounded Work-Stealing with Scoped Threads (`src/parallel.rs`)
 
@@ -126,6 +129,10 @@ Whether preparing five disks and keys in `create`, stopping VMs in `stop --all`,
 /// Runs `run` on each of `items`, up to `limit` at a time, and returns the results in
 /// the order of `items`.
 pub fn map<T: Sync, R: Send>(items: &[T], limit: usize, run: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = items.len().min(limit);
+    if workers <= 1 {
+        return items.iter().map(run).collect();
+    }
     let next = AtomicUsize::new(0);
     let worker = || {
         let mut results = Vec::new();
@@ -137,21 +144,23 @@ pub fn map<T: Sync, R: Send>(items: &[T], limit: usize, run: impl Fn(&T) -> R + 
             results.push((i, run(item)));
         }
     };
-    let mut results: Vec<(usize, R)> = thread::scope(|scope| {
-        let workers: Vec<_> = (0..items.len().min(limit))
-            .map(|_| scope.spawn(worker))
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|w| w.join().expect("parallel worker panicked"))
-            .collect()
+    let mut results = thread::scope(|scope| {
+        let threads = start_workers(workers - 1, || {
+            thread::Builder::new().spawn_scoped(scope, worker)
+        });
+        // The caller drains the queue even when no thread could start.
+        let mut results = worker();
+        for thread in threads {
+            results.extend(thread.join().expect("parallel worker panicked"));
+        }
+        results
     });
-    results.sort_by_key(|(i, _)| *i);
+    results.sort_unstable_by_key(|(i, _)| *i);
     results.into_iter().map(|(_, r)| r).collect()
 }
 ```
 
-Using `std::thread::scope` lets worker threads borrow stack slices and closures without `'static` bounds or `Arc` allocations, while `next.fetch_add(1, Ordering::Relaxed)` dynamically balances work across `limit` threads and restores the input ordering at the end.
+Using `std::thread::scope` lets worker threads borrow stack slices and closures without `'static` bounds or `Arc` allocations, while `next.fetch_add(1, Ordering::Relaxed)` dynamically balances work across up to `limit` threads. The calling thread is one of them, so the work finishes even if no other thread can be started. Sorting by index restores the input order at the end.
 
 ### 3. All-or-Nothing Locking and Change Reduction in `delete --all`
 
@@ -160,11 +169,20 @@ Without `-f`, `omvm delete --all` must refuse to delete anything if any VM is ru
 ```rust
 // src/commands.rs
 pub fn delete_all(state: &Path, force: bool) -> Result<()> {
-    // Hold every lock, so that no VM starts after the check.
-    let vms = lock_all(state)?;
+    let mut failures = vec![];
+    // Hold every lock, so that no VM starts after the check. The name order prevents
+    // deadlocks between callers that hold several locks.
+    let mut vms = vec![];
+    for name in vm::names(state)? {
+        match find_to_delete(state, &name, force) {
+            Ok(vm) => vms.extend(vm),
+            Err(e) if force => failures.push(format!("{name} ({e})")),
+            Err(e) => return Err(e),
+        }
+    }
     if !force {
         let mut running = vec![];
-        for (vm, _) in &vms {
+        for vm in &vms {
             if vm.running()? {
                 running.push(vm.name());
             }
@@ -177,13 +195,10 @@ pub fn delete_all(state: &Path, force: bool) -> Result<()> {
         }
     }
     // Only stopping waits; the removals stay in order, so their changes add up.
-    let released = parallel::map(&vms, parallel_stops(), |(vm, guard)| {
-        release(vm, force, guard).map_err(|e| e.to_string())
-    });
+    let released = parallel::map(&vms, parallel_stops(), |vm| release(vm, force));
     let mut change = None;
-    let mut failures = vec![];
-    for ((vm, _), released) in vms.iter().zip(released) {
-        match released.and_then(|()| remove(vm, &mut change).map_err(|e| e.to_string())) {
+    for (vm, released) in vms.iter().zip(released) {
+        match remove(vm, released, force, &mut change) {
             Ok(()) => println!("{}", vm.name()),
             Err(e) => failures.push(format!("{} ({e})", vm.name())),
         }
@@ -193,7 +208,7 @@ pub fn delete_all(state: &Path, force: bool) -> Result<()> {
 }
 ```
 
-`lock_all` acquires the lifecycle lock for every VM in sorted name order before checking `vm.running()`, ensuring no VM can start between the check and the deletion. With `-f`, VMs stop in parallel. `remove` saves each network departure before deleting the VM directory. Only the initial and final network settings are kept. Once all locks are released, `finish_delete` syncs the saved changes once, even if a directory could not be removed.
+`delete_all` acquires the lifecycle lock for every VM in sorted name order before checking `vm.running()`, ensuring no VM can start between the check and the deletion. With `-f`, VMs stop in parallel. `remove` saves each network departure before deleting the VM directory. Only the initial and final network settings are kept. With `-f`, it goes on despite errors unless a worker may still be running. Once all locks are released, `finish_delete` syncs the saved changes once, even if a directory could not be removed.
 
 ## 10.3 Absorbing Linux and macOS Syscall Differences (`src/sys.rs`)
 

@@ -25,15 +25,16 @@ use crate::{
     disk::Disk,
     err,
     guest::{self, Variables},
+    loader, sys,
     vm::{self, Vm},
 };
 pub use nat::NatSubnet;
 pub use nat::remove_files as remove_nat_files;
 pub use nat::wait_for_exit as wait_for_nat;
 pub use nat::worker as nat_worker;
-use omvm_libkrun::Context;
+use omvm_libkrun::{Access, Client, Context};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::fs::FileExt;
@@ -64,16 +65,7 @@ const TERM_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 pub fn command(executable: &Path, action: &str, dir: &Path) -> Command {
     let mut command = Command::new(executable);
     command.arg(action).arg(dir);
-    // libkrun, libkrun_init, and libkrunfw are dlopen'd by bare soname, so only the loader
-    // search path can find them. Scope it to the worker instead of the user's shell. The
-    // fallback variable is searched last, so a user's DYLD_LIBRARY_PATH still takes precedence.
-    #[cfg(target_os = "macos")]
-    command.env(
-        "DYLD_FALLBACK_LIBRARY_PATH",
-        ["libkrun", "libkrunfw"]
-            .map(|formula| format!("{}/{formula}/lib", crate::HOMEBREW))
-            .join(":"),
-    );
+    loader::find_libkrun(&mut command);
     command
 }
 
@@ -81,13 +73,14 @@ pub fn command(executable: &Path, action: &str, dir: &Path) -> Command {
 pub fn worker(dir: &Path, lease: RawFd, config_dir: &Path) -> Result<()> {
     // The lease must not leak into NAT or other helpers: forced stop trusts
     // that only the worker holds it (see lifecycle::kill).
+    // SAFETY: F_SETFD takes no pointers.
     if lease < 3 || unsafe { libc::fcntl(lease, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(err("missing worker lease"));
     }
     // SAFETY: the launcher transferred ownership of this open descriptor to this process.
     let lease = unsafe { File::from_raw_fd(lease) };
     // For a forced stop (see lifecycle::kill) and release checks (see Vm::worker_is_current).
-    // The launcher has emptied the lease (see WorkerLease::prepare_worker_fd).
+    // The launcher has emptied the lease (see WorkerLease::into_worker_fd).
     lease.write_all_at(vm::lease_text(std::process::id()).as_bytes(), 0)?;
     // Pin this worker's binary in `<state>/.bin/` while the VM runs so sweeps keep it.
     let _binary_pin = std::env::current_exe().ok().and_then(|exe| {
@@ -124,9 +117,17 @@ fn stop_on_term(ssh: PathBuf, control: PathBuf) -> Result<()> {
         .name("omvm-term".into())
         .spawn(move || {
             let mut signal = 0;
-            // SAFETY: the set is initialized and signal is a valid out pointer.
-            unsafe { libc::sigwait(&set, &mut signal) };
-            let _ = fs::remove_file(&ssh);
+            let rc = loop {
+                // SAFETY: the set is initialized and signal is a valid out pointer.
+                match unsafe { libc::sigwait(&set, &mut signal) } {
+                    libc::EINTR => {}
+                    rc => break rc,
+                }
+            };
+            assert_eq!(rc, 0, "sigwait rejected a valid signal set");
+            if let Err(e) = crate::file::remove_if_exists(&ssh) {
+                let _ = writeln!(io::stderr(), "cannot remove SSH socket: {e}");
+            }
             if !request_stop(&control) {
                 // SAFETY: _exit skips the exit handlers, which libkrun's threads may race.
                 unsafe { libc::_exit(128 + libc::SIGTERM) };
@@ -137,13 +138,8 @@ fn stop_on_term(ssh: PathBuf, control: PathBuf) -> Result<()> {
 
 /// Asks the guest's bootstrap to power off, as `lifecycle::stop` does.
 fn request_stop(control: &Path) -> bool {
-    let mut reply = [0; guest::STOP_ACCEPTED.len()];
     UnixStream::connect(control)
-        .and_then(|mut stream| {
-            crate::sys::set_read_timeout(&stream, TERM_REPLY_TIMEOUT)?;
-            stream.read_exact(&mut reply)
-        })
-        .is_ok_and(|()| &reply == guest::STOP_ACCEPTED)
+        .is_ok_and(|stream| sys::receives(&stream, guest::STOP_ACCEPTED, TERM_REPLY_TIMEOUT))
 }
 
 fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
@@ -157,10 +153,10 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
     let actions = config.actions && !rescue;
     // Bind NAT ports in parallel with libkrun setup.
     let nat = subnet
-        .map(|subnet| nat::launch(&vm.dir(), &config, subnet))
+        .map(|subnet| nat::launch(vm.dir(), &config, subnet))
         .transpose()?;
 
-    let ctx = Context::new()?;
+    let mut ctx = Context::new()?;
     ctx.set_resources(config.cpu, config.mem)?;
     ctx.reclaim_free_memory()?;
     if config.nested {
@@ -184,28 +180,28 @@ fn run(vm: &Vm, config_dir: &Path) -> Result<()> {
 
     // Storage: the guest mounts these by tag and label in /omvm-init.
     for disk in Disk::ALL {
-        ctx.add_disk(disk.name(), &disk.path(&vm.dir()), false)?;
+        ctx.add_disk(disk.name(), &disk.path(vm.dir()), Access::ReadWrite)?;
     }
-    ctx.add_disk("base", &base::disk(&vm.dir()), true)?;
-    ctx.map_vsock_port(SSH_PORT, &vm.ssh_socket(), true);
-    ctx.map_vsock_port(CONTROL_PORT, &vm.control_socket(), true);
-    ctx.map_vsock_port(FREEZE_PORT, &vm.freeze_socket(), true);
+    ctx.add_disk("base", &base::disk(vm.dir()), Access::ReadOnly)?;
+    ctx.map_vsock_port(SSH_PORT, &vm.ssh_socket(), Client::Host);
+    ctx.map_vsock_port(CONTROL_PORT, &vm.control_socket(), Client::Host);
+    ctx.map_vsock_port(FREEZE_PORT, &vm.freeze_socket(), Client::Host);
 
     if let Some(host) = agent_socket {
         agent::serve(&vm.agent_socket(), host)?;
-        ctx.map_vsock_port(AGENT_PORT, &vm.agent_socket(), false);
+        ctx.map_vsock_port(AGENT_PORT, &vm.agent_socket(), Client::Guest);
     }
     if actions {
-        ctx.map_vsock_port(ACTION_PORT, &vm.action_socket(), false);
+        ctx.map_vsock_port(ACTION_PORT, &vm.action_socket(), Client::Guest);
     }
 
     // The guest names NICs in the order they are added: the NAT's is eth0.
-    let _nat = nat.map(|nat| nat.connect(&ctx)).transpose()?;
+    let _nat = nat.map(|nat| nat.connect(&mut ctx)).transpose()?;
     // A rescue boot leaves the VM's root, and so its names, alone.
     if !rescue {
-        variables.extend(lan::start(&ctx, vm)?);
+        variables.extend(lan::start(&mut ctx, vm)?);
     }
-    set_root(&ctx, &vm.dir(), guest::INIT, variables)?;
+    set_root(&mut ctx, vm.dir(), guest::INIT, variables)?;
     ctx.start()
 }
 
@@ -244,8 +240,8 @@ fn boot_variables(
     }
     // The keys come with the script, so the guest needs no config mount.
     for (variable, file) in [
-        (guest::AUTHORIZED_KEY, "key.pub"),
-        (guest::HOST_KEY, "ssh_host_ed25519_key"),
+        (guest::AUTHORIZED_KEY, vm::AUTHORIZED_KEY),
+        (guest::HOST_KEY, vm::HOST_KEY),
     ] {
         let text = fs::read_to_string(guest_config.join(file))?;
         variables.set(variable, text.trim_end());
@@ -257,11 +253,11 @@ fn boot_variables(
 pub fn builder(dir: &Path) -> Result<()> {
     let subnet = NatSubnet::from_env()?;
     let nat = nat::launch(dir, &crate::config::Config::default(), subnet)?;
-    let ctx = Context::new()?;
+    let mut ctx = Context::new()?;
     ctx.set_resources(2, 1024)?;
-    set_root(&ctx, dir, guest::BUILD, build_variables(subnet))?;
-    ctx.add_disk("base", &base::disk(dir), false)?;
-    let _nat = nat.connect(&ctx)?;
+    set_root(&mut ctx, dir, guest::BUILD, build_variables(subnet))?;
+    ctx.add_disk("base", &base::disk(dir), Access::ReadWrite)?;
+    let _nat = nat.connect(&mut ctx)?;
     ctx.start()
 }
 
@@ -289,8 +285,8 @@ fn shared_variables(subnet: Option<NatSubnet>) -> Variables {
 
 /// Boots from the boot root in `dir`, with `script` as the guest's init. The script
 /// lives only in memory, so the keys in its variables never reach the boot root.
-fn set_root(ctx: &Context, dir: &Path, script: &str, variables: Variables) -> Result<()> {
-    // libkrun reads the script for the life of the VM, which is the life of this process.
+fn set_root(ctx: &mut Context, dir: &Path, script: &str, variables: Variables) -> Result<()> {
+    // libkrun borrows the script for the lifetime of this worker process.
     let init = variables.after_shebang(script).leak();
     ctx.set_root(
         &base::root(dir),
@@ -326,7 +322,7 @@ mod tests {
         assert_eq!(build_variables(subnet).names(), builder);
 
         let guest_config = crate::scratch("boot-variables");
-        for file in ["key.pub", "ssh_host_ed25519_key"] {
+        for file in [vm::AUTHORIZED_KEY, vm::HOST_KEY] {
             fs::write(guest_config.join(file), "key\n").unwrap();
         }
         let dns = Some(subnet.gateway());

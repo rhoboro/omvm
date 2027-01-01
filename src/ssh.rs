@@ -1,14 +1,14 @@
 //! The host's SSH access to a guest: the generated client config, the OpenSSH commands
 //! that use it, and the proxy to the VM's socket.
 use crate::vm::{self, Vm};
-use crate::{Result, base, err, file, lock, sys};
+use crate::{Result, base, err, file, sys};
 use std::convert::Infallible;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::num::NonZeroU16;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -29,7 +29,9 @@ pub struct Ready {
 pub fn connect_ready(socket: &Path) -> Option<Ready> {
     let mut stream = UnixStream::connect(socket).ok()?;
     let mut first = vec![0; RELAY_CHUNK];
-    let n = stream.read(&mut first).ok().filter(|&n| n > 0)?;
+    let n = read_chunk(&mut stream, &mut first)
+        .ok()
+        .filter(|&n| n > 0)?;
     first.truncate(n);
     Some(Ready { stream, first })
 }
@@ -42,14 +44,13 @@ pub fn relay_guest(socket: &Path) -> Result<()> {
 /// `relay_guest` that connects only while `worker` runs the VM.
 pub fn relay_worker(socket: &Path, worker: libc::pid_t) -> Result<()> {
     let dir = socket.parent().ok_or_else(|| err("missing VM directory"))?;
-    let vm = Vm::load_dir(dir)?;
     // Check and connect under the same lock, so a different boot cannot take over the socket.
-    let guard = lock::lifecycle(vm.state(), vm.name())?;
+    let vm = Vm::load_dir(dir)?.lock()?;
     if !vm.running()? || vm.worker_pid()? != worker {
         return Err(err("VM stopped or restarted during guest setup"));
     }
     let ready = connect(socket)?;
-    drop(guard);
+    drop(vm);
     relay_ready(ready)
 }
 
@@ -70,22 +71,17 @@ fn connect(socket: &Path) -> Result<Ready> {
 pub fn relay_ready(ready: Ready) -> Result<()> {
     let Ready { stream, first } = ready;
     sys::set_stream_buffers(&stream);
-    // libkrun 1.x, which workers started by omvm 0.6.0 or earlier keep, stalls every vsock
-    // connection of the VM while one host socket is full.
-    // Out of SSH's process group, a stopped SSH (Ctrl-Z) does not stop this relay.
-    // SAFETY: setpgid takes plain integers and has no memory-safety preconditions.
-    unsafe { libc::setpgid(0, 0) };
     let upstream = stream.try_clone()?;
     // Unbuffered handles: SSH must see each chunk as soon as it arrives.
     let stdin = File::from(io::stdin().as_fd().try_clone_to_owned()?);
-    thread::spawn(move || {
+    let mut stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    thread::Builder::new().spawn(move || {
         let _ = relay(stdin, &upstream);
         let _ = upstream.shutdown(Shutdown::Write);
-    });
-    let mut stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    })?;
     let result = stdout
         .write_all(&first)
-        .and_then(|()| relay_buffered(&stream, stdout));
+        .and_then(|()| relay(&stream, stdout));
     match result {
         // SSH closes the pipe once its session ends.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
@@ -94,83 +90,22 @@ pub fn relay_ready(ready: Ready) -> Result<()> {
 }
 
 const RELAY_CHUNK: usize = 256 * 1024;
-/// OpenSSH's window is 2 MiB per channel.
-const MAX_PENDING: usize = 64 << 20;
+
+fn read_chunk(from: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match from.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
 
 /// A plain read/write loop. On Linux, io::copy splices between pipes and sockets,
 /// which stalled SSH's handshake through this proxy.
 fn relay(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
     let mut buf = vec![0; RELAY_CHUNK];
-    loop {
-        match from.read(&mut buf)? {
-            0 => return Ok(()),
-            n => to.write_all(&buf[..n])?,
-        }
-    }
-}
-
-/// `relay` that keeps reading `from` while `to` is full, holding what it read in memory.
-/// A guest that keeps to SSH's channel windows stays far below `MAX_PENDING`. Until `to`
-/// fills, it makes the same calls as `relay`; a reader thread instead slowed bulk transfers.
-fn relay_buffered(mut from: &UnixStream, mut to: impl Write + AsRawFd) -> io::Result<()> {
-    set_nonblocking(&to)?;
-    let mut buf = vec![0; RELAY_CHUNK];
-    let mut pending = Vec::new();
-    let mut sent = 0;
-    let mut open = true;
-    while open || !pending.is_empty() {
-        let (readable, writable) = if pending.is_empty() {
-            (true, false)
-        } else {
-            // poll(2) skips a negative descriptor.
-            let fd = if open { from.as_raw_fd() } else { -1 };
-            let mut fds = [
-                sys::pollfd(fd, libc::POLLIN),
-                sys::pollfd(to.as_raw_fd(), libc::POLLOUT),
-            ];
-            sys::poll(&mut fds, None)?;
-            (fds[0].revents != 0, fds[1].revents != 0)
-        };
-        if writable {
-            sent += write_some(&mut to, &pending[sent..])?;
-            if sent == pending.len() || (sent >= RELAY_CHUNK && sent * 2 >= pending.len()) {
-                pending.drain(..sent);
-                sent = 0;
-            }
-        }
-        if readable {
-            let n = from.read(&mut buf)?;
-            open = n > 0;
-            let written = if pending.is_empty() && open {
-                write_some(&mut to, &buf[..n])?
-            } else {
-                0
-            };
-            if written < n {
-                pending.extend_from_slice(&buf[written..n]);
-                if pending.len() - sent > MAX_PENDING {
-                    return Err(io::Error::other("the guest sent too much unread data"));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Writes what `to` takes now.
-fn write_some(to: &mut impl Write, data: &[u8]) -> io::Result<usize> {
-    match to.write(data) {
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
-        result => result,
-    }
-}
-
-fn set_nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
-    let fd = fd.as_raw_fd();
-    // SAFETY: fcntl on a live descriptor with integer arguments.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
+    while let n @ 1.. = read_chunk(&mut from, &mut buf)? {
+        to.write_all(&buf[..n])?;
     }
     Ok(())
 }
@@ -194,16 +129,17 @@ fn agent_has_keys(socket: &Path) -> Result<()> {
     const IDENTITIES_ANSWER: u8 = 12;
     const TIMEOUT: Duration = Duration::from_secs(5);
     let mut stream = UnixStream::connect(socket)?;
-    let _ = sys::set_read_timeout(&stream, TIMEOUT);
-    let _ = sys::set_write_timeout(&stream, Some(TIMEOUT));
+    sys::set_read_timeout(&stream, TIMEOUT)?;
+    sys::set_write_timeout(&stream, Some(TIMEOUT))?;
     stream.write_all(&REQUEST_IDENTITIES)?;
     let mut prefix = [0u8; 5];
     stream.read_exact(&mut prefix)?;
-    let len = u32::from_be_bytes(prefix[0..4].try_into().unwrap());
-    let mut count = [0u8; 4];
-    if prefix[4] == IDENTITIES_ANSWER && len >= 5 {
-        stream.read_exact(&mut count)?;
+    let [a, b, c, d, kind] = prefix;
+    if kind != IDENTITIES_ANSWER || u32::from_be_bytes([a, b, c, d]) < 5 {
+        return Err(err("unexpected SSH agent reply"));
     }
+    let mut count = [0u8; 4];
+    stream.read_exact(&mut count)?;
     if u32::from_be_bytes(count) == 0 {
         return Err(err("the agent has no identities"));
     }
@@ -265,7 +201,7 @@ fn config(vm: &Vm, config_dir: &Path) -> Result<String> {
     let state = ssh_path(vm.state())?;
     let config_dir = ssh_path(config_dir)?;
     let name = vm.name();
-    let known = ssh_path(&vm.dir().join("known_hosts"))?;
+    let known = ssh_path(&vm.known_hosts())?;
     let key = ssh_path(&vm.client_key())?;
     let user = base::USER;
     Ok(format!(
@@ -339,10 +275,16 @@ pub fn exec(cmd: &mut Command) -> Result<Infallible> {
 pub fn scp(vm: &Vm, host: &str, guest: &str, upload: bool) -> Command {
     let mut cmd = client("scp", vm);
     let guest = format!("{}:{guest}", vm.ssh_alias());
-    let (from, to) = if upload {
-        (host, &*guest)
+    // scp takes a colon before any slash as the end of a host name.
+    let local = if host.contains(':') && !host.starts_with('/') {
+        format!("./{host}")
     } else {
-        (&*guest, host)
+        host.to_owned()
+    };
+    let (from, to) = if upload {
+        (&*local, &*guest)
+    } else {
+        (&*guest, &*local)
     };
     if scp_has_sftp_options() {
         cmd.args(["-X", "buffer=261120", "-X", "nrequests=128"]);
@@ -364,7 +306,7 @@ fn client(program: &str, vm: &Vm) -> Command {
     let mut cmd = Command::new(program);
     // OpenSSH runs ProxyCommand through $SHELL -c; avoid user login shells such as zsh.
     cmd.env("SHELL", "/bin/sh");
-    cmd.arg("-F").arg(config_path(&vm.dir()));
+    cmd.arg("-F").arg(config_path(vm.dir()));
     // With ProxyCommand, ConnectTimeout lasts until the banner, so it covers starting the VM.
     let connect_timeout = format!("ConnectTimeout={}", vm::START_TIMEOUT.as_secs() + 5);
     for opt in [
@@ -383,6 +325,25 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn relay_retries_interrupted_reads_but_reports_other_errors() {
+        struct Source(u8);
+        impl Read for Source {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(io::ErrorKind::Interrupted.into()),
+                    2 => b"SSH-".as_slice().read(buf),
+                    _ => Err(io::ErrorKind::ConnectionReset.into()),
+                }
+            }
+        }
+        let mut output = Vec::new();
+        let error = relay(Source(0), &mut output).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(output, b"SSH-");
+    }
 
     #[test]
     fn ready_only_once_the_guest_sends() {
@@ -419,31 +380,6 @@ mod tests {
     }
 
     #[test]
-    fn the_guest_is_read_while_ssh_is_not() {
-        let data: Vec<u8> = (0..4 << 20).map(|i| i as u8).collect();
-        let (mut guest, host) = UnixStream::pair().unwrap();
-        let (mut ssh, proxy) = UnixStream::pair().unwrap();
-        let relay = thread::spawn(move || relay_buffered(&host, proxy));
-        // Far more than the sockets hold, written before SSH reads any of it.
-        guest.write_all(&data).unwrap();
-        drop(guest);
-        let mut received = vec![];
-        ssh.read_to_end(&mut received).unwrap();
-        relay.join().unwrap().unwrap();
-        assert!(received == data);
-    }
-
-    #[test]
-    fn a_guest_that_ignores_ssh_windows_is_cut_off() {
-        let (mut guest, host) = UnixStream::pair().unwrap();
-        let (_ssh, proxy) = UnixStream::pair().unwrap();
-        let relay = thread::spawn(move || relay_buffered(&host, proxy));
-        let chunk = vec![0; 1 << 20];
-        assert!((0..2 * MAX_PENDING / chunk.len()).any(|_| guest.write_all(&chunk).is_err()));
-        assert!(relay.join().unwrap().is_err());
-    }
-
-    #[test]
     fn ssh_command_reads_only_the_vm_config() {
         let vm = crate::vm::scratch("ssh command");
         let cmd = command(&vm, true);
@@ -453,6 +389,23 @@ mod tests {
         assert!(args.contains(&"RequestTTY=force".as_ref()));
         assert!(args.contains(&"LogLevel=error".as_ref()));
         assert_eq!(args.last().unwrap(), &"vm.omvm");
+        fs::remove_dir_all(vm.state()).unwrap();
+    }
+
+    #[test]
+    fn scp_takes_a_host_path_with_a_colon_as_local() {
+        let vm = crate::vm::scratch("scp");
+        for (host, local) in [("log.1:2", "./log.1:2"), ("/a:b", "/a:b"), ("dir", "dir")] {
+            for upload in [true, false] {
+                let cmd = scp(&vm, host, "/x", upload);
+                let args: Vec<_> = cmd.get_args().collect();
+                let mut paths = [local, "vm.omvm:/x"];
+                if !upload {
+                    paths.reverse();
+                }
+                assert_eq!(args[args.len() - 2..], paths);
+            }
+        }
         fs::remove_dir_all(vm.state()).unwrap();
     }
 
@@ -483,6 +436,8 @@ mod tests {
             ("one", &[0, 0, 0, 5, 12, 0, 0, 0, 1][..], true),
             ("zero", &[0, 0, 0, 5, 12, 0, 0, 0, 0][..], false),
             ("failure", &[0, 0, 0, 1, 5][..], false),
+            ("short", &[0, 0, 0, 4, 12, 0, 0, 0, 1][..], false),
+            ("truncated", &[0, 0, 0, 5, 12, 0][..], false),
         ] {
             let path = dir.join(name);
             let listener = UnixListener::bind(&path).unwrap();

@@ -19,25 +19,73 @@ This page records how omvm was made fast: what was adopted, its trade-offs, and 
 
 | Command | Median (ms) | Min (ms) | Max (ms) |
 | --- | ---: | ---: | ---: |
-| `omvm ssh` | 49 | 34 | 80 |
-| `omvm ssh` to a stopped VM (starts it) | 113 | 108 | 118 |
-| `omvm run` | 42 | 32 | 64 |
-| `omvm exec NAME -- omvm-action id` (first host action) | 138 | 126 | 351 |
-| `omvm exec NAME -- omvm-action id` (second host action) | 46 | 39 | 64 |
-| `omvm cp` 256 MiB host to VM | 608 | 587 | 619 |
-| `omvm cp` 256 MiB VM to host | 407 | 385 | 414 |
+| `omvm ssh` | 49 | 33 | 77 |
+| `omvm ssh` to a stopped VM (starts it) | 116 | 109 | 123 |
+| `omvm run` | 43 | 33 | 66 |
+| `omvm exec NAME -- omvm-action id` (first host action) | 140 | 122 | 432 |
+| `omvm exec NAME -- omvm-action id` (second host action) | 44 | 39 | 74 |
+| `omvm cp` 256 MiB host to VM | 606 | 589 | 647 |
+| `omvm cp` 256 MiB VM to host | 409 | 398 | 469 |
 | `omvm list` | 3 | 3 | 3 |
-| `omvm stop` after use | 84 | 81 | 89 |
-| `omvm stop` 1 s after `omvm start` | 53 | 49 | 56 |
-| `omvm start` | 58 | 56 | 63 |
-| `omvm create --image` | 79 | 76 | 121 |
-| `omvm delete -f` | 19 | 19 | 21 |
-| `omvm image create` | 25 | 18 | 29 |
-| `omvm create --no-image` | 63 | 58 | 72 |
-| `omvm stop` (minimal) | 15 | 12 | 28 |
-| `omvm start` (minimal) | 50 | 49 | 56 |
+| `omvm stop` after use | 81 | 78 | 141 |
+| `omvm stop` 1 s after `omvm start` | 61 | 56 | 66 |
+| `omvm start` | 58 | 57 | 59 |
+| `omvm create --image` | 80 | 78 | 117 |
+| `omvm delete -f` | 20 | 19 | 21 |
+| `omvm image create` | 25 | 22 | 29 |
+| `omvm create --no-image` | 63 | 61 | 66 |
+| `omvm stop` (minimal) | 14 | 14 | 15 |
+| `omvm start` (minimal) | 51 | 48 | 57 |
 | `omvm delete -f` (minimal) | 7 | 6 | 7 |
-| `omvm image delete` | 14 | 13 | 34 |
+| `omvm image delete` | 14 | 14 | 33 |
+
+## v0.8.0
+
+### Figures
+
+| Command | Median (ms) | Min (ms) | Max (ms) |
+| --- | ---: | ---: | ---: |
+| `omvm ssh` | 49 | 33 | 77 |
+| `omvm ssh` to a stopped VM (starts it) | 116 | 109 | 123 |
+| `omvm run` | 43 | 33 | 66 |
+| `omvm exec NAME -- omvm-action id` (first host action) | 140 | 122 | 432 |
+| `omvm exec NAME -- omvm-action id` (second host action) | 44 | 39 | 74 |
+| `omvm cp` 256 MiB host to VM | 606 | 589 | 647 |
+| `omvm cp` 256 MiB VM to host | 409 | 398 | 469 |
+| `omvm list` | 3 | 3 | 3 |
+| `omvm stop` after use | 81 | 78 | 141 |
+| `omvm stop` 1 s after `omvm start` | 61 | 56 | 66 |
+| `omvm start` | 58 | 57 | 59 |
+| `omvm create --image` | 80 | 78 | 117 |
+| `omvm delete -f` | 20 | 19 | 21 |
+| `omvm image create` | 25 | 22 | 29 |
+| `omvm create --no-image` | 63 | 61 | 66 |
+| `omvm stop` (minimal) | 14 | 14 | 15 |
+| `omvm start` (minimal) | 51 | 48 | 57 |
+| `omvm delete -f` (minimal) | 7 | 6 | 7 |
+| `omvm image delete` | 14 | 14 | 33 |
+
+### Measures
+
+| Area | Measure | Effect | Trade-off |
+| --- | --- | --- | --- |
+| SSH | Remove the SSH proxy's own process group and its in-memory buffer. libkrun 2.0 no longer stalls the VM's other vsock connections while one host socket is full | `cp` unchanged within the variance | A stopped `ssh` (Ctrl-Z) holds up only its own connection |
+| Private networks | Compare membership and IPs per network instead of building every VM's `/etc/hosts` twice. Check a set of assigned and retired addresses when allocating an IP. Count peers once for short aliases on multiple networks | See below | Temporary sets for comparison and allocation |
+| Private networks | Lock writes to `networks.conf` separately from disk operations | On Linux, `network create` took 86.94 → 1.86 ms during `import` of a VM with 16 MiB of random data, 2.28 → 2.23 ms alone (medians of 30 runs each) | One more lock file |
+| DNS | Parse the host's `/etc/hosts` only on change and look up names in an index | On an Apple M2, a miss in 1,024 lines took 48.26 → 0.07 µs, excluding metadata checks and DNS traffic (median of nine batches of 2,048) | Keeps an index of names and addresses |
+| NAT | Index UDP forwards by listener and source. Recompute UDP and ping expiry times only when the earliest deadline arrives | On an Apple M2, delivery from loopback through the NAT to the guest-side socket took 24.36 → 19.32 µs cycling through 1,024 UDP sources (median of nine batches of 4,096), 15.45 → 15.17 µs with one source | An extra reverse index. Extending a deadline can cause one wakeup at the old deadline |
+
+### Joining a private network
+
+On an Apple M2, `omvm update target --network lan` added one VM to a network of simulated stopped VMs. Medians of ten runs each, alternating which build ran first. No SSH updates to running guests.
+
+| VMs after joining | Before | After |
+| ---: | ---: | ---: |
+| 4 | 3.59 ms | 3.56 ms |
+| 32 | 4.42 ms | 3.67 ms |
+| 128 | 22.71 ms | 4.84 ms |
+| 250 | 104.60 ms | 6.17 ms |
+| 500 | 677.53 ms | 9.05 ms |
 
 ## v0.7.0
 
@@ -338,3 +386,5 @@ Private networks pass about 400,000 small frames a second between two VMs with 2
 | libkrun 2.0's virtio-PCI transport on x86_64 Linux instead of virtio-MMIO | In nested KVM, 4 KiB direct reads in the guest went from 50 MB/s to 37 MB/s. `/dev/vsock` appeared after `omvm-init` started its relays, so stop requests did not reach the guest |
 | libkrun 2.0's parallel reads on virtio-blk | No change in `start` on Linux in nested KVM (3,203 ms and 3,217 ms) |
 | Exposing the invariant TSC on x86_64, so that the guest uses `tsc` instead of `kvm-clock` | No change in `start` or in `clock_gettime` in the guest (about 30 ns) |
+| Passing a running VM's `ssh.sock` directly to OpenSSH with `ProxyUseFdpass` | On an Apple M2, `cp` of 256 MiB took 796 → 794 ms to the VM and 570 → 550 ms from it (medians of six runs each), with high variance |
+| Running `sync -f /home` alongside the Docker stop hook | On an Apple M2, `stop` right after writing 256 MiB to `/home/ubuntu` took 226 → 228 ms (medians of eight runs each) |

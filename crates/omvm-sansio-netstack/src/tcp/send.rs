@@ -1,8 +1,8 @@
 //! Guest-facing send window, acknowledgments, persist probes and retransmission queue.
 
 use super::{
-    ACK, Congestion, DATA_GIVE_UP, FIN, Flight, INITIAL_PERSIST, PSH, Phase, RST, Reply, SYN,
-    SYN_GIVE_UP, Segment, Tcp, URG, WINDOW_SCALE, receive_mss, scale_window, seq_after,
+    ACK, Closed, Congestion, DATA_GIVE_UP, FIN, Flight, INITIAL_PERSIST, PSH, Phase, RST, Reply,
+    SYN, SYN_GIVE_UP, Segment, Seq, Tcp, URG, WINDOW_SCALE, receive_mss, scale_window,
     sequence_len,
 };
 use std::collections::VecDeque;
@@ -37,34 +37,32 @@ impl Tcp {
     }
 
     /// Enters ESTABLISHED once the guest acknowledges our SYN.
-    pub(super) fn establish(&mut self, ack: u32, now: Instant) {
+    pub(super) fn establish(&mut self, ack: Seq, now: Instant) {
         self.phase = Phase::Established;
         self.congestion = Congestion::new(self.mss);
         self.max_peer_window = self.peer_window;
         self.acknowledge(ack, now);
     }
 
-    pub(super) fn acknowledge(&mut self, ack: u32, now: Instant) {
-        if seq_after(ack, self.snd_nxt) || !seq_after(ack, self.snd_una) {
+    pub(super) fn acknowledge(&mut self, ack: Seq, now: Instant) {
+        if ack.after(self.snd_nxt) || !ack.after(self.snd_una) {
             return;
         }
-        let acked = ack.wrapping_sub(self.snd_una) as usize;
+        let acked = ack.since(self.snd_una);
         self.snd_una = ack;
-        if self.tx_urgent.is_some_and(|last| seq_after(ack, last)) {
+        if self.tx_urgent.is_some_and(|last| ack.after(last)) {
             self.tx_urgent = None;
         }
         let mut rtt = None;
         while let Some(flight) = self.flights.front_mut() {
-            let end = flight
-                .seq
-                .wrapping_add(sequence_len(flight.flags, flight.data.len()));
-            if !seq_after(end, ack) {
+            let end = flight.seq + sequence_len(flight.flags, flight.data.len());
+            if !end.after(ack) {
                 if !flight.retransmitted {
                     rtt = Some(now - flight.sent_at);
                 }
                 self.flights.pop_front();
-            } else if seq_after(ack, flight.seq) {
-                let consumed = ack.wrapping_sub(flight.seq) as usize;
+            } else if ack.after(flight.seq) {
+                let consumed = ack.since(flight.seq);
                 let syn_consumed = usize::from(flight.flags & SYN != 0);
                 let data_consumed = consumed.saturating_sub(syn_consumed).min(flight.data.len());
                 if syn_consumed != 0 {
@@ -103,19 +101,20 @@ impl Tcp {
         self.send_data(now);
     }
 
-    /// Returns false once retransmission has gone on for longer than RFC 9293 allows.
-    pub(super) fn retransmission_timeout(&mut self, now: Instant) -> bool {
+    /// Closes once retransmission has gone on for longer than RFC 9293 allows.
+    pub(super) fn retransmission_timeout(&mut self, now: Instant) -> Result<(), Closed> {
         let since = *self.retransmitting_since.get_or_insert(now);
         let syn = self.flights.front().is_some_and(|f| f.flags & SYN != 0);
         if now - since >= if syn { SYN_GIVE_UP } else { DATA_GIVE_UP } {
-            return false;
+            self.phase = Phase::Closed;
+            return Err(Closed);
         }
         self.congestion
             .on_timeout(self.flight_size(), self.snd_nxt, self.mss, since == now);
         self.rto.back_off();
         self.retransmit_front();
         self.rto_at = Some(now + self.rto.value);
-        true
+        Ok(())
     }
 
     fn retransmit_front(&mut self) {
@@ -127,14 +126,13 @@ impl Tcp {
     }
 
     fn flight_size(&self) -> usize {
-        self.snd_nxt.wrapping_sub(self.snd_una) as usize
+        self.snd_nxt.since(self.snd_una)
     }
 
     pub(super) fn update_window(&mut self, segment: Segment<'_>) {
-        let fresh = seq_after(segment.seq, self.snd_wl1)
-            || (segment.seq == self.snd_wl1 && !seq_after(self.snd_wl2, segment.ack));
-        let ack_valid =
-            !seq_after(segment.ack, self.snd_nxt) && !seq_after(self.snd_una, segment.ack);
+        let fresh = segment.seq.after(self.snd_wl1)
+            || (segment.seq == self.snd_wl1 && !self.snd_wl2.after(segment.ack));
+        let ack_valid = !segment.ack.after(self.snd_nxt) && !self.snd_una.after(segment.ack);
         if fresh && ack_valid {
             let scale = self.peer_scale.filter(|_| segment.flags & SYN == 0);
             self.peer_window = scale_window(segment.window, scale);
@@ -159,7 +157,7 @@ impl Tcp {
         }
         // Probe with an old sequence so a newly opened window cannot accept
         // a byte that isn't tracked in our send queue.
-        self.queue(self.snd_una.wrapping_sub(1), ACK, Payload::Probe);
+        self.queue(self.snd_una - 1, ACK, Payload::Probe);
         self.persist_interval = self.persist_interval.saturating_mul(2).min(MAX_PERSIST);
         self.persist_at = Some(now + self.persist_interval);
     }
@@ -190,14 +188,15 @@ impl Tcp {
             && self.flights.len() < 32
         {
             self.send_flight(FIN | ACK, Vec::new(), now);
-            self.phase = Phase::Closing;
-            self.passive_close = self.peer_fin;
+            self.phase = Phase::Closing {
+                guest_first: self.peer_finished(),
+            };
         }
     }
 
     pub(super) fn send_flight(&mut self, flags: u8, data: Vec<u8>, now: Instant) {
         let seq = self.snd_nxt;
-        self.snd_nxt = self.snd_nxt.wrapping_add(sequence_len(flags, data.len()));
+        self.snd_nxt = self.snd_nxt + sequence_len(flags, data.len());
         self.rto_at.get_or_insert(now + self.rto.value);
         self.queue(seq, flags, Payload::Flight(self.flights.len()));
         self.flights.push_back(Flight {
@@ -213,18 +212,16 @@ impl Tcp {
         self.emit(self.snd_nxt, ACK);
     }
 
-    pub(super) fn emit(&mut self, seq: u32, flags: u8) {
+    pub(super) fn emit(&mut self, seq: Seq, flags: u8) {
         self.queue(seq, flags, Payload::Empty);
     }
 
-    fn queue(&mut self, seq: u32, flags: u8, payload: Payload) {
+    fn queue(&mut self, seq: Seq, flags: u8, payload: Payload) {
         // Mark every segment up to the urgent octet.
         let (flags, urgent) = match self.tx_urgent {
-            Some(last) if flags & (SYN | RST) == 0 && !seq_after(seq, last) => (
+            Some(last) if flags & (SYN | RST) == 0 && !seq.after(last) => (
                 flags | URG,
-                last.wrapping_add(1)
-                    .wrapping_sub(seq)
-                    .min(u32::from(u16::MAX)) as u16,
+                (last + 1).since(seq).min(usize::from(u16::MAX)) as u16,
             ),
             _ => (flags, 0),
         };

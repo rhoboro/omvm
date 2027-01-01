@@ -1,18 +1,36 @@
 //! Parses command-line arguments into typed options; has no other effects.
 use crate::config::{
-    Config, HostPort, PortMapping, action_timeout, cpus, gib, host_ports, memory, port_mappings,
+    Config, NatChanges, action_timeout, cpus, gib, host_ports, memory, port_mappings,
 };
 use crate::disk::Disk;
 use crate::network::Subnet;
 use crate::{Result, err, usage};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32};
+
+/// The options of `omvm stats`.
+#[derive(Debug, PartialEq)]
+pub struct StatsOptions {
+    pub interval_secs: NonZeroU32,
+    /// None reports until interrupted.
+    pub count: Option<NonZeroU32>,
+}
+
+/// The options and command of `omvm exec`.
+#[derive(Debug, PartialEq)]
+pub struct ExecOptions {
+    pub stdin: bool,
+    pub tty: bool,
+    pub command: Vec<String>,
+}
 
 /// The image a new VM starts from.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub enum ImageChoice {
     /// The default image if there is one.
+    #[default]
     Default,
     Named(String),
     None,
@@ -29,13 +47,7 @@ pub struct CreateOptions {
 impl CreateOptions {
     /// `env` looks up an environment variable, consulted only for what the flags leave out.
     pub fn parse(args: &mut Args, env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
-        let mut flags = VmFlags::parse(args, Command::Create)?;
-        let image = match (flags.image.take(), flags.no_image) {
-            (Some(_), true) => return Err(err("--image and --no-image cannot be used together")),
-            (Some(name), false) => ImageChoice::Named(name),
-            (None, true) => ImageChoice::None,
-            (None, false) => ImageChoice::Default,
-        };
+        let flags = VmFlags::parse(args, Command::Create)?;
         let mut config = Config {
             nested: flags.nested,
             ..Config::default()
@@ -52,13 +64,13 @@ impl CreateOptions {
         if flags.actions.is_none() {
             config.actions = env_switch("OMVM_ACTIONS", &env)?;
         }
-        flags.apply(&mut config)?;
+        let config = flags.updated(&config)?;
         Ok(Self {
             config,
             storage_gib: flags.storage_gib.unwrap_or(Disk::Storage.default_gib()),
             overlay_gib: flags.overlay_gib,
-            image,
-            networks: flags.networks,
+            image: flags.image,
+            networks: flags.networks.unwrap_or_default(),
         })
     }
 }
@@ -106,21 +118,15 @@ pub struct VmFlags {
     mem: Option<u32>,
     storage_gib: Option<u32>,
     overlay_gib: Option<u32>,
-    added_ports: Vec<PortMapping>,
-    added_host_ports: Vec<HostPort>,
-    nat: Option<bool>,
+    nat: NatChanges,
     ssh_agent: Option<bool>,
     actions: Option<bool>,
     action_timeout: Option<u32>,
-    networks: Vec<String>,
+    /// None keeps the current networks; an empty list leaves them all.
+    networks: Option<Vec<String>>,
     // create only
     nested: bool,
-    image: Option<String>,
-    no_image: bool,
-    // update only
-    removed_ports: Vec<HostPort>,
-    removed_host_ports: Vec<HostPort>,
-    no_network: bool,
+    image: ImageChoice,
 }
 
 impl VmFlags {
@@ -135,6 +141,7 @@ impl VmFlags {
 
     fn parse(args: &mut Args, command: Command) -> Result<Self> {
         let mut flags = Self::default();
+        let (mut no_image, mut no_network) = (false, false);
         while let Some(flag) = args.next() {
             let (opt, inline) = split_option(&flag);
             let opt = usage::canonical(opt);
@@ -145,55 +152,66 @@ impl VmFlags {
                 "--mem" => flags.mem = Some(memory(&value()?)?),
                 "--disk" => flags.storage_gib = Some(gib(&value()?)?),
                 "--overlay" => flags.overlay_gib = Some(gib(&value()?)?),
-                "-p" => flags.added_ports.extend(port_mappings(&value()?)?),
-                "--host-port" => flags.added_host_ports.extend(host_ports(&value()?)?),
+                "-p" => flags.nat.added_ports.extend(port_mappings(&value()?)?),
+                "--host-port" => flags.nat.added_host_ports.extend(host_ports(&value()?)?),
                 "--action-timeout" => {
                     flags.action_timeout = Some(action_timeout(&value()?)?);
                 }
                 "--ssh-agent" if switch => set(&mut flags.ssh_agent, true, "ssh-agent")?,
                 "--no-ssh-agent" if switch => set(&mut flags.ssh_agent, false, "ssh-agent")?,
-                "--nat" if switch => set(&mut flags.nat, true, "nat")?,
-                "--no-nat" if switch => set(&mut flags.nat, false, "nat")?,
+                "--nat" if switch => set(&mut flags.nat.enabled, true, "nat")?,
+                "--no-nat" if switch => set(&mut flags.nat.enabled, false, "nat")?,
                 "--actions" if switch => set(&mut flags.actions, true, "actions")?,
                 "--no-actions" if switch => set(&mut flags.actions, false, "actions")?,
-                "--network" => flags.networks.push(value()?),
+                "--network" => flags
+                    .networks
+                    .get_or_insert_default()
+                    .push(value()?.into_owned()),
                 "--nested" if command == Command::Create && switch => flags.nested = true,
-                "--image" if command == Command::Create => flags.image = Some(value()?),
-                "--no-image" if command == Command::Create && switch => flags.no_image = true,
-                "--no-network" if command == Command::Update && switch => flags.no_network = true,
+                "--image" if command == Command::Create => {
+                    flags.image = ImageChoice::Named(value()?.into_owned());
+                }
+                "--no-image" if command == Command::Create && switch => no_image = true,
+                "--no-network" if command == Command::Update && switch => no_network = true,
                 "--remove-port" if command == Command::Update => {
-                    flags.removed_ports.extend(host_ports(&value()?)?)
+                    flags.nat.removed_ports.extend(host_ports(&value()?)?)
                 }
                 "--remove-host-port" if command == Command::Update => {
-                    flags.removed_host_ports.extend(host_ports(&value()?)?)
+                    flags.nat.removed_host_ports.extend(host_ports(&value()?)?)
                 }
                 _ => return Err(err(format!("unknown {} option {flag:?}", command.name()))),
             }
         }
-        if flags.no_network && !flags.networks.is_empty() {
-            return Err(err("--network and --no-network cannot be used together"));
+
+        if no_image {
+            if matches!(flags.image, ImageChoice::Named(_)) {
+                return Err(err("--image and --no-image cannot be used together"));
+            }
+            flags.image = ImageChoice::None;
+        }
+        if no_network {
+            if flags.networks.is_some() {
+                return Err(err("--network and --no-network cannot be used together"));
+            }
+            flags.networks = Some(Vec::new());
         }
         Ok(flags)
     }
 
-    pub fn apply(&self, config: &mut Config) -> Result<()> {
-        config.change_host_ports(&self.removed_host_ports, &self.added_host_ports)?;
-        config.change_nat(
-            self.nat.unwrap_or(config.nat),
-            &self.removed_ports,
-            &self.added_ports,
-        )?;
-        config.cpu = self.cpu.unwrap_or(config.cpu);
-        config.mem = self.mem.unwrap_or(config.mem);
-        config.ssh_agent = self.ssh_agent.unwrap_or(config.ssh_agent);
-        config.actions = self.actions.unwrap_or(config.actions);
-        config.action_timeout = self.action_timeout.unwrap_or(config.action_timeout);
-        Ok(())
+    pub fn updated(&self, config: &Config) -> Result<Config> {
+        Ok(Config {
+            cpu: self.cpu.unwrap_or(config.cpu),
+            mem: self.mem.unwrap_or(config.mem),
+            ssh_agent: self.ssh_agent.unwrap_or(config.ssh_agent),
+            actions: self.actions.unwrap_or(config.actions),
+            action_timeout: self.action_timeout.unwrap_or(config.action_timeout),
+            ..config.with_nat(&self.nat)?
+        })
     }
 
     /// The networks the VM is to be on, or None to keep them.
     pub fn networks(&self) -> Option<&[String]> {
-        (self.no_network || !self.networks.is_empty()).then_some(&self.networks)
+        self.networks.as_deref()
     }
 
     /// The disks to resize and their new sizes in GiB.
@@ -299,7 +317,7 @@ impl Args {
     }
 
     pub fn rest(&mut self) -> Vec<String> {
-        self.0.drain(..).collect()
+        std::mem::take(&mut self.0).into()
     }
 
     pub fn next(&mut self) -> Option<String> {
@@ -370,26 +388,28 @@ impl Args {
         Ok(port)
     }
 
-    /// Interval in seconds and report count (zero means unlimited).
-    pub fn stats(&mut self) -> Result<(u32, u32)> {
-        let (mut interval, mut count) = (1, 0);
+    pub fn stats(&mut self) -> Result<StatsOptions> {
+        let mut options = StatsOptions {
+            interval_secs: NonZeroU32::MIN,
+            count: None,
+        };
         while let Some(flag) = self.next() {
             let (opt, inline) = split_option(&flag);
-            let target = match opt {
-                "--interval" => &mut interval,
-                "--count" => &mut count,
-                _ => return Err(err(format!("unexpected argument: {flag}"))),
+            let mut value = || {
+                self.option_value(inline, opt)?
+                    .parse()
+                    .map_err(|_| err(format!("{opt} requires a positive integer")))
             };
-            *target = self
-                .option_value(inline, opt)?
-                .parse::<std::num::NonZeroU32>()
-                .map_err(|_| err(format!("{opt} requires a positive integer")))?
-                .get();
+            match opt {
+                "--interval" => options.interval_secs = value()?,
+                "--count" => options.count = Some(value()?),
+                _ => return Err(err(format!("unexpected argument: {flag}"))),
+            }
         }
-        Ok((interval, count))
+        Ok(options)
     }
 
-    pub fn exec_command(&mut self) -> Result<(bool, bool, Vec<String>)> {
+    pub fn exec_command(&mut self) -> Result<ExecOptions> {
         let (mut stdin, mut tty) = (false, false);
         loop {
             match self.next().as_deref() {
@@ -403,13 +423,17 @@ impl Args {
         if self.peek().is_none() {
             return Err(err("expected COMMAND"));
         }
-        Ok((stdin, tty, self.rest()))
+        Ok(ExecOptions {
+            stdin,
+            tty,
+            command: self.rest(),
+        })
     }
 
-    fn option_value(&mut self, inline: Option<&str>, option: &str) -> Result<String> {
+    fn option_value<'a>(&mut self, inline: Option<&'a str>, option: &str) -> Result<Cow<'a, str>> {
         match inline {
-            Some(value) => Ok(value.to_owned()),
-            None => self.required(option),
+            Some(value) => Ok(Cow::Borrowed(value)),
+            None => self.required(option).map(Cow::Owned),
         }
     }
 }
@@ -426,7 +450,7 @@ mod tests {
     use super::*;
 
     fn args(line: &str) -> Args {
-        Args(line.split_whitespace().map(str::to_owned).collect())
+        Args::parse(line.split_whitespace().map(OsString::from)).unwrap()
     }
 
     /// `env` holds the environment variables that are set.
@@ -485,15 +509,31 @@ mod tests {
 
     /// Applies the `update` flags in `line` to `config`.
     fn apply(line: &str, config: &mut Config) -> Result<()> {
-        update(line)?.apply(config)
+        *config = update(line)?.updated(config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn forward_takes_one_port() {
+        assert_eq!(args("65535").forward_port().unwrap().get(), 65535);
+        for bad in ["", "0", "65536", "1234:1235", "80 81"] {
+            assert!(args(bad).forward_port().is_err(), "{bad}");
+        }
     }
 
     #[test]
     fn stats_defaults_and_options() {
-        assert_eq!(args("").stats().unwrap(), (1, 0));
-        assert_eq!(args("--interval 2").stats().unwrap(), (2, 0));
-        assert_eq!(args("--count 1").stats().unwrap(), (1, 1));
-        assert_eq!(args("--count=3 --interval 2").stats().unwrap(), (2, 3));
+        let options = |interval, count| StatsOptions {
+            interval_secs: NonZeroU32::new(interval).unwrap(),
+            count: NonZeroU32::new(count),
+        };
+        assert_eq!(args("").stats().unwrap(), options(1, 0));
+        assert_eq!(args("--interval 2").stats().unwrap(), options(2, 0));
+        assert_eq!(args("--count 1").stats().unwrap(), options(1, 1));
+        assert_eq!(
+            args("--count=3 --interval 2").stats().unwrap(),
+            options(2, 3)
+        );
         for invalid in [
             "--count 0",
             "--interval=0",
@@ -507,26 +547,25 @@ mod tests {
 
     #[test]
     fn exec_requires_a_command_after_the_separator() {
-        assert_eq!(
-            args("-t -- vim --help").exec_command().unwrap(),
-            (false, true, vec!["vim".into(), "--help".into()])
-        );
-        assert_eq!(
-            args("-i -- cat").exec_command().unwrap(),
-            (true, false, vec!["cat".into()])
-        );
-        assert_eq!(
-            args("-- jq -i -t --").exec_command().unwrap(),
+        let exec = |stdin, tty, command: &[&str]| ExecOptions {
+            stdin,
+            tty,
+            command: command.iter().map(|&arg| arg.into()).collect(),
+        };
+        for (line, expected) in [
+            ("-t -- vim --help", exec(false, true, &["vim", "--help"])),
+            ("-i -- cat", exec(true, false, &["cat"])),
             (
-                false,
-                false,
-                vec!["jq".into(), "-i".into(), "-t".into(), "--".into()]
-            )
-        );
+                "-- jq -i -t --",
+                exec(false, false, &["jq", "-i", "-t", "--"]),
+            ),
+        ] {
+            assert_eq!(args(line).exec_command().unwrap(), expected);
+        }
         for flags in ["-it", "-ti", "-i -t", "-t -i"] {
             assert_eq!(
                 args(&format!("{flags} -- vim")).exec_command().unwrap(),
-                (true, true, vec!["vim".into()])
+                exec(true, true, &["vim"])
             );
         }
         for invalid in ["", "-t", "jq .", "--", "-i jq", "-it --"] {
@@ -695,7 +734,7 @@ mod tests {
     fn update_changes_only_what_is_given() {
         let mut config = create("-p 80:1", &[]).unwrap().config;
         let options = update("-p 80:2 --remove-port 80 --cpu 2 --disk 5").unwrap();
-        options.apply(&mut config).unwrap();
+        config = options.updated(&config).unwrap();
         assert_eq!((config.cpu, config.mem), (2, Config::default().mem));
         assert_eq!(config.ports_text(), "80:2");
         let mut resizes = options.resizes();
@@ -752,6 +791,22 @@ mod tests {
             "5000:80,5000:6000/udp,5001:6001/udp,5002:6002/udp"
         );
         assert_eq!(Config::parse(&before).unwrap().text(), before);
+    }
+
+    #[test]
+    fn failed_updates_leave_host_ports_unchanged() {
+        let mut config = create("--host-port 8000 -p 80:81", &[]).unwrap().config;
+        let before = config.text();
+        for flags in [
+            "--remove-host-port 8000-8001",
+            "--host-port 52-53",
+            "--host-port 7999-8000",
+            "--remove-host-port 8000 -p 80:82",
+            "--host-port 9000 --no-nat",
+        ] {
+            assert!(apply(flags, &mut config).is_err(), "{flags}");
+            assert_eq!(config.text(), before, "{flags}");
+        }
     }
 
     #[test]

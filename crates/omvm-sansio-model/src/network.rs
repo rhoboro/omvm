@@ -48,7 +48,7 @@ impl Subnet {
 
     /// The addresses a VM can have: all but the network and broadcast addresses.
     fn hosts(self) -> impl Iterator<Item = Ipv4Addr> {
-        (self.first() + 1..self.last()).map(Ipv4Addr::from)
+        (self.first()..self.last()).skip(1).map(Ipv4Addr::from)
     }
 }
 
@@ -59,7 +59,7 @@ impl fmt::Display for Subnet {
 }
 
 impl FromStr for Subnet {
-    type Err = Box<dyn std::error::Error>;
+    type Err = Box<dyn std::error::Error + Send + Sync>;
 
     /// An IPv4 network address with its prefix length, such as 172.30.50.0/24.
     fn from_str(text: &str) -> Result<Self> {
@@ -285,9 +285,33 @@ impl Networks {
 
     /// Guests whose host names differ between two snapshots.
     pub fn changed_hosts<'a>(&'a self, after: &'a Self) -> Vec<&'a str> {
-        vm_names(self.members.iter().chain(&after.members))
-            .filter(|vm| self.hosts(vm) != after.hosts(vm))
-            .collect()
+        // A network with no peers contributes no names. Members are sorted by network and VM.
+        fn groups(n: &Networks) -> BTreeMap<&str, &[Member]> {
+            n.members
+                .chunk_by(|a, b| a.net == b.net)
+                .filter(|group| group.len() > 1)
+                .map(|group| (group[0].net.as_str(), group))
+                .collect()
+        }
+        let mut remaining = groups(after);
+        let mut changed = BTreeSet::new();
+        for (net, old) in groups(self) {
+            let new = remaining.remove(net).unwrap_or_default();
+            let name = |m: &'a Member| m.vm.as_str();
+            if old.iter().map(name).ne(new.iter().map(name)) {
+                // A join or departure changes every member's peers, including short aliases.
+                changed.extend(old.iter().chain(new).map(name));
+            } else {
+                // A VM's own address is not in its hosts file.
+                let mut moved = old.iter().zip(new).filter(|(a, b)| a.ip != b.ip);
+                if let Some((first, _)) = moved.next() {
+                    let several = moved.next().is_some();
+                    changed.extend(old.iter().filter(|m| several || m.vm != first.vm).map(name));
+                }
+            }
+        }
+        changed.extend(remaining.into_values().flatten().map(|m| m.vm.as_str()));
+        changed.into_iter().collect()
     }
 
     /// Puts VM `vm` on exactly `nets`, keeping its addresses on the networks it stays on
@@ -321,13 +345,15 @@ impl Networks {
             if self.of(vm).any(|m| m.net == *net) {
                 continue;
             }
+            let used: BTreeSet<_> = self
+                .members_of(net)
+                .map(|m| m.ip)
+                .chain(self.retired.iter().filter(|r| r.net == *net).map(|r| r.ip))
+                .collect();
             let ip = self
                 .subnet(net)?
                 .hosts()
-                .find(|ip| {
-                    self.members_of(net).all(|m| m.ip != *ip)
-                        && !self.retired.iter().any(|r| r.net == *net && r.ip == *ip)
-                })
+                .find(|ip| !used.contains(ip))
                 .ok_or_else(|| err(format!("network {net} has no free address")))?;
             self.members.push(Member {
                 net: net.clone(),
@@ -363,11 +389,18 @@ impl Networks {
             .filter(|m| m.vm != vm)
             .collect();
         peers.sort_by_key(|m| m.ip);
+        let mut counts = BTreeMap::new();
+        // A short alias is always unambiguous on a single network.
+        if self.of(vm).nth(1).is_some() {
+            for peer in &peers {
+                *counts.entry(&peer.vm).or_insert(0usize) += 1;
+            }
+        }
         peers
             .iter()
             .map(|Member { net, vm, ip }| {
                 let mut line = format!("{ip}  {vm}.{net}.omvm");
-                if peers.iter().filter(|m| m.vm == *vm).count() == 1 {
+                if counts.is_empty() || counts[vm] == 1 {
                     let _ = write!(line, " {vm}.omvm");
                 }
                 line
@@ -397,6 +430,14 @@ mod tests {
         let s: Subnet = "172.30.50.0/24".parse().unwrap();
         assert_eq!(s.to_string(), "172.30.50.0/24");
         assert_eq!(s.hosts().count(), 254);
+        assert_eq!(
+            "255.255.255.255/32"
+                .parse::<Subnet>()
+                .unwrap()
+                .hosts()
+                .count(),
+            0
+        );
         for bad in [
             "",
             "172.30.50.1/24",
@@ -486,6 +527,36 @@ retired net1 172.30.50.14 6
             n.set(vm, &nets(&["net1"]), &STOPPED).unwrap();
         }
         n
+    }
+
+    #[test]
+    fn changed_hosts_matches_the_guest_lines() {
+        let mut n = three_members();
+        n.create("net2", None, NAT).unwrap();
+        let mut snapshots = vec![n.clone()];
+        n.members[0].ip = "172.16.0.9".parse().unwrap();
+        snapshots.push(n.clone());
+        n.members[0].ip = "172.16.0.8".parse().unwrap();
+        n.members[1].ip = "172.16.0.7".parse().unwrap();
+        snapshots.push(n.clone());
+        for (vm, names) in [
+            ("a", &["net1", "net2"][..]),
+            ("b", &["net2"]),
+            ("a", &[]),
+            ("c", &[]),
+        ] {
+            n.set(vm, &nets(names), &STOPPED).unwrap();
+            snapshots.push(n.clone());
+        }
+        for before in &snapshots {
+            for after in &snapshots {
+                let expected: Vec<_> = ["a", "b", "c"]
+                    .into_iter()
+                    .filter(|vm| before.hosts(vm) != after.hosts(vm))
+                    .collect();
+                assert_eq!(before.changed_hosts(after), expected);
+            }
+        }
     }
 
     #[test]

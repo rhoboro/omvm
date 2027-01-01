@@ -2,9 +2,9 @@
 
 use crate::{
     Flow, Network,
-    tcp::{self, ACK, Reply},
-    wire::{self, Quote},
+    wire::{self, IcmpError, Quote},
 };
+use omvm_sansio_netstack::tcp::{ACK, Reply};
 use std::{
     collections::VecDeque,
     net::{Ipv4Addr, SocketAddrV4},
@@ -15,7 +15,7 @@ const FRAME_BACKLOG: usize = 32;
 
 pub(super) struct Output {
     pub(super) socket: UnixDatagram,
-    net: Network,
+    pub(super) net: Network,
     frame: Vec<u8>,
     pending: VecDeque<Vec<u8>>,
     deferred: Option<(Flow, Reply<'static>)>,
@@ -58,7 +58,7 @@ impl Output {
         if data && reply.flags == ACK && reply.payload.is_empty() {
             // Only collapse strictly advancing ACKs; duplicate ACKs carry loss information.
             if !self.deferred.as_ref().is_some_and(|(prev_flow, prev)| {
-                *prev_flow == flow && prev.seq == reply.seq && tcp::seq_after(reply.ack, prev.ack)
+                *prev_flow == flow && prev.seq == reply.seq && reply.ack.after(prev.ack)
             }) {
                 self.flush_ack();
             }
@@ -121,8 +121,7 @@ impl Output {
     pub(super) fn icmp_error(
         &mut self,
         from: Option<Ipv4Addr>,
-        kind: [u8; 2],
-        rest: [u8; 4],
+        error: IcmpError,
         quote: &Quote<'_>,
     ) {
         let from = from.unwrap_or(self.net.gateway);
@@ -130,8 +129,7 @@ impl Output {
             self.net.mac,
             from,
             self.net.guest,
-            kind,
-            rest,
+            error,
             quote,
             &mut self.frame,
         );
@@ -215,7 +213,7 @@ mod tests {
         for _ in 0..2 {
             let n = nic.recv(&mut buf).unwrap();
             let (_, _, ack) = wire::tcp(net.gateway, net.guest, &buf[34..n]).unwrap();
-            assert_eq!(ack.ack, 0);
+            assert_eq!(ack.ack, crate::tcp::Seq(0));
         }
         assert_eq!(
             nic.recv(&mut buf).unwrap_err().kind(),

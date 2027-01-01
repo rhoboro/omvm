@@ -63,7 +63,7 @@ libkrun はゲストの vsock ポートをホストの Unix ソケットにつ�
 | 6001 | `<VM>/agent.sock` | ゲスト | SSH エージェント（`--ssh-agent`）。ゲストの `/run/ssh-agent.sock` からホストの `SSH_AUTH_SOCK` へ中継する |
 | 6004 | `<VM>/action.sock` | ゲスト | ホストアクション（`--actions`） |
 
-ホストが接続する側のソケットは libkrun が作ります。ゲストが接続する側は、既存のソケット（SSH エージェント、ワーカーのホストアクション用サーバー）につなぎます。
+ホストが接続する側のソケットは libkrun が作ります。ゲストが接続する側は、ワーカーが待ち受けるソケットにつなぎます。
 
 停止と凍結でのゲスト側の動きは [filesystem.md](filesystem.md) を参照してください。
 

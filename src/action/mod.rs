@@ -13,7 +13,7 @@ mod path;
 mod protocol;
 
 use crate::guest::{self, Variables};
-use crate::{Result, err, name, sys, vm::Vm};
+use crate::{Result, err, loader, name, sys, vm::Vm};
 use omvm_sansio_action::{
     CANCEL_VERSION, CONTEXT, Header, MAX_REQUEST, REQUEST_VERSION, Request, STATUS_VERSION, Tokens,
 };
@@ -85,8 +85,8 @@ pub fn start(vm: &Vm, port: u32, config_dir: &Path, timeout: u32) -> Result<Vari
         requests: Arc::default(),
         path: Default::default(),
     };
-    control::serve(host, service.requests.clone());
-    serve(listener, service);
+    control::serve(host, service.requests.clone())?;
+    serve(listener, service)?;
     Ok(variables)
 }
 
@@ -101,34 +101,33 @@ struct Service {
     path: OnceLock<Option<OsString>>,
 }
 
-fn serve(listener: UnixListener, service: Service) {
+fn serve(listener: UnixListener, service: Service) -> io::Result<()> {
     // One reference for the listener and one per connection being served.
     let service = Arc::new(service);
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let stream = match stream {
-                Ok(stream) => stream,
-                Err(e) => {
-                    eprintln!("omvm: action connection: {e}");
-                    continue;
+    thread::Builder::new()
+        .name("omvm-action".into())
+        .spawn(move || {
+            for stream in sys::incoming(&listener) {
+                // Counted from accept, as requests that never finish also take a thread.
+                let full = Arc::strong_count(&service) > MAX_RUNNING;
+                let service = service.clone();
+                let serve = move || {
+                    if let Err(e) = run(stream, full, &service) {
+                        let _ = writeln!(io::stderr(), "omvm: action: {e}");
+                    }
+                };
+                // A refusal runs on this thread, so that a flood of connections waits here.
+                if full {
+                    serve();
+                } else if let Err(e) = thread::Builder::new()
+                    .name("omvm-action-request".into())
+                    .spawn(serve)
+                {
+                    let _ = writeln!(io::stderr(), "omvm: action request thread: {e}");
                 }
-            };
-            // Counted from accept, as requests that never finish also take a thread.
-            let full = Arc::strong_count(&service) > MAX_RUNNING;
-            let service = service.clone();
-            let serve = move || {
-                if let Err(e) = run(stream, full, &service) {
-                    eprintln!("omvm: action: {e}");
-                }
-            };
-            // A refusal runs on this thread, so that a flood of connections waits here.
-            if full {
-                serve();
-            } else {
-                thread::spawn(serve);
             }
-        }
-    });
+        })
+        .map(|_| ())
 }
 
 fn names(actions: &Path) -> Result<Vec<String>> {
@@ -287,9 +286,7 @@ fn execute(
     for key in CONTEXT {
         command.env_remove(key);
     }
-    // Set for the worker alone (see vmm::command).
-    #[cfg(target_os = "macos")]
-    command.env_remove("DYLD_FALLBACK_LIBRARY_PATH");
+    loader::clear(&mut command);
     command
         .envs(request.context)
         .env("OMVM_VM", &service.vm)

@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 #[cfg(target_os = "macos")]
 pub(crate) use system::DESCRIPTORS;
 pub(crate) use tcp::DnsTcp;
-pub(crate) use udp::{DnsUdp, MAX_DNS_UDP_FDS};
+pub(crate) use udp::{DnsUdp, MAX_DNS_UDP_FDS, QueryKey};
 
 const A: u16 = 1;
 const AAAA: u16 = 28;

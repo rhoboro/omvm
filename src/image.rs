@@ -1,9 +1,5 @@
 //! Saved VM systems (root and overlay) that new VMs can start from.
-use crate::{
-    Result, atomic_dir, base, err, file, lifecycle,
-    lock::{LifecycleGuard, StateGuard},
-    name, vm,
-};
+use crate::{Result, atomic_dir, base, err, file, lifecycle, lock::StateGuard, name, vm};
 use std::path::{Path, PathBuf};
 
 const DEFAULT: &str = "default";
@@ -51,7 +47,7 @@ fn compatible(path: PathBuf, name: &str) -> Result<PathBuf> {
 }
 
 /// Copy a VM's system, freezing its overlay disk if it is running.
-pub fn save(vm: &vm::Vm, name: &str, guard: &LifecycleGuard, shared: &StateGuard) -> Result<()> {
+pub fn save(vm: &vm::LockedVm, name: &str, shared: &StateGuard) -> Result<()> {
     let state = vm.state();
     let dest = path(state, name)?;
     if dest.exists() {
@@ -67,10 +63,10 @@ pub fn save(vm: &vm::Vm, name: &str, guard: &LifecycleGuard, shared: &StateGuard
     file::create_private_dir(&dir(state))?;
     atomic_dir::publish(&dest, shared, |staged| {
         // The lifecycle lock keeps the base unchanged; only the overlay needs a freeze.
-        let copy_base = || base::copy(&vm.dir(), staged);
-        let copy_overlay = || vm::copy_overlay(&vm.dir(), staged);
+        let copy_base = || base::copy(vm.dir(), staged);
+        let copy_overlay = || vm::copy_overlay(vm.dir(), staged);
         if running {
-            lifecycle::while_frozen(vm, guard, copy_base, copy_overlay)?;
+            lifecycle::while_frozen(vm, copy_base, copy_overlay)?;
         } else {
             copy_base()?;
             copy_overlay()?;
@@ -105,13 +101,11 @@ mod tests {
 
     #[test]
     fn vms_in_other_formats_are_not_saved() {
-        let vm = vm::scratch("image-format");
+        let vm = vm::scratch("image-format").lock().unwrap();
         let state = vm.state();
-        fs::create_dir(state.join(lock::DIR)).unwrap();
         fs::write(vm.dir().join("config"), "omvm-0\n").unwrap();
-        let guard = lock::lifecycle(state, vm.name()).unwrap();
         let shared = lock::state(state).unwrap();
-        let e = save(&vm, "img", &guard, &shared).err().unwrap();
+        let e = save(&vm, "img", &shared).err().unwrap();
         assert!(
             e.to_string().contains("unsupported VM configuration"),
             "{e}"

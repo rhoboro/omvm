@@ -73,13 +73,18 @@ Let us look at `launch`, `Pending::connect`, and `worker` in `src/vmm/nat.rs`:
 // src/vmm/nat.rs
 pub struct Pending {
     process: Process,
+    ready: PipeReader,
     nic: UnixDatagram,
 }
 
 impl Pending {
     /// Attach the NIC once NAT has bound all requested host ports. Keep the guard until VM entry.
-    pub fn connect(mut self, ctx: &Context) -> Result<Process> {
-        let mut ready = self.process.0.stdout.take().expect("NAT readiness pipe");
+    pub fn connect(self, ctx: &mut Context) -> Result<Process> {
+        let Pending {
+            process,
+            mut ready,
+            nic,
+        } = self;
         let mut fds = [sys::pollfd(ready.as_raw_fd(), libc::POLLIN)];
         let deadline = Instant::now() + START_TIMEOUT;
         while !sys::poll(
@@ -93,8 +98,8 @@ impl Pending {
         if ready.read(&mut [0])? != 1 {
             return Err(err("NAT exited during startup; see worker log"));
         }
-        ctx.add_net(self.nic.into(), MAC)?;
-        Ok(self.process)
+        ctx.add_net(nic.into(), MAC)?;
+        Ok(process)
     }
 }
 
@@ -107,6 +112,7 @@ pub fn launch(vm_dir: &Path, config: &Config, subnet: NatSubnet) -> Result<Pendi
         Err(TryLockError::Error(e)) => return Err(e.into()),
     }
     let (nic, frames) = sys::datagram_pair()?;
+    let (ready, signal) = io::pipe()?;
     let mut command = Command::new(env::current_exe()?);
     command
         .arg("__nat")
@@ -117,11 +123,17 @@ pub fn launch(vm_dir: &Path, config: &Config, subnet: NatSubnet) -> Result<Pendi
         .args(config.ports.iter().map(ToString::to_string))
         .args(config.host_ports.iter().map(ToString::to_string))
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    sys::inherit_fd(&mut command, frames.as_raw_fd());
-    sys::inherit_fd(&mut command, lease.as_raw_fd());
-    let process = Process(command.spawn()?);
-    Ok(Pending { process, nic })
+        .stdout(Stdio::from(signal));
+    sys::inherit_fd(&mut command, frames.into());
+    sys::inherit_fd(&mut command, lease.into());
+    let process = Process {
+        child: command.spawn()?,
+    };
+    Ok(Pending {
+        process,
+        ready,
+        nic,
+    })
 }
 ```
 
@@ -130,9 +142,10 @@ And the child entry point `worker`:
 ```rust
 // src/vmm/nat.rs
 pub fn worker(mut args: impl Iterator<Item = OsString>) -> Result<()> {
-    // ... (parses frames FD, lease FD, guest IP, gateway IP, and port mappings) ...
-    // SAFETY: launch transferred ownership of these two open descriptors through exec.
+    // ... (parses frames FD, lease FD, guest IP, gateway IP, port mappings, and host ports) ...
+    // SAFETY: launch transferred ownership of this open descriptor through exec.
     let _lease = unsafe { File::from_raw_fd(lease) };
+    // SAFETY: as above.
     let frames = unsafe { UnixDatagram::from_raw_fd(frames) };
     let nat = Nat::new(
         frames,
@@ -143,20 +156,21 @@ pub fn worker(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             mtu: MTU,
         },
         &mappings,
+        &host_ports,
     )?;
     io::stdout().write_all(&[1])?;
     io::stdout().flush()?;
     // `run` consumes NAT, closing its listeners before `_lease` unlocks, including on EOF.
-    nat.run(libc::STDIN_FILENO)?;
+    nat.run(io::stdin().as_fd())?;
     Ok(())
 }
 ```
 
 Notice how cleanly the parent and child coordinate:
 
-1. Unnamed socket pair: `sys::datagram_pair()` creates a connected `UnixDatagram` pair in memory without touching the filesystem. `frames` and `lease` are passed across `exec` via `sys::inherit_fd` and immediately dropped in the parent.
+1. Unnamed socket pair: `sys::datagram_pair()` creates a connected `UnixDatagram` pair in memory without touching the filesystem. `frames` and `lease` are passed across `exec` via `sys::inherit_fd`, which moves them into `command`, so the parent's copies close when `launch` returns.
 2. Readiness notification via `stdout`: After `Nat::new` binds all `-p` TCP and UDP listeners on `127.0.0.1`, it writes a single byte `&[1]` to `stdout`. If a port is already in use on the host, `Nat::new` fails, the child exits, `stdout` closes (EOF), and `Pending::connect` aborts the VM boot before entering `libkrun`.
-3. Lifetime tracking via `stdin` and drop order: The parent keeps the write end of the child's `stdin` pipe open inside `Process(Child)`. When `__worker` exits (even via `SIGKILL`), the kernel closes the pipe, waking `nat.run(libc::STDIN_FILENO)`. Because `run(mut self, ...)` consumes `Nat` by value, all `TcpListener` and `UdpSocket` descriptors inside `Nat` are closed before `worker()` returns and drops `_lease` (`<VM>/nat.lease`).
+3. Lifetime tracking via `stdin` and drop order: The parent keeps the write end of the child's `stdin` pipe open inside `Process`. When `__worker` exits (even via `SIGKILL`), the kernel closes the pipe, waking `nat.run(io::stdin().as_fd())`. Because `run(mut self, ...)` consumes `Nat` by value, all `TcpListener` and `UdpSocket` descriptors inside `Nat` are closed before `worker()` returns and drops `_lease` (`<VM>/nat.lease`).
 
 ## 6.3 Private Network Configuration and Generations (`src/network/mod.rs`)
 
@@ -297,6 +311,15 @@ graph LR
 - Peer discovery without a daemon: When a worker starts, it sends an empty 0-byte datagram (`&[]`) to every running peer's `net.sock`, prompting the receiver to call `reload`. If that datagram is lost, `refresh` also reloads `networks.conf` (at most once per second) whenever a broadcast frame, an unknown destination MAC, or a frame from an unknown peer arrives.
 
 ## 6.5 Live `/etc/hosts` Synchronization (`src/network/sync.rs`, `guest/omvm-hosts`)
+
+A change passes through these steps:
+
+1. `network::change` updates `networks.conf` under the network lock and saves it as the next generation. `network create` and `network delete` end here.
+2. `create`, `update`, and `delete` also hold the VM's lifecycle lock and call `network::set`, which collects the generations that running guests have applied to decide which addresses can be reused.
+3. Once the locks are released, `Change::sync` updates the running guests. Holding no lock, it can wait for VMs that are still starting.
+4. `sync::update` records the generation each guest received. For a VM that has just booted, `sync::record_boot` does so.
+
+Only stopped VMs can change networks, so a running VM's NICs never change.
 
 When a CLI command modifies network memberships, `Change::sync` updates `/etc/hosts` in affected running VMs (up to 3 VMs in parallel) by piping the new generation number and host lines into `sudo -n sh -c '<guest/omvm-hosts>'` over SSH:
 

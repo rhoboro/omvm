@@ -2,14 +2,15 @@
 use crate::{
     Result, base,
     config::Config,
-    disk::{Disk, successful},
+    disk::Disk,
     err,
-    lock::{LifecycleGuard, StateGuard},
+    lock::StateGuard,
     ssh,
-    vm::{self, NewVm, Vm},
+    sys::successful,
+    vm::{self, NewVm, StoppedVm},
 };
 use std::fs;
-use std::os::fd::AsFd;
+use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -30,10 +31,7 @@ const CREATE: &[&str] = if cfg!(target_os = "macos") {
 /// Writes the VM to `out`, without what belongs to its host or name. The configuration goes
 /// last, in an archive of its own: tar finishes an archive even if it cannot read a file,
 /// and `import` rejects one without a configuration.
-pub fn export(vm: &Vm, out: Stdio, _guard: &LifecycleGuard) -> Result<()> {
-    if vm.running()? {
-        return Err(err("stop the VM before exporting it"));
-    }
+pub fn export(vm: &StoppedVm, out: Stdio) -> Result<()> {
     let mut files = vec![
         vm::GUEST_CONFIG.into(),
         vm::CLIENT_KEY.into(),
@@ -41,24 +39,24 @@ pub fn export(vm: &Vm, out: Stdio, _guard: &LifecycleGuard) -> Result<()> {
         base::disk(Path::new("")),
     ];
     files.extend(Disk::ALL.map(|disk| disk.path(Path::new(""))));
-    if vm.provisioned().exists() {
+    if vm.provisioned().try_exists()? {
         files.push(vm::PROVISIONED.into());
     }
     // Level 1 takes a third of the default level's time for about 10% more output.
+    let (reader, writer) = io::pipe()?;
     let mut gzip = Command::new("gzip")
         .arg("-1")
-        .stdin(Stdio::piped())
+        .stdin(reader)
         .stdout(out)
         .spawn()?;
-    let input = gzip.stdin.take().expect("piped stdin");
-    // Closes `input` when done, so gzip exits even if tar fails.
+    // The closure owns the writer, so gzip sees EOF even if tar fails.
     let archived = [files, vec![vm::CONFIG.into()]]
         .into_iter()
         .try_for_each(move |files| {
             let mut tar = Command::new(TAR);
             tar.arg("-c").args(CREATE).args(["-f", "-", "-C"]);
             tar.arg(vm.dir()).args(files);
-            tar.stdout(input.as_fd().try_clone_to_owned()?);
+            tar.stdout(writer.try_clone()?);
             successful("tar", tar.status()?)
         });
     let compressed = gzip.wait()?;
@@ -105,14 +103,14 @@ pub fn import(new_vm: NewVm, input: Stdio, config_dir: &Path, shared: &StateGuar
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock;
+    use crate::{lock, vm::Vm};
     use std::fs::File;
 
     #[test]
     fn publishes_only_complete_vms_of_this_architecture() {
-        let vm = vm::scratch("transfer");
+        let vm = vm::scratch("transfer").lock().unwrap();
+        let vm = vm.into_stopped().unwrap();
         let (state, dir) = (vm.state(), vm.dir());
-        fs::create_dir(state.join(lock::DIR)).unwrap();
         vm.save(&Config::default()).unwrap();
         fs::create_dir(vm.guest_config()).unwrap();
         fs::write(vm.guest_config().join("ssh_host_ed25519_key.pub"), "key\n").unwrap();
@@ -123,17 +121,15 @@ mod tests {
             .unwrap()
             .set_len(1 << 30)
             .unwrap();
-        let lib = base::root(&dir).join("lib");
+        let lib = base::root(dir).join("lib");
         fs::create_dir_all(&lib).unwrap();
         let libc = lib.join(format!("ld-musl-{}.so.1", std::env::consts::ARCH));
         fs::write(&libc, "").unwrap();
 
         let archive = state.join("archive");
-        let guard = lock::lifecycle(state, "vm").unwrap();
         let shared = lock::state(state).unwrap();
         let import = |name: &str, config_dir: &str| {
-            let target = lock::lifecycle(state, name)?;
-            let new_vm = NewVm::new(state, name, &target)?;
+            let new_vm = NewVm::new(state, name)?;
             super::import(
                 new_vm,
                 File::open(&archive)?.into(),
@@ -141,7 +137,7 @@ mod tests {
                 &shared,
             )
         };
-        let export = || super::export(&vm, File::create(&archive).unwrap().into(), &guard);
+        let export = || super::export(&vm, File::create(&archive).unwrap().into());
         export().unwrap();
         import("copy", "/config").unwrap();
         let copy = Vm::load(state, "copy").unwrap();

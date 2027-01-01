@@ -21,7 +21,7 @@
 # Cargo.toml
 [package]
 name = "omvm"
-version = "0.7.0"
+version = "0.8.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -169,6 +169,43 @@ fn run() -> Result<i32> {
 
 注目すべき細部として、`__nat` と `__action_monitor` は `Args::parse(raw)` を通さず、`std::env::args_os()` のイテレータ `raw` から直接引数を処理しています。特に `__action_monitor` では、ゲストから渡されるホストアクションの引数が任意のバイト列（非 UTF-8 を含む可能性のある `OsString`）を取りうるため、`OsString` のまま `action::monitor::run` に引き渡しています。
 
+### `omvm start` から SSH の応答まで
+
+`omvm start` を実行してからゲストが SSH に応答するまで、これらのプロセスは次のように連携します。
+
+```mermaid
+sequenceDiagram
+    box ホスト
+        participant CLI as omvm start
+        participant Worker as omvm __worker
+        participant NAT as omvm __nat
+    end
+    box ゲスト
+        participant Init as /omvm-init
+        participant Sshd as sshd
+    end
+
+    CLI->>Worker: VM の lease を渡して起動
+    Worker->>NAT: 起動（NAT が有効な場合）
+    par
+        CLI->>CLI: ssh.sock で SSH の応答を待つ
+    and
+        NAT->>NAT: 転送ポートを bind
+    and
+        Worker->>Worker: libkrun を読み込み、ディスクと vsock ポートを追加
+    end
+    NAT-->>Worker: 準備完了
+    Worker->>Init: krun_vmm_run_and_exit：カーネル、libkrun の init の順に起動
+    Init->>Init: ディスクのマウントとネットワークの設定
+    Init->>Init: SSH の中継を開始（vsock 22 番ポート）
+    Init->>Init: overlay をマウント
+    Init->>Sshd: pivot_root で overlay に切り替えて起動
+    Sshd-->>CLI: 中継と ssh.sock を通じて SSH の応答
+    Note over Worker,Sshd: ゲストが電源を切るまで VM は動き続け、電源断とともにワーカーも終了
+```
+
+ワーカーは第2章、ゲストは第3章、SSH の待機は第5章、NAT 子プロセスは第6章で詳しく説明します。
+
 ## 1.4 状態ディレクトリ（`$OMVM_HOME`）の構造
 
 管理デーモンを持たない代わりに、`omvm` はすべての永続状態と実行時ソケットを `$OMVM_HOME`（既定値は `~/.local/share/omvm`）という1つのディレクトリ配下に集約しています。
@@ -180,7 +217,8 @@ $OMVM_HOME/
 ├── .templates/<disk>-<GiB>g-<ver>.img # 既定サイズのフォーマット済み空ディスクのキャッシュ
 ├── .images/<イメージ名>/               # omvm image create で保存されたイメージ
 ├── .locks/
-│   ├── .state                         # ベース・イメージ・ネットワーク設定を守る全体ロック
+│   ├── .state                         # ベース・イメージ・テンプレートを守る状態ロック
+│   ├── .networks                      # networks.conf の更新を直列化するネットワークロック
 │   └── <VM名>                          # VM ごとの操作を直列化するライフサイクルロック
 ├── networks.conf                      # プライベートネットワークの定義・IP 割り当て・世代番号
 └── <VM名>/                             # 個別の VM のディレクトリ
@@ -221,17 +259,17 @@ pub fn state_dir(home: &Path) -> Result<PathBuf> {
 
 OpenSSH クライアントは、設定ファイル（`ssh_config`）や秘密鍵が他ユーザーから書き込み可能な場所にあるとセキュリティエラーとして接続を拒否します。また、最後に `path.canonicalize()` でシンボリックリンクを解決した絶対パスに変換しています。これは、macOS において `/var` や `/tmp` が `/private/var`、`/private/tmp` へのシンボリックリンクになっており、パスの表記ゆれがあるとプライベートネットワークで通信相手のソケットパス（`from.as_pathname()`）を照合する際に不一致が起きるためです。
 
-また、同じく `src/vm.rs` の `NewVm::new` には、Unix ドメインソケットに関する OS の制限を踏まえた検査があります。
+また、`src/vm/create.rs` の `NewVm::new` には、Unix ドメインソケットに関する OS の制限を踏まえた検査があります。
 
 ```rust
-// src/vm.rs
+// src/vm/create.rs
 /// macOS limits a Unix socket path to 103 bytes plus the terminating NUL.
 const MAX_SOCKET_PATH: usize = 103;
 
 impl NewVm {
-    pub fn new(state: &Path, name: &str, _guard: &LifecycleGuard) -> Result<Self> {
-        let vm = Vm::named(state, name)?;
-        if vm.dir().exists() {
+    pub fn new(state: &Path, name: &str) -> Result<Self> {
+        let vm = Vm::named(state, name)?.lock()?;
+        if vm.dir().try_exists()? {
             return Err(err(format!("VM {name} already exists")));
         }
         if vm
@@ -243,7 +281,7 @@ impl NewVm {
                 "VM path is too long for its sockets; use a shorter name or OMVM_HOME",
             ));
         }
-        Ok(Self { vm })
+        Ok(Self(vm))
     }
 }
 ```

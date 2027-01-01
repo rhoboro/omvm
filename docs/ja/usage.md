@@ -139,7 +139,7 @@ omvm exec dev -i -- jq . < foo.json | head
 omvm exec dev -it -- vim notes.txt
 ```
 
-`stop --all` と `delete --all` は、ホストの CPU 数の半分の台数ずつ並行して VM を停止します。失敗した VM は報告され、残りの VM の停止や削除は続きます。
+`stop --all` と `delete --all` は、ホストの CPU 数の半分の台数ずつ並行して VM を停止します。失敗した VM は報告され、残りの VM の停止や削除は続きます。`delete -f` は、ワーカーの停止を確認できない場合を除き、エラーがあっても削除します。
 
 `export` にはディスク、設定、SSH 鍵が含まれます。プライベートネットワークの所属は含まれないので、`omvm update NAME --network NET` で設定します。import 先のホストは同じ CPU アーキテクチャに限ります。macOS と Linux の間でも移せます。
 
@@ -155,7 +155,7 @@ omvm exec dev -it -- vim notes.txt
 
 イメージを使わずに `create` すると、Ubuntu ベースから VM を作り、`init.sh` を実行します。ベースは必要になったときに自動で作ります。`omvm init` で事前に作成するか、現在のパッケージで作り直せます（ネットワークが必要）。ベースの作り直しは既存の VM やイメージに影響しません。
 
-`update` は停止中の VM の指定した項目だけを変えます。
+`update` は停止中の VM の指定した項目だけを、ディスク、VM の設定、ネットワークの順に変えます。途中で失敗しても適用済みの変更は元に戻らず、エラーに表示されます。
 
 ## プライベートネットワーク
 

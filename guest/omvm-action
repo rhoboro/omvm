@@ -38,10 +38,14 @@ IFS= read -r token </proc/sys/kernel/random/uuid
 umask 077
 input=/tmp/.omvm-action-$token-in
 message=/tmp/.omvm-action-$token-msg
-trap 'rm -f "$input" "$message"' EXIT
+trap 'rm -f "$message"' EXIT
 input_len=0
 if [ ! -t 0 ]; then
-    cat >"$input"
+    # Unlinked first: a signal while this waits for input would leave the file behind.
+    exec 5>"$input"
+    rm "$input"
+    input=/proc/self/fd/5
+    cat >&5
     if [ -s "$input" ]; then
         input_len=$(($(wc -c <"$input")))
     fi
@@ -90,6 +94,7 @@ connect() {
 }
 
 { request "$@"; [ "$input_len" = 0 ] || cat "$input"; } >"$message"
+exec 5>&-
 # Keep the shell free to handle SIGINT while the transport is blocked on output.
 transport=
 # shellcheck disable=SC2317,SC2329 # Called through the signal traps below.

@@ -3,11 +3,12 @@ pub use binary::sweep_stale_binaries;
 
 use crate::{
     Result, VERSION, err, file, guest, guest_script, lock, network, ssh, sys,
-    vm::{self, Vm, WorkerLease},
+    vm::{self, LockedVm, Vm, WorkerLease},
     vmm, wait,
 };
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -24,7 +25,7 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Returns the worker and the lock that keeps its binary until it takes its own.
-fn launch(vm: &Vm, lease: &WorkerLease, rescue: bool, config_dir: &Path) -> Result<(Child, File)> {
+fn launch(vm: &Vm, lease: WorkerLease, rescue: bool, config_dir: &Path) -> Result<(Child, File)> {
     if !rescue && vm.config()?.ssh_agent {
         ssh::require_agent_keys()?;
     }
@@ -39,13 +40,13 @@ fn launch(vm: &Vm, lease: &WorkerLease, rescue: bool, config_dir: &Path) -> Resu
     } else {
         file::remove_if_exists(&vm.rescue())?;
     }
-    ssh::write_config(vm, &vm.dir(), config_dir)?;
-    let fd = lease.prepare_worker_fd()?;
+    ssh::write_config(vm, vm.dir(), config_dir)?;
+    let fd = lease.into_worker_fd()?;
     let log_file = File::create(vm.console_log())?;
     let (executable, binary) = binary::link_executable(vm)?;
-    let mut worker = vmm::command(&executable, "__worker", &vm.dir());
+    let mut worker = vmm::command(&executable, "__worker", vm.dir());
     worker
-        .arg(fd.to_string())
+        .arg(fd.as_raw_fd().to_string())
         .arg(config_dir)
         .stdin(Stdio::null())
         .stdout(log_file.try_clone()?)
@@ -66,10 +67,10 @@ fn launch(vm: &Vm, lease: &WorkerLease, rescue: bool, config_dir: &Path) -> Resu
 
 /// The worker owns the VM lease after spawn.
 /// With `rescue`, boots the pristine base with the VM's system at /rescue.
-pub fn start(vm: &Vm, rescue: bool, config_dir: &Path, guard: &lock::LifecycleGuard) -> Result<()> {
-    // Drop the parent's lease before checking whether the worker is still alive.
-    let new_worker = match vm.lease(guard)? {
-        Some(lease) => Some(launch(vm, &lease, rescue, config_dir)?),
+pub fn start(vm: &LockedVm, rescue: bool, config_dir: &Path) -> Result<()> {
+    // From here only the worker holds the lease, which shows whether it is still alive.
+    let new_worker = match vm.lease()? {
+        Some(lease) => Some(launch(vm, lease, rescue, config_dir)?),
         None if rescue => {
             return Err(err("stop the VM before starting it in rescue mode"));
         }
@@ -102,19 +103,19 @@ pub fn start(vm: &Vm, rescue: bool, config_dir: &Path, guard: &lock::LifecycleGu
             progress.echo(vm.name());
         } else if !vm.running()? {
             // It was stopping by itself, such as after SIGTERM to its worker.
-            return start(vm, rescue, config_dir, guard);
+            return start(vm, rescue, config_dir);
         }
         return Err(err(format!("{e}; see {}", console.display())));
     }
     if booting && !rescue {
-        network::sync::record_boot(vm, guard);
+        network::sync::record_boot(vm);
     }
     Ok(())
 }
 
 /// The right to run `init.sh` in a VM, held as the lock on its directory.
 pub struct Provision<'a> {
-    vm: &'a Vm,
+    vm: Vm,
     init: &'a str,
     dir: File,
     worker: libc::pid_t,
@@ -124,12 +125,11 @@ pub struct Provision<'a> {
 /// create` respect, and returns it if `init` has yet to run in the VM. The lifecycle
 /// lock is released on return either way.
 pub fn start_and_claim<'a>(
-    vm: &'a Vm,
+    vm: LockedVm,
     config_dir: &Path,
     init: &'a str,
-    guard: lock::LifecycleGuard,
 ) -> Result<Option<Provision<'a>>> {
-    start(vm, false, config_dir, &guard)?;
+    start(&vm, false, config_dir)?;
     if vm.provisioned().is_file() {
         return Ok(None);
     }
@@ -139,16 +139,13 @@ pub fn start_and_claim<'a>(
     }
     let dir = vm.open_dir()?;
     let worker = vm.worker_pid()?;
-    let _guard = claim_provision_lock(vm, &dir, guard)?;
-    if !vm.is_dir(&dir)? {
-        return Err(err("VM was deleted during guest setup"));
-    }
+    let vm = claim_provision_lock(vm, &dir)?;
     // Another start may have finished meanwhile.
     if vm.provisioned().is_file() {
         return Ok(None);
     }
     Ok(Some(Provision {
-        vm,
+        vm: vm.unlock(),
         init,
         dir,
         worker,
@@ -158,19 +155,21 @@ pub fn start_and_claim<'a>(
 impl Provision<'_> {
     /// Runs `init`; a failure keeps the VM running for a retry.
     pub fn run(self) -> Result<()> {
-        let vm = self.vm;
+        let Self {
+            vm,
+            init,
+            dir,
+            worker,
+        } = self;
         eprintln!("{}: running init.sh", vm.name());
         // No time limit: init.sh may install a lot. ServerAlive detects a dead guest.
-        let status = guest_script::provision_command(vm, self.worker, self.init)?
+        let status = guest_script::provision_command(&vm, worker, init)?
             .stdin(Stdio::null())
             .status()?;
         if !status.success() {
             return Err(err(format!("guest setup exited with {status}")));
         }
-        let _guard = lock::lifecycle(vm.state(), vm.name())?;
-        if !vm.is_dir(&self.dir)? {
-            return Err(err("VM was deleted during guest setup"));
-        }
+        let vm = lock_after_setup(vm, &dir)?;
         File::create(vm.provisioned())?;
         Ok(())
     }
@@ -178,21 +177,22 @@ impl Provision<'_> {
 
 /// Returns with both locks held. Wait for a previous provisioner only after
 /// releasing lifecycle, then reacquire lifecycle before starting the script.
-fn claim_provision_lock(
-    vm: &Vm,
-    dir: &File,
-    guard: lock::LifecycleGuard,
-) -> Result<lock::LifecycleGuard> {
+fn claim_provision_lock(vm: LockedVm, dir: &File) -> Result<LockedVm> {
     match dir.try_lock() {
-        Ok(()) => Ok(guard),
+        Ok(()) => Ok(vm),
         Err(TryLockError::Error(e)) => Err(e.into()),
         Err(TryLockError::WouldBlock) => {
-            drop(guard);
+            let vm = vm.unlock();
             eprintln!("{}: waiting for init.sh to finish", vm.name());
             dir.lock()?;
-            lock::lifecycle(vm.state(), vm.name())
+            lock_after_setup(vm, dir)
         }
     }
+}
+
+fn lock_after_setup(vm: Vm, dir: &File) -> Result<LockedVm> {
+    vm.lock_same(dir)?
+        .ok_or_else(|| err("VM was deleted during guest setup"))
 }
 
 fn wait_for_ssh(vm: &Vm, progress: &mut Progress) -> Result<()> {
@@ -307,9 +307,9 @@ impl Progress {
     }
 }
 
-pub fn stop(vm: &Vm, force: bool, guard: &lock::LifecycleGuard) -> Result<()> {
+pub fn stop(vm: &LockedVm, force: bool) -> Result<()> {
     if !vm.running()? {
-        return vmm::wait_for_nat(&vm.dir());
+        return vmm::wait_for_nat(vm.dir());
     }
     if !force && vm.provisioning()? {
         return Err(err(
@@ -320,11 +320,11 @@ pub fn stop(vm: &Vm, force: bool, guard: &lock::LifecycleGuard) -> Result<()> {
         && vm.running()?
     {
         if force {
-            return kill(vm, guard);
+            return kill(vm);
         }
         return Err(err(format!("{e}; use stop -f as a last resort")));
     }
-    vmm::wait_for_nat(&vm.dir())
+    vmm::wait_for_nat(vm.dir())
 }
 
 /// Asks the guest's bootstrap to power off and waits for it.
@@ -356,8 +356,7 @@ fn shut_down(vm: &Vm) -> Result<()> {
 /// once told to or once the connection closes, so a failure or a killed omvm never
 /// leaves the guest frozen.
 pub fn while_frozen(
-    vm: &Vm,
-    _guard: &lock::LifecycleGuard,
+    vm: &LockedVm,
     meanwhile: impl FnOnce() -> Result<()>,
     copy: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
@@ -370,12 +369,12 @@ pub fn while_frozen(
     };
     let mut stream = UnixStream::connect(vm.freeze_socket()).map_err(|_| not_frozen())?;
     meanwhile()?;
-    if !receives(&stream, guest::FROZEN, FREEZE_TIMEOUT) {
+    if !sys::receives(&stream, guest::FROZEN, FREEZE_TIMEOUT) {
         return Err(not_frozen());
     }
     let copied = copy();
-    let thawed =
-        stream.write_all(guest::THAW).is_ok() && receives(&stream, guest::THAWED, FREEZE_TIMEOUT);
+    let thawed = stream.write_all(guest::THAW).is_ok()
+        && sys::receives(&stream, guest::THAWED, FREEZE_TIMEOUT);
     copied?;
     if !thawed {
         return Err(err(format!(
@@ -386,27 +385,16 @@ pub fn while_frozen(
     Ok(())
 }
 
-fn receives<const N: usize>(
-    mut stream: &UnixStream,
-    expected: &[u8; N],
-    timeout: Duration,
-) -> bool {
-    let mut received = [0; N];
-    sys::set_read_timeout(stream, timeout).is_ok()
-        && stream.read_exact(&mut received).is_ok()
-        && &received == expected
-}
-
 /// Stops the worker without waiting for the guest.
-pub fn kill(vm: &Vm, _guard: &lock::LifecycleGuard) -> Result<()> {
-    // Pin, then check the lease, as docs/implementation.md#locking explains.
+pub fn kill(vm: &LockedVm) -> Result<()> {
+    // Pin, then check the lease, as docs/omvm_internals/05-locks-and-lifecycle.md explains.
     let worker = omvm_pin::Process::pin(vm.worker_pid()?, &vm.lease_path());
     if vm.running()? {
         worker?.kill()?;
     }
     let held = "VM worker did not release its disks after forced stop";
     lock::wait_released(&vm.lease_path(), KILL_TIMEOUT, held, || ())?;
-    vmm::wait_for_nat(&vm.dir())
+    vmm::wait_for_nat(vm.dir())
 }
 
 #[cfg(test)]
@@ -414,7 +402,7 @@ mod tests {
     use super::*;
     use crate::{scratch, vm};
     use std::fs::{self, OpenOptions};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::process::Command;
@@ -423,18 +411,12 @@ mod tests {
 
     const LONG: Duration = Duration::from_secs(60);
 
-    /// A VM directory with an empty console log and the lease of a worker from this release.
-    fn vm(name: &str) -> Vm {
-        let vm = vm::scratch(name);
+    /// A locked VM with an empty console log and the lease of a worker from this release.
+    fn vm(name: &str) -> LockedVm {
+        let vm = vm::scratch(name).lock().unwrap();
         File::create(vm.console_log()).unwrap();
         fs::write(vm.lease_path(), vm::lease_text(2)).unwrap();
         vm
-    }
-
-    /// The lifecycle lock of `vm`.
-    fn lifecycle_lock(vm: &Vm) -> lock::LifecycleGuard {
-        fs::create_dir_all(vm.state().join(lock::DIR)).unwrap();
-        lock::lifecycle(vm.state(), vm.name()).unwrap()
     }
 
     #[test]
@@ -503,14 +485,14 @@ mod tests {
 
     /// A stand-in for `omvm __worker VM_DIR LEASE_FD CONFIG_DIR` that inherits `fd`
     /// and exits once its stdin closes.
-    fn fake_worker(dir: &Path, fd: std::os::fd::RawFd) -> Child {
+    fn fake_worker(dir: &Path, fd: OwnedFd) -> Child {
         fs::write(dir.join("__worker"), "read -r ignored || true\n").unwrap();
         let mut command = Command::new("/bin/sh");
         command
             .current_dir(dir)
             .arg("__worker")
             .arg(dir)
-            .arg(fd.to_string())
+            .arg(fd.as_raw_fd().to_string())
             .arg(dir)
             .stdin(Stdio::piped());
         sys::inherit_fd(&mut command, fd);
@@ -525,19 +507,19 @@ mod tests {
             let real = vm::scratch("worker-lease");
             let dir = real.dir();
             // Stop through another path to the VM, as a bind mount gives.
-            std::os::unix::fs::symlink(&dir, real.state().join("link")).unwrap();
-            let vm = Vm::load(real.state(), "link").unwrap();
+            std::os::unix::fs::symlink(dir, real.state().join("link")).unwrap();
+            let vm = LockedVm::load(real.state(), "link").unwrap();
             let lease = lock::open(&dir.join("lease")).unwrap();
             if holds_lease {
                 lease.lock().unwrap();
             }
-            let mut worker = fake_worker(&dir, lease.as_raw_fd());
+            let mut worker = fake_worker(dir, lease.try_clone().unwrap().into());
             lease
                 .write_all_at(vm::lease_text(worker.id()).as_bytes(), 0)
                 .unwrap();
             // The worker alone holds the lock.
             drop(lease);
-            let result = kill(&vm, &lifecycle_lock(&vm));
+            let result = kill(&vm);
             drop(worker.stdin.take());
             let status = worker.wait().unwrap();
             fs::remove_dir_all(vm.state()).unwrap();
@@ -555,10 +537,9 @@ mod tests {
     #[test]
     fn force_stop_refuses_a_process_that_is_not_the_worker() {
         use std::os::unix::fs::FileExt;
-        let vm = vm::scratch("foreign-pid");
+        let vm = vm::scratch("foreign-pid").lock().unwrap();
         let lease = lock::open(&vm.lease_path()).unwrap();
         lease.lock().unwrap();
-        let guard = lifecycle_lock(&vm);
         let other_file = File::create(vm.dir().join("other")).unwrap();
         let plain = Command::new("/bin/sh")
             .args(["-c", "read -r ignored || true"])
@@ -566,12 +547,12 @@ mod tests {
             .spawn()
             .unwrap();
         // A worker's command line, but its descriptor is not the lease.
-        let other_worker = fake_worker(&vm.dir(), other_file.as_raw_fd());
+        let other_worker = fake_worker(vm.dir(), other_file.into());
         for mut other in [plain, other_worker] {
             lease
                 .write_all_at(vm::lease_text(other.id()).as_bytes(), 0)
                 .unwrap();
-            let result = kill(&vm, &guard);
+            let result = kill(&vm);
             drop(other.stdin.take());
             let status = other.wait().unwrap();
             assert!(result.is_err());
@@ -584,19 +565,16 @@ mod tests {
     fn provisioning_hands_off_locks_without_blocking_lifecycle() {
         let vm = vm::scratch("provision-lock");
         let state = vm.state();
-        fs::create_dir(state.join(lock::DIR)).unwrap();
         let dir = vm.open_dir().unwrap();
-        let guard = lock::lifecycle(state, vm.name()).unwrap();
-        let guard = claim_provision_lock(&vm, &dir, guard).unwrap();
-        drop(guard);
-        let guard = lock::lifecycle(state, vm.name()).unwrap();
+        let locked = vm.clone().lock().unwrap();
+        drop(claim_provision_lock(locked, &dir).unwrap());
+        let locked = vm.clone().lock().unwrap();
         assert!(vm.provisioning().unwrap());
 
         thread::scope(|scope| {
             let next = scope.spawn(|| {
                 let dir = vm.open_dir().unwrap();
-                let guard = claim_provision_lock(&vm, &dir, guard).unwrap();
-                (guard, dir)
+                (claim_provision_lock(locked, &dir).unwrap(), dir)
             });
             let lifecycle = lock::open(&state.join(lock::DIR).join(vm.name())).unwrap();
             let released = wait::until(Duration::from_secs(2), "lifecycle still locked", || {
@@ -604,7 +582,7 @@ mod tests {
             });
             drop(dir);
             released.unwrap();
-            let (_guard, _dir) = next.join().unwrap();
+            let (_locked, _dir) = next.join().unwrap();
             assert!(vm.provisioning().unwrap());
         });
         fs::remove_dir_all(state).unwrap();
@@ -642,7 +620,7 @@ mod tests {
                 copied = true;
                 expected.map_err(err)
             };
-            let result = while_frozen(&vm, &lifecycle_lock(&vm), || Ok(()), copy);
+            let result = while_frozen(&vm, || Ok(()), copy);
             assert!(copied);
             assert_eq!(
                 result.map_err(|e| e.to_string()),
@@ -657,17 +635,17 @@ mod tests {
     fn nothing_is_copied_unless_the_guest_freezes_and_thaws() {
         let vm = vm("not-frozen");
         let copy = || -> Result<()> { panic!("copied without a freeze") };
-        let e = while_frozen(&vm, &lifecycle_lock(&vm), || Ok(()), copy).unwrap_err();
+        let e = while_frozen(&vm, || Ok(()), copy).unwrap_err();
         assert!(e.to_string().contains("could not freeze"), "{e}");
 
         let bootstrap = guest_freezer(vm.freeze_socket(), b"fsfreeze: failed\n", b"");
-        let e = while_frozen(&vm, &lifecycle_lock(&vm), || Ok(()), copy).unwrap_err();
+        let e = while_frozen(&vm, || Ok(()), copy).unwrap_err();
         assert!(e.to_string().contains("could not freeze"), "{e}");
         bootstrap.join().unwrap();
 
         fs::remove_file(vm.freeze_socket()).unwrap();
         let bootstrap = guest_freezer(vm.freeze_socket(), guest::FROZEN, b"");
-        let e = while_frozen(&vm, &lifecycle_lock(&vm), || Ok(()), || Ok(())).unwrap_err();
+        let e = while_frozen(&vm, || Ok(()), || Ok(())).unwrap_err();
         assert!(e.to_string().contains("did not confirm"), "{e}");
         bootstrap.join().unwrap();
         fs::remove_dir_all(vm.state()).unwrap();
@@ -676,13 +654,12 @@ mod tests {
     #[test]
     fn stop_leaves_init_sh_alone_without_force() {
         let vm = vm("stop");
-        let guard = lifecycle_lock(&vm);
         // Nothing to stop.
-        stop(&vm, false, &guard).unwrap();
-        let worker = vm.lease(&guard).unwrap().unwrap();
+        stop(&vm, false).unwrap();
+        let worker = vm.lease().unwrap().unwrap();
         let init = vm.open_dir().unwrap();
         init.lock().unwrap();
-        let e = stop(&vm, false, &guard).unwrap_err();
+        let e = stop(&vm, false).unwrap_err();
         assert!(e.to_string().starts_with("init.sh is running"), "{e}");
         assert!(vm.running().unwrap());
         worker.unlock().unwrap();
@@ -693,12 +670,11 @@ mod tests {
     #[test]
     fn shutdown_waits_for_the_worker_even_without_a_console_log() {
         let vm = vm("shutdown");
-        let guard = lifecycle_lock(&vm);
         // Nothing to ask a stopped VM.
         shut_down(&vm).unwrap();
         fs::remove_file(vm.console_log()).unwrap();
 
-        let worker = vm.lease(&guard).unwrap().unwrap();
+        let worker = vm.lease().unwrap().unwrap();
         let listener = UnixListener::bind(vm.control_socket()).unwrap();
         let bootstrap = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -707,7 +683,7 @@ mod tests {
             // another test is spawning may briefly share the descriptor.
             worker.unlock().unwrap();
         });
-        stop(&vm, false, &guard).unwrap();
+        stop(&vm, false).unwrap();
         bootstrap.join().unwrap();
         assert!(!vm.running().unwrap());
         fs::remove_dir_all(vm.state()).unwrap();

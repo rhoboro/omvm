@@ -25,14 +25,14 @@ Throughout these chapters, we trace how the Rust workspace (the root package alo
    - Two-stage root architecture: the Alpine boot root and the Ubuntu system root
    - Overlapping disk mounts and static network setup
    - Switching roots with `pivot_root`, starting services, and clean shutdown
-4. [Chapter 4: The Base System, Sparse Disks, and Image Management — `src/base.rs`, `src/disk.rs`, `src/image.rs`, `src/atomic_dir.rs`](04-base-disks-and-images.md)
+4. [Chapter 4: The Base System, Sparse Disks, and Image Management — `src/base.rs`, `src/base_build.rs`, `src/disk.rs`, `src/image.rs`, `src/atomic_dir.rs`](04-base-disks-and-images.md)
    - Sparse files, copy-on-write clones (`clonefile` / `reflink`), and hard links
    - Atomic directory operations and self-healing recovery via staging and rename
    - Building the Ubuntu base image inside a throwaway VM (`omvm __build`)
    - Fast disk creation from templates and live image snapshots with `fsfreeze`
 5. [Chapter 5: Locking and Process Lifecycle Management — `src/lock.rs`, `src/lifecycle/`, `crates/omvm-pin`](05-locks-and-lifecycle.md)
    - Advisory file locks with `flock(2)` and controlling descriptor inheritance
-   - Enforcing lock order and ownership at compile time (`StateGuard` and `LifecycleGuard`)
+   - Compile-time proof that a lock is held (`StateGuard` and `LockedVm`)
    - Pinning running binaries in `.bin/` and garbage collection
    - Single-connection SSH readiness probing and race-free forced termination (`pidfd` and `audit_token_t` in `omvm-pin`)
 6. [Chapter 6: Networking Overview and Private Networks — `src/vmm/nat.rs`, `src/vmm/lan.rs`, `src/network/`](06-networking.md)
@@ -49,18 +49,27 @@ Throughout these chapters, we trace how the Rust workspace (the root package alo
 8. [Chapter 8: SSH over vsock and Guest Scripts — `src/ssh.rs`, `src/guest_script.rs`](08-ssh-and-guest-scripts.md)
    - `AF_VSOCK` (Virtual Sockets) and OpenSSH `ProxyCommand`
    - On-demand auto-start for stopped VMs
-   - Non-blocking buffered relaying (`relay_buffered`) to prevent `libkrun` 1.x vsock stalls
+   - Relaying the SSH connection (`relay_ready`)
    - Querying the SSH agent binary protocol directly and serializing guest scripts
 9. [Chapter 9: Host Actions and Process Group Control — `src/action/`, `guest/omvm-action`](09-host-actions.md)
    - The principle of least privilege and host-guest RPC
    - Process groups, `waitid(WNOWAIT)`, and `close_range(2)`
-   - NUL-delimited protocol v4 and the three-connection model (request, status query, cancellation)
+   - NUL-delimited protocol v4 and separate connections for the request, status query, and cancellation
    - The guest client script and process group supervision in `__action_monitor`
 10. [Chapter 10: CLI Structure, System Utilities, and Performance Engineering — `src/args.rs`, `src/commands.rs`, `src/completion.rs`, `src/sys.rs`, `src/parallel.rs`](10-cli-and-performance.md)
     - Hand-written argument parsing and shell completion driven by `USAGE` as a single source of truth
     - Deadlock-free multi-VM locking and bounded parallel execution
     - Absorbing Linux and macOS syscall differences in `src/sys.rs`
     - Engineering for millisecond latency and lessons from rejected experiments
+
+## Reading the Source
+
+To go straight to the code, start with these:
+
+1. `run` in `src/vmm/mod.rs`: everything passed to libkrun.
+2. `crates/omvm-libkrun/src/lib.rs`: the libkrun function behind each setting.
+3. `guest/omvm-init`: guest startup.
+4. `start` in `src/lifecycle/mod.rs`: launching the worker and waiting for SSH.
 
 ## Source Code Map
 
@@ -75,12 +84,12 @@ Throughout these chapters, we trace how the Rust workspace (the root package alo
 | `guest/omvm-init` | Guest init: disk mounts, OverlayFS, `pivot_root`, services, and shutdown | 3 |
 | `src/atomic_dir.rs` | Atomic directory creation, replacement, and deletion via staging and trash | 4 |
 | `src/file.rs` | Atomic file replacement (`replace` / `save`) and file identity comparison | 4 |
-| `src/base.rs`, `guest/omvm-build` | Building the Ubuntu base image and pruning the Alpine boot root | 4 |
+| `src/base_build.rs`, `guest/omvm-build` | Building the Ubuntu base image and pruning the Alpine boot root | 4 |
 | `src/disk.rs` | Creating, templating, cloning, and resizing sparse ext4 disk images | 4 |
 | `src/image.rs` | Saving, listing, and deleting VM images | 4 |
 | `src/transfer.rs` | Exporting VMs to stdout and importing them from stdin as tar.gz | – |
-| `src/lock.rs` | State and lifecycle `flock` guards and blocking lock-release waits | 5 |
-| `src/vm.rs`, `crates/omvm-sansio-model/src/config.rs`, `src/name.rs` | VM directory layout, configuration parsing, and name validation | 1, 4, 5 |
+| `src/lock.rs` | State, network and lifecycle `flock` guards and blocking lock-release waits | 5 |
+| `src/vm.rs`, `src/vm/create.rs`, `crates/omvm-sansio-model/src/config.rs`, `src/name.rs` | VM directory layout, configuration parsing, and name validation | 1, 4, 5 |
 | `src/lifecycle/binary.rs` | Linking running worker binaries into `.bin/` and sweeping stale ones | 5 |
 | `src/lifecycle/mod.rs` | Starting, stopping, freezing VMs, and handing off provisioning locks | 5 |
 | `crates/omvm-pin/` | Race-free worker process handles on Linux (`pidfd`) and macOS (`audit_token_t`) | 5 |
@@ -90,6 +99,7 @@ Throughout these chapters, we trace how the Rust workspace (the root package alo
 | `crates/omvm-nat/` | Built-in user-mode IPv4 NAT (ARP, IPv4, TCP, UDP, ICMP, DNS) | 7 |
 | `crates/omvm-sansio-netstack/` | Sans-I/O packet processing, TCP state and DNS cache | 7 |
 | `src/ssh.rs` | Generating `ssh_config`, proxying (`__proxy` / `__ssh_relay`), agent checks | 8 |
+| `src/vmm/agent.rs` | Filtering relay from the guest to the host's SSH agent | 8 |
 | `src/guest_script.rs` | Running `init.sh` and `omvm run` scripts over SSH under a setup lock | 8 |
 | `crates/omvm-sansio-action/`, `src/action/`, `guest/omvm-action` | Host action server, wire protocol, monitor process, and guest client | 9 |
 | `src/args.rs`, `src/completion.rs` | CLI argument parser and shell completion generator | 10 |

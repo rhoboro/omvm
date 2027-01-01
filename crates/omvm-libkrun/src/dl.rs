@@ -19,6 +19,7 @@ pub fn open(path: &CStr) -> Result<*mut c_void> {
     if why.is_null() {
         return Err("unknown loader error".into());
     }
+    // SAFETY: a non-null dlerror message is NUL-terminated.
     Err(unsafe { CStr::from_ptr(why) }
         .to_string_lossy()
         .into_owned()
@@ -42,8 +43,9 @@ pub unsafe fn symbol<F: Copy>(handle: *mut c_void, name: &str, missing: &str) ->
 
 /// The resolved file of the loaded library that defines `symbol`.
 pub fn file(symbol: *const c_void) -> Result<PathBuf> {
-    // SAFETY: Dl_info is plain data, and dladdr only writes to it.
+    // SAFETY: Dl_info is plain data, valid as zeros.
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: dladdr accepts any address and only writes to `info`.
     if unsafe { libc::dladdr(symbol, &mut info) } == 0 || info.dli_fname.is_null() {
         return Err("cannot find the file of a loaded library".into());
     }

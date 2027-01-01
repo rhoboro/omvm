@@ -26,8 +26,6 @@ A stop request reaches the outer `omvm-init` through `<VM>/ctl.sock` (vsock), wh
 
 With `start --rescue`, the upper layer of `/` is a throwaway tmpfs, and the VM's own root is mounted on `/rescue`. Boot continues even if `overlay.img` or `storage.img` cannot be mounted, but both image files must exist on the host.
 
-The guest cannot write to `base.img`. The worker builds `omvm-init` from the running binary on every start, embedding values such as network settings (`src/vmm/mod.rs`), and never writes it to `<VM>/root/`.
-
 To save disk space, the guest changes some apt defaults in `/etc/apt/apt.conf.d/90omvm`: package lists are stored compressed, the cache is built in memory, downloaded `.deb` files are not kept, and connections time out. Edit that file in the VM, or override it with a later file such as `99local`.
 
 `/etc/dpkg/dpkg.cfg.d/90omvm` sets `force-unsafe-io`, so dpkg does not sync each file it unpacks. Instead, apt runs `sync` after each dpkg run (`DPkg::Post-Invoke` in the apt file above). If the host crashes or the worker is killed during an installation, or shortly after a direct `dpkg -i`, packages may be left broken.
@@ -79,7 +77,6 @@ target-dir = "/storage/target"
 
 - Copy: `disk::clone` uses `clonefile(2)` on macOS, which clones a directory tree in one call, and `cp -a --reflink=auto --sparse=always` on Linux and other filesystems. On filesystems that support cloning, blocks are shared, so even a 10 GiB `overlay.img` copies quickly without using more space. Otherwise it is an ordinary copy. `base.img` is never written after it is built, so `base::copy` hard-links it instead, and VMs and images share its blocks and the host's page cache.
 - Publish: the image is built in `.images/.staging-<PID>/` and `rename`d to `.images/<name>`. It fails if an image with that name exists.
-- Locking: an `flock` on `.locks/.state` serializes saving, deletion, and disk preparation in `create`. The source VM's lifecycle lock (`.locks/<VM name>`) is taken.
 - Saving a running VM: `lifecycle::while_frozen` copies while the guest's `overlay.img` is frozen. Freezing flushes dirty pages, so the image is consistent, with an empty journal, and includes unsynced data. Writes to `/` wait while frozen, but cloning finishes quickly. If `omvm` fails or is killed midway, the connection closes and the filesystem thaws. A VM cannot be saved while `init.sh` is running.
 - `create --image`: the same four items are copied into the new VM directory, and `storage.img` and `guest-config/` are created fresh. With `--overlay`, `overlay.img` is resized after the copy. Even from an old image, `omvm-init` is replaced at startup with the one in the current binary.
 
@@ -94,14 +91,15 @@ $OMVM_HOME/
 ├── .base/{root/,base.img,versions,format} # Base, cloned for each VM
 ├── .bin/<dev>-<inode>-<mtime>/omvm        # omvm that workers run (hard link or copy); start and delete remove those no worker runs
 ├── .templates/<disk>-<GiB>g-<version>.img # Empty overlay.img and storage.img of the default size, cloned for each VM
-├── .staging-<PID>/  .trash-<PID>/         # Left by interrupted create, init, or delete; removed by the next create or init
+├── .staging-<PID>/  .trash-<NAME>-<PID>/  # Left by interrupted create, init, or delete; removed by the next create or init
 ├── .previous-.base/                       # Left by an interrupted init; restored or removed by the next command that needs the base
 ├── networks.conf                          # Private networks: subnets, VMs and their addresses, addresses held for reuse, generation
 ├── .locks/
-│   ├── .state                            # Lock for the whole state directory
+│   ├── .state                            # State lock for .base, .images, and .templates
+│   ├── .networks                         # Network lock for updates to networks.conf
 │   └── <VM name>                         # Per-VM lock; remains after omvm delete
 ├── .images/
-│   ├── .staging-<PID>/  .trash-<PID>/     # Left by interrupted save or deletion; removed by the next save
+│   ├── .staging-<PID>/  .trash-<NAME>-<PID>/ # Left by interrupted save or deletion; removed by the next save
 │   └── <image name>/{root/,base.img,overlay.img,provisioned,format}
 └── <VM name>/
     ├── config                             # Settings from create and update
@@ -145,7 +143,3 @@ The E2E tests use `/tmp/omvm-e2e.XXXXXXXX` and delete it on exit. It remains if 
 | Linux: distribution packages or `make install` | You | libkrun, libkrunfw, e2fsprogs. libkrun built from source installs to `/usr/local` by default |
 
 `omvm` does not create: `~/.ssh/known_hosts` (it sets `UserKnownHostsFile` to a per-VM file), launchd or systemd services, keychain items, or files in `~/.config`.
-
-### Running processes
-
-A VM runs as an `omvm __worker <VM directory> <fd> <config directory>` process, detached with `setsid`. With NAT enabled, an `omvm __nat` child process relays guest traffic; it receives the worker's connected Unix datagram socket and lease file descriptors. Each running host action has an `omvm __action_monitor` helper process. A VM is considered running while the worker holds the `flock` on `<VM name>/lease`.

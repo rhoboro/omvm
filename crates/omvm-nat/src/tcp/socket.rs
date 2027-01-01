@@ -1,27 +1,33 @@
 //! Nonblocking host socket setup and I/O, including platform-specific SIGPIPE handling.
 
-use super::{MAX_BUFFER, Tcp};
+use super::{Closed, MAX_BUFFER, Tcp, Upstream};
 use crate::sys::retryable;
 use std::{
     io, mem,
-    net::{SocketAddr, TcpStream},
-    os::fd::{FromRawFd, RawFd},
+    net::{Shutdown, SocketAddr, TcpStream},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
     time::Instant,
 };
 
 const DNS_READ_BUDGET: usize = 64 * 1024;
 
-/// A connect timer belongs to the host socket, not the guest TCP handshake.
 pub(super) struct HostSocket {
     pub(super) stream: TcpStream,
-    pub(super) deadline: Option<Instant>,
+    pub(super) connect: Connect,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Connect {
+    Pending { deadline: Instant },
+    Done,
+    Failed { errno: i32 },
 }
 
 impl HostSocket {
     pub(super) fn connected(stream: TcpStream) -> Self {
         Self {
             stream,
-            deadline: None,
+            connect: Connect::Done,
         }
     }
 
@@ -32,62 +38,83 @@ impl HostSocket {
     ) -> io::Result<Self> {
         Ok(Self {
             stream: nonblocking_connect(target, local)?,
-            deadline: Some(deadline),
+            connect: Connect::Pending { deadline },
         })
     }
 
-    pub(super) fn poll_connect(&mut self, events: libc::c_short, now: Instant) -> Result<(), i32> {
-        let Some(deadline) = self.deadline else {
-            return Ok(());
-        };
-        if now >= deadline {
-            return Err(libc::ETIMEDOUT);
-        }
-        if events & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0 {
-            if let Ok(Some(error)) = self.stream.take_error() {
-                return Err(error.raw_os_error().unwrap_or(libc::EIO));
+    pub(super) fn poll_connect(&mut self, events: libc::c_short, now: Instant) -> Connect {
+        if let Connect::Pending { deadline } = self.connect {
+            if now >= deadline {
+                self.connect = Connect::Failed {
+                    errno: libc::ETIMEDOUT,
+                };
+            } else if events & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0 {
+                self.connect = match self.stream.take_error() {
+                    Ok(None) => Connect::Done,
+                    Ok(Some(error)) | Err(error) => Connect::Failed {
+                        errno: error.raw_os_error().unwrap_or(libc::EIO),
+                    },
+                };
             }
-            self.deadline = None;
         }
-        Ok(())
+        self.connect
+    }
+
+    pub(super) fn connect_deadline(&self) -> Option<Instant> {
+        match self.connect {
+            Connect::Pending { deadline } => Some(deadline),
+            Connect::Done | Connect::Failed { .. } => None,
+        }
+    }
+
+    pub(super) fn is_connected(&self) -> bool {
+        matches!(self.connect, Connect::Done)
     }
 }
 
 impl Tcp {
-    pub(super) fn flush_socket(&mut self) -> bool {
-        while self.connect_deadline().is_none() {
+    pub(super) fn flush_socket(&mut self) -> Result<(), Closed> {
+        while let Some(host) = self.upstream.host().filter(|host| host.is_connected()) {
             let (bytes, urgent) = self.endpoint.received();
             if bytes.is_empty() {
                 break;
             }
             let flags = send_flags() | if urgent { libc::MSG_OOB } else { 0 };
-            let result =
-                unsafe { libc::send(self.fd(), bytes.as_ptr().cast(), bytes.len(), flags) };
+            // SAFETY: send reads at most the length of `bytes`.
+            let result = unsafe {
+                libc::send(
+                    host.stream.as_raw_fd(),
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                    flags,
+                )
+            };
             if result > 0 {
                 self.endpoint.consume(result as usize);
             } else if result < 0 && !retryable(&io::Error::last_os_error()) {
                 self.endpoint.reset_and_close();
-                return false;
+                return Err(Closed);
             } else {
                 break;
             }
         }
         if self.endpoint.acknowledge_received() {
-            if self.host.is_some() {
-                unsafe { libc::shutdown(self.fd(), libc::SHUT_WR) };
+            if let Some(host) = self.upstream.host() {
+                let _ = host.stream.shutdown(Shutdown::Write);
             } else {
                 self.endpoint.eof();
             }
         }
-        true
+        Ok(())
     }
 
-    pub(super) fn read_socket(&mut self, bytes: &mut [u8], now: Instant) -> bool {
-        let mut budget = if self.dns.is_some() {
-            DNS_READ_BUDGET
-        } else {
-            MAX_BUFFER
+    pub(super) fn read_socket(&mut self, bytes: &mut [u8], now: Instant) -> Result<(), Closed> {
+        let Some(host) = self.upstream.host() else {
+            return Ok(());
         };
+        let fd = host.stream.as_raw_fd();
+        let is_dns = self.upstream.dns().is_some();
+        let mut budget = if is_dns { DNS_READ_BUDGET } else { MAX_BUFFER };
         // recv stops at the urgent mark, so check for it on POLLPRI and after short reads.
         let mut check_mark = self.oob_pending;
         loop {
@@ -96,16 +123,17 @@ impl Tcp {
                 break;
             }
             // SAFETY: the descriptor stays open while the flow holds its stream.
-            if check_mark && self.dns.is_none() && unsafe { sockatmark(self.fd()) } == 1 {
+            if check_mark && !is_dns && unsafe { sockatmark(fd) } == 1 {
                 self.endpoint.mark_urgent();
                 self.oob_pending = false;
             }
-            let count = unsafe { libc::recv(self.fd(), bytes.as_mut_ptr().cast(), capacity, 0) };
+            // SAFETY: recv writes at most `capacity`, which fits in `bytes`.
+            let count = unsafe { libc::recv(fd, bytes.as_mut_ptr().cast(), capacity, 0) };
             if count > 0 {
                 let count = count as usize;
                 check_mark = count < capacity;
                 budget -= count;
-                if let Some(dns) = &mut self.dns {
+                if let Upstream::Dns { dns, .. } = &mut self.upstream {
                     dns.refresh(now);
                     dns.receive_responses(&bytes[..count], self.endpoint.framed_buffers().1);
                 } else {
@@ -117,12 +145,12 @@ impl Tcp {
             } else {
                 if !retryable(&io::Error::last_os_error()) {
                     self.endpoint.reset_and_close();
-                    return false;
+                    return Err(Closed);
                 }
                 break;
             }
         }
-        true
+        Ok(())
     }
 }
 
@@ -133,23 +161,27 @@ fn nonblocking_connect(target: SocketAddr, local: Option<u16>) -> io::Result<Tcp
         SocketAddr::V4(_) => libc::AF_INET,
         SocketAddr::V6(_) => libc::AF_INET6,
     };
+    // SAFETY: socket takes no pointers.
     let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd` is a new socket with no other owner.
     let stream = unsafe { TcpStream::from_raw_fd(fd) };
     stream.set_nonblocking(true)?;
     stream.set_nodelay(true)?;
-    prepare_stream(fd)?;
+    let socket = stream.as_fd();
+    prepare_stream(socket)?;
     if let Some(port) = local {
-        set_option(fd, libc::SO_REUSEADDR)?;
-        set_option(fd, libc::SO_REUSEPORT)?;
-        crate::sys::bind_any(fd, port)?;
-        crate::icmp::host_error::watch(fd, true)?;
+        set_option(socket, libc::SO_REUSEADDR)?;
+        set_option(socket, libc::SO_REUSEPORT)?;
+        crate::sys::bind_any(socket, port)?;
+        crate::icmp::host_error::watch(socket, true)?;
     }
     let result = match target {
         SocketAddr::V4(target) => {
             let address = crate::sys::sockaddr(*target.ip(), target.port());
+            // SAFETY: connect only reads `address`.
             unsafe {
                 libc::connect(
                     fd,
@@ -170,7 +202,7 @@ fn nonblocking_connect(target: SocketAddr, local: Option<u16>) -> io::Result<Tcp
                 },
                 sin6_scope_id: target.scope_id(),
             };
-
+            // SAFETY: connect only reads `address`.
             unsafe {
                 libc::connect(
                     fd,
@@ -191,14 +223,14 @@ fn nonblocking_connect(target: SocketAddr, local: Option<u16>) -> io::Result<Tcp
 }
 
 /// Keeps urgent data inline, so `sockatmark` locates it, and disables SIGPIPE on macOS.
-pub(super) fn prepare_stream(fd: RawFd) -> io::Result<()> {
+pub(super) fn prepare_stream(fd: BorrowedFd<'_>) -> io::Result<()> {
     set_option(fd, libc::SO_OOBINLINE)?;
     #[cfg(target_os = "macos")]
     set_option(fd, libc::SO_NOSIGPIPE)?;
     Ok(())
 }
 
-fn set_option(fd: RawFd, option: libc::c_int) -> io::Result<()> {
+fn set_option(fd: BorrowedFd<'_>, option: libc::c_int) -> io::Result<()> {
     crate::sys::set_option(fd, libc::SOL_SOCKET, option, 1)
 }
 

@@ -15,4 +15,5 @@ group_base() {
     if grep -q 'running init.sh' "$scratch/create"; then fail 'missing init.sh ran over SSH'; fi
     [[ -f $OMVM_HOME/$copy/provisioned ]] || fail 'create did not record provisioning'
     omvm delete "$copy" -f
+    if [[ -n ${OMVM_E2E_SAVE_BASE:-} ]]; then clone_dir "$OMVM_HOME/.base" "$OMVM_E2E_SAVE_BASE"; fi
 }

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-仕様は [README.md](README.md) と [docs/](docs/)、内部構造は [docs/implementation.md](docs/implementation.md)、ビルド・テスト・方針は [docs/development.md](docs/development.md) にあります。日本語版は [README.ja.md](README.ja.md) と [docs/ja/](docs/ja/) です。
+仕様は [README.md](README.md) と [docs/](docs/)、内部構造は [docs/omvm_internals/](docs/omvm_internals/README.md)、ビルド・テスト・方針は [docs/development.md](docs/development.md) にあります。日本語版は [README.ja.md](README.ja.md) と [docs/ja/](docs/ja/) です。
 
 ## E2E テスト
 
@@ -9,6 +9,12 @@
 - nested の VM の中は1コマンドずつ確認し、`omvm ssh` には `timeout 15` 程度を付けます。
 - 開発が omvm 上で行われている場合は `git ls-files -z -co --exclude-standard | tar --null -T - -czf - | timeout 1800 mac e2e ssh` のように実行できないか確認する
 - `mac` などのホストアクションには必ず `timeout` を付けます。使い方は `timeout 5 omvm-action` で確認します。
+
+## ベンチマーク
+
+- 計測の指示ごとに、最初と最後に `mac bench 0` を実行してベースとイメージを消します。その間の計測では同じものを使い回します。
+- ベースやイメージの内容を変える変更を比べるときは、対象を切り替えるたびに `mac bench 0` を実行します。
+- 計測は1つずつ実行します。
 
 ## 方針
 

@@ -1,7 +1,7 @@
 //! DNS over TCP: resolver fallback, length-prefixed frames and reply matching.
 
 use super::{hosts, wire};
-use crate::tcp::MAX_BUFFER;
+use omvm_sansio_netstack::tcp::MAX_BUFFER;
 use std::{
     collections::VecDeque,
     net::{Ipv4Addr, SocketAddr},
@@ -15,7 +15,7 @@ pub(crate) struct DnsTcp {
     pub(crate) resolvers: std::vec::IntoIter<SocketAddr>,
     pub(crate) requests: VecDeque<u8>,
     pub(crate) responses: VecDeque<u8>,
-    pub(crate) questions: VecDeque<Vec<u8>>,
+    pub(crate) questions: VecDeque<wire::OwnedQuestion>,
     pub(crate) idle_deadline: Instant,
 }
 
@@ -48,10 +48,10 @@ impl DnsTcp {
         self.requests.extend(bytes);
         while let Some(len) = dns_frame_len(&self.requests) {
             let request = &self.requests.make_contiguous()[2..len];
-            let Some(question) = wire::question(request) else {
+            let Some(query) = wire::Query::parse(request) else {
                 return false;
             };
-            if let Some(response) = hosts::answer(question, self.gateway) {
+            if let Some(response) = hosts::answer(query, self.gateway, usize::from(u16::MAX)) {
                 if answers.len() > MAX_BUFFER {
                     return false;
                 }
@@ -64,7 +64,7 @@ impl DnsTcp {
             if self.questions.len() == DNS_MAX_QUERIES {
                 return false;
             }
-            self.questions.push_back(question.to_vec());
+            self.questions.push_back(query.to_owned_question());
             output.extend(self.requests.drain(..len));
         }
         true
@@ -77,7 +77,7 @@ impl DnsTcp {
             let matching = self
                 .questions
                 .iter()
-                .position(|q| wire::response_matches(q, response));
+                .position(|q| q.matches_response(response));
             let frame = self.responses.drain(..len);
             if let Some(index) = matching {
                 self.questions.remove(index);

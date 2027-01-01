@@ -84,7 +84,13 @@ fn stage(
 
 /// Deletes `dir` after renaming it away, so an interruption never leaves it partial.
 pub fn remove(dir: &Path) -> Result<()> {
-    let trash = dir.with_file_name(format!("{TRASH_PREFIX}{}", std::process::id()));
+    // Named after `dir`, so that trash that cannot be deleted does not keep the others.
+    let name = dir.file_name().expect("removed directories have a name");
+    let trash = dir.with_file_name(format!(
+        "{TRASH_PREFIX}{}-{}",
+        name.display(),
+        std::process::id()
+    ));
     // Left by an earlier process with this PID.
     remove_if_exists(&trash)?;
     fs::rename(dir, &trash)?;
@@ -201,7 +207,7 @@ mod tests {
         let state = crate::scratch("sweep");
         let shared = shared("sweep");
         let own = std::process::id().to_string();
-        for name in [".staging-1", ".trash-1", &format!(".trash-{own}"), "vm"] {
+        for name in [".staging-1", ".trash-1", &format!(".trash-vm-{own}"), "vm"] {
             fs::create_dir(state.join(name)).unwrap();
             fs::write(state.join(name).join("file"), "").unwrap();
         }

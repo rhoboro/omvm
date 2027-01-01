@@ -130,7 +130,7 @@ fn fold(mut sum: u32) -> u16 {
         if data && reply.flags == ACK && reply.payload.is_empty() {
             // Only collapse strictly advancing ACKs; duplicate ACKs carry loss information.
             if !self.deferred.as_ref().is_some_and(|(prev_flow, prev)| {
-                *prev_flow == flow && prev.seq == reply.seq && tcp::seq_after(reply.ack, prev.ack)
+                *prev_flow == flow && prev.seq == reply.seq && reply.ack.after(prev.ack)
             }) {
                 self.flush_ack();
             }
@@ -148,7 +148,7 @@ fn fold(mut sum: u32) -> u16 {
     }
 ```
 
-同じフローでさらに進んだ ACK（`tcp::seq_after(reply.ack, prev.ack)`）が発生すれば古い ACK を上書きして1つにまとめ、1500バイト以上受信した時点や次の `poll` の直前、あるいは逆方向のデータ返信（ピギーバック ACK）が発生した時点でまとめて送信します。ただし、パケットロスを伝える「重複 ACK（Duplicate ACK）」は同じ `ack` 番号を持つため上記の条件が偽になり、統合されずに1つずつ正確に送信されます。
+同じフローでさらに進んだ ACK（`reply.ack.after(prev.ack)`）が発生すれば古い ACK を上書きして1つにまとめ、1500バイト以上受信した時点や次の `poll` の直前、あるいは逆方向のデータ返信（ピギーバック ACK）が発生した時点でまとめて送信します。ただし、パケットロスを伝える「重複 ACK（Duplicate ACK）」は同じ `ack` 番号を持つため上記の条件が偽になり、統合されずに1つずつ正確に送信されます。
 
 ## 7.4 ユーザー空間 TCP の実装（`tcp.rs`, `tcp/*`）
 

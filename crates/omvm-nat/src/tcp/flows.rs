@@ -1,10 +1,10 @@
 //! The guest's TCP flows: host connections for its SYNs and for forwarded ports.
 
 use super::{Segment, TimeWait};
-use crate::icmp::{quote, transport_header, unreachable_code};
+use crate::icmp::{path_error, quote, transport_header};
 use crate::output::Output;
-use crate::tcp::{self, ACK, PSH, RST, SYN, Tcp};
-use crate::wire::{self, Packet, Quote};
+use crate::tcp::{self, ACK, Closed, PSH, RST, SYN, Seq, Tcp};
+use crate::wire::{self, IcmpError, Packet, Quote};
 use crate::{DNS_TCP_FLOWS, Flow, Nat, TCP, allocate, dns, external_ip};
 use std::collections::{
     HashMap,
@@ -12,7 +12,6 @@ use std::collections::{
 };
 use std::hash::{BuildHasher, RandomState};
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::os::fd::AsRawFd;
 use std::time::Instant;
 
 enum Event<'a> {
@@ -40,12 +39,18 @@ enum Delivery {
 
 impl Tcp {
     /// Drain even a closing flow: its final ACK or reset must reach the guest.
-    fn drive(&mut self, event: Event<'_>, now: Instant, flow: Flow, out: &mut Output) -> bool {
+    fn drive(
+        &mut self,
+        event: Event<'_>,
+        now: Instant,
+        flow: Flow,
+        out: &mut Output,
+    ) -> Result<(), Closed> {
         let mut delivery = Delivery::Direct;
-        let open = match event {
+        let result = match event {
             Event::Guest(segment) => {
                 if !self.endpoint.is_time_wait() {
-                    delivery = if self.dns.is_none()
+                    delivery = if self.upstream.dns().is_none()
                         && !segment.payload.is_empty()
                         && segment.flags & !PSH == ACK
                     {
@@ -59,7 +64,7 @@ impl Tcp {
             Event::Host { ready, buffer } => self.poll(ready, buffer, now),
         };
         self.drain(flow, out, delivery);
-        open
+        result
     }
 
     fn drain(&mut self, flow: Flow, out: &mut Output, delivery: Delivery) {
@@ -75,7 +80,7 @@ impl Tcp {
 
 enum Rejection {
     Reset,
-    Unreachable(u8),
+    Unreachable(IcmpError),
 }
 
 /// Flows to the gateway's DNS port have their own table, so they never take an ordinary
@@ -110,19 +115,23 @@ impl Nat {
             peer: SocketAddrV4::new(dest, dst),
             guest: src,
         };
+        let host_port = dest == self.net.gateway && self.host_tcp.contains(&dst);
+        if host_port && packet.ttl <= 1 {
+            return self.reject(packet, IcmpError::TTL_EXCEEDED);
+        }
         let out = &mut self.out;
         let is_dns = self.net.is_dns(flow);
         let table = self.tcp.table(is_dns);
         if let Entry::Occupied(mut entry) = table.entry(flow) {
-            let open = entry.get_mut().drive(Event::Guest(segment), now, flow, out);
-            retire(entry, &mut self.time_wait, open);
+            let result = entry.get_mut().drive(Event::Guest(segment), now, flow, out);
+            retire(entry, &mut self.time_wait, result);
             return;
         }
         if let Some(tcp) = self.time_wait.get_mut(&flow)
             && (segment.flags & (SYN | ACK) != SYN || !tcp.endpoint.accepts_reopen(segment.seq))
         {
             out.flush_ack();
-            if !tcp.drive(Event::Guest(segment), now, flow, out) {
+            if tcp.drive(Event::Guest(segment), now, flow, out).is_err() {
                 self.time_wait.remove(&flow);
             }
             return;
@@ -132,7 +141,6 @@ impl Nat {
         }
         out.flush_ack();
         let isn = isn(&self.isn_key, self.started, &self.time_wait, flow);
-        let host_port = dest == self.net.gateway && self.host_tcp.contains(&dst);
         use Rejection::{Reset, Unreachable};
         let started = if segment.flags & (SYN | ACK) != SYN {
             Err(Reset)
@@ -154,7 +162,7 @@ impl Nat {
         } else if !external_ip(dest) {
             return;
         } else if table.len() >= self.flow_limit || (!host_port && !self.net.allowed(dest)) {
-            Err(Unreachable(13))
+            Err(Unreachable(IcmpError::PROHIBITED))
         } else {
             let (target, local) = if host_port {
                 (SocketAddrV4::new(Ipv4Addr::LOCALHOST, dst), 0)
@@ -164,7 +172,7 @@ impl Nat {
             Tcp::outbound(target.into(), local, segment, isn, self.net.mtu, now).map_err(|error| {
                 match error.raw_os_error() {
                     Some(libc::ECONNREFUSED) => Reset,
-                    code => Unreachable(code.and_then(unreachable_code).unwrap_or(13)),
+                    code => Unreachable(code.and_then(path_error).unwrap_or(IcmpError::PROHIBITED)),
                 }
             })
         };
@@ -172,12 +180,12 @@ impl Nat {
             Ok(mut tcp) => {
                 // A new SYN reuses the ports of a flow in TIME_WAIT.
                 self.time_wait.remove(&flow);
-                if tcp.drive(Event::start(), now, flow, out) {
+                if tcp.drive(Event::start(), now, flow, out).is_ok() {
                     table.insert(flow, tcp);
                 }
             }
-            Err(Unreachable(code)) => {
-                out.icmp_error(None, [3, code], [0; 4], &Quote::of(self.net.guest, packet))
+            Err(Unreachable(error)) => {
+                out.icmp_error(None, error, &Quote::of(self.net.guest, packet))
             }
             Err(Reset) => out.tcp(flow, tcp::reset(&segment)),
         }
@@ -196,7 +204,7 @@ impl Nat {
             return;
         };
         let tcp = entry.get_mut();
-        let open = tcp.drive(
+        let result = tcp.drive(
             Event::Host {
                 ready: events,
                 buffer: buf,
@@ -205,28 +213,34 @@ impl Nat {
             flow,
             out,
         );
-        if !open && let Some((error, syn)) = tcp.connect_error() {
+        if result.is_err()
+            && let Some((error, syn)) = tcp.connect_error()
+        {
             let mut failed = entry.remove();
             self.connect_failed(flow, &mut failed, error, syn);
         } else {
-            retire(entry, &mut self.time_wait, open);
+            retire(entry, &mut self.time_wait, result);
         }
     }
 
     /// Tells the guest why the host connection for its SYN at `syn` failed: with the host's
     /// ICMP error, an RST for a refusal, or a Destination Unreachable for a broken path.
-    fn connect_failed(&mut self, flow: Flow, tcp: &mut Tcp, error: i32, syn: u32) {
-        let header = transport_header(flow.guest, flow.peer.port(), syn.to_be_bytes());
+    fn connect_failed(&mut self, flow: Flow, tcp: &mut Tcp, error: i32, syn: Seq) {
+        let header = transport_header(flow.guest, flow.peer.port(), syn.0.to_be_bytes());
         // On Linux, the ICMP error that failed the connection is in the error queue.
-        if self.report_host_errors(tcp.as_raw_fd(), TCP, |quoted| *quoted = header) {
+        if let Some(fd) = tcp.host_fd()
+            && self
+                .out
+                .report_host_errors(fd, TCP, |quoted| *quoted = header)
+        {
             return;
         }
         if error == libc::ECONNREFUSED {
             tcp.endpoint.reset_and_close();
             tcp.drain(flow, &mut self.out, Delivery::Direct);
-        } else if let Some(code) = unreachable_code(error) {
+        } else if let Some(error) = path_error(error) {
             let quote = quote(self.net.guest, flow.peer, TCP, &header);
-            self.out.icmp_error(None, [3, code], [0; 4], &quote);
+            self.out.icmp_error(None, error, &quote);
         }
     }
 
@@ -236,11 +250,13 @@ impl Nat {
             peer: SocketAddrV4::new(src, u16::from_be_bytes([header[0], header[1]])),
             guest: u16::from_be_bytes([header[2], header[3]]),
         };
-        let seq = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        let seq = Seq(u32::from_be_bytes([
+            header[4], header[5], header[6], header[7],
+        ]));
         let table = self.tcp.table(self.net.is_dns(flow));
         if table
             .get_mut(&flow)
-            .is_some_and(|tcp| !tcp.endpoint.guest_unreachable(code, seq))
+            .is_some_and(|tcp| tcp.endpoint.guest_unreachable(code, seq).is_err())
         {
             table.remove(&flow);
         }
@@ -270,7 +286,7 @@ impl Nat {
                 continue;
             };
             let out = &mut self.out;
-            if tcp.drive(Event::start(), now, flow, out) {
+            if tcp.drive(Event::start(), now, flow, out).is_ok() {
                 self.time_wait.remove(&flow);
                 flows.insert(flow, tcp);
             }
@@ -289,17 +305,21 @@ fn tcp_port(tcp: &HashMap<Flow, Tcp>, gateway: Ipv4Addr, guest: u16) -> u16 {
 
 /// An RFC 6528 initial sequence number, above every sequence number of a connection that
 /// this flow reopens from TIME_WAIT (RFC 1122 section 4.2.2.13).
-fn isn(key: &RandomState, started: Instant, time_wait: &TimeWait, flow: Flow) -> u32 {
+fn isn(key: &RandomState, started: Instant, time_wait: &TimeWait, flow: Flow) -> Seq {
     let clock = (started.elapsed().as_micros() / 4) as u32;
-    let isn = clock.wrapping_add(key.hash_one(flow) as u32);
+    let isn = Seq(clock.wrapping_add(key.hash_one(flow) as u32));
     time_wait
         .get(&flow)
         .map_or(isn, |previous| previous.endpoint.reopen_isn(isn))
 }
 
 /// Drops a closed flow, or moves one entering TIME_WAIT out of the polled table.
-fn retire(entry: OccupiedEntry<'_, Flow, Tcp>, time_wait: &mut TimeWait, open: bool) {
-    if !open {
+fn retire(
+    entry: OccupiedEntry<'_, Flow, Tcp>,
+    time_wait: &mut TimeWait,
+    result: Result<(), Closed>,
+) {
+    if result.is_err() {
         entry.remove();
     } else if entry.get().endpoint.is_time_wait() {
         time_wait.insert(*entry.key(), entry.remove());
@@ -323,7 +343,7 @@ mod tests {
         for listener in &listeners {
             let target = listener.local_addr().unwrap();
             let local = tcp_port(&flows, gateway, 5000);
-            let tcp = Tcp::outbound(target, local, syn, 1, 65520, now).unwrap();
+            let tcp = Tcp::outbound(target, local, syn, Seq(1), 65520, now).unwrap();
             let SocketAddr::V4(peer) = target else {
                 unreachable!()
             };

@@ -26,8 +26,6 @@
 
 `start --rescue` では、`/` の上層を使い捨ての tmpfs にし、VM 本来のルートを `/rescue` にマウントします。`overlay.img` や `storage.img` がマウントできなくても起動を続けます。ただし、両方のイメージファイルがホスト上に必要です。
 
-`base.img` にはゲストから書き込めません。ワーカーは起動のたびに、実行中のバイナリからネットワークなどの値を埋め込んだ `omvm-init` を作ります（`src/vmm/mod.rs`）。`<VM>/root/` には書き込みません。
-
 ゲストの apt は、ディスク使用量を抑えるため `/etc/apt/apt.conf.d/90omvm` で既定値を変えています（パッケージリストの圧縮保存、キャッシュをメモリ上に作成、ダウンロードした `.deb` を残さない、接続のタイムアウト）。VM 内でこのファイルを編集するか、後に読まれる `99local` などで上書きできます。
 
 `/etc/dpkg/dpkg.cfg.d/90omvm` で `force-unsafe-io` を設定しているため、dpkg は展開したファイルを1つずつ同期しません。代わりに、apt が dpkg を実行するたびに、その後で `sync` を実行します（上記の設定ファイルの `DPkg::Post-Invoke`）。インストール中や、`dpkg -i` を直接実行した直後に、ホストのクラッシュやワーカーの強制終了で VM が止まると、パッケージが壊れることがあります。
@@ -43,7 +41,7 @@
 
 Rust の `target/` のように大きくなるビルド成果物は、次の基準で置き場所を選びます。
 
-- リポジトリの `target`（既定）：イメージに含まれ、そこから作る VM はビルド済みの状態で始まります。必要に応じて `--overlay` で広げます。
+- リポジトリの `target/`（既定）：イメージに含まれ、そこから作る VM はビルド済みの状態で始まります。必要に応じて `--overlay` で広げます。
 - `/storage/target`：イメージが小さく保たれ、`target/` が膨らんでも `/` は影響を受けません。新しい VM では毎回フルビルドになり、容量は Docker と共有します。
 
 `/storage` に置く場合は `~/.cargo/config.toml` で指定します。シェルの rc を読まないプロセス（Zed の rust-analyzer など）にも設定が効きます。
@@ -79,7 +77,6 @@ target-dir = "/storage/target"
 
 - コピー：`disk::clone`。macOS は `clonefile(2)` でディレクトリツリーを1回でクローンし、Linux とその他のファイルシステムでは `cp -a --reflink=auto --sparse=always`。クローン可能なファイルシステムではブロックを共有するため、10 GiB の `overlay.img` でもすぐに終わり、容量も増えません。非対応なら通常のコピーです。`base.img` は作成後に書き込まれないため、`base::copy` はハードリンクにします。VM とイメージはそのブロックとホストのページキャッシュを共有します。
 - 公開：`.images/.staging-<PID>/` に作ってから `rename` で `.images/<名前>` にします。同名のイメージがあれば失敗します。
-- 排他：`.locks/.state` の `flock` で、保存・削除・`create` のディスク準備を直列化します。保存元 VM はライフサイクルロック（`.locks/<VM名>`）を取ります。
 - 起動中の保存：`lifecycle::while_frozen` がゲストの `overlay.img` を凍結している間にコピーします。凍結時に dirty page が書き出されるため、未同期のデータも含め、ジャーナルが空の整合した状態で保存されます。凍結中は `/` への書き込みが待たされますが、クローンならすぐ終わります。`omvm` が途中で失敗したり強制終了されたりしても、接続が閉じるので凍結は解除されます。`init.sh` の実行中は保存できません。
 - `create --image`：同じ4つを新しい VM ディレクトリにコピーし、`storage.img` と `guest-config/` を新規に作ります。`--overlay` を指定すると、コピー後に `overlay.img` の容量を変更します。古いイメージから作っても、起動時に `omvm-init` が現在のバイナリの内容に置き換わります。
 
@@ -94,14 +91,15 @@ $OMVM_HOME/
 ├── .base/{root/,base.img,versions,format} # ベース。VM ごとに複製する
 ├── .bin/<dev>-<inode>-<mtime>/omvm        # ワーカーが実行する omvm（ハードリンクまたはコピー）。実行中のワーカーがないものは start・delete で消える
 ├── .templates/<disk>-<GiB>g-<version>.img # 既定サイズの空の overlay.img・storage.img。VM ごとに複製する
-├── .staging-<PID>/  .trash-<PID>/         # create・init・delete の中断時に残り、次の create・init で消える
+├── .staging-<PID>/  .trash-<NAME>-<PID>/  # create・init・delete の中断時に残り、次の create・init で消える
 ├── .previous-.base/                       # init の中断時に残り、次にベースを使うコマンドで復元または削除される
 ├── networks.conf                          # プライベートネットワーク：サブネット、所属 VM とアドレス、再割り当てを保留中のアドレス、世代
 ├── .locks/
-│   ├── .state                            # 状態ディレクトリ全体のロック
+│   ├── .state                            # ベース・イメージ・テンプレートを守る状態ロック
+│   ├── .networks                         # networks.conf の更新を直列化するネットワークロック
 │   └── <VM名>                             # VM ごとのロック。omvm delete 後も残る
 ├── .images/
-│   ├── .staging-<PID>/  .trash-<PID>/     # 保存・削除の中断時に残り、次の保存で消える
+│   ├── .staging-<PID>/  .trash-<NAME>-<PID>/ # 保存・削除の中断時に残り、次の保存で消える
 │   └── <イメージ名>/{root/,base.img,overlay.img,provisioned,format}
 └── <VM名>/
     ├── config                             # create と update で指定した設定
@@ -124,7 +122,7 @@ $OMVM_HOME/
     ├── nat.sock                           # 旧パス。残ったソケットは削除するが、新しい NAT は作成しない
     ├── hosts-generation                   # ゲストが最後に名前を受け取ったプライベートネットワークの世代
     ├── rescue                             # 直近の起動が --rescue なら存在する
-    ├── nat.lease                          # NAT 子プロセスが解放するロック
+    ├── nat.lease                          # NAT 子プロセスがソケットを閉じるまで保持する
     └── lease  console.log                 # lease はワーカーが保持し、その PID と omvm のバージョンを記録する
 ```
 
@@ -145,7 +143,3 @@ E2E テストは `/tmp/omvm-e2e.XXXXXXXX` を使い、終了時に削除しま�
 | Linux: ディストリビューションのパッケージまたは `make install` | ユーザー | libkrun、libkrunfw、e2fsprogs。ソースからビルドした libkrun は既定で `/usr/local` に入る |
 
 `omvm` が作らないもの: `~/.ssh/known_hosts`（`UserKnownHostsFile` に VM ごとのファイルを指定するため）、launchd / systemd のサービス、キーチェーンの項目、`~/.config` のファイル。
-
-### 実行中のプロセス
-
-VM は `omvm __worker <VMディレクトリ> <fd> <設定ディレクトリ>` プロセス（`setsid` で切り離し済み）として動きます。NAT 有効時は `omvm __nat` 子プロセスが接続済み Unix データグラムソケットと NAT lease のファイルディスクリプターを受け取り、通信を中継します。実行中のホストアクションごとに、補助プロセスの `omvm __action_monitor` も動きます。ワーカーが `<VM名>/lease` の `flock` を保持している間は、VM が起動中とみなされます。

@@ -8,8 +8,8 @@ pub mod ports;
 
 use std::error::Error;
 
-pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
-pub fn err(message: impl Into<String>) -> Box<dyn Error> {
+pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+pub fn err(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
     message.into().into()
 }
 

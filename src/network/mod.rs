@@ -23,10 +23,10 @@ pub fn load(state: &Path) -> Result<Networks> {
     })
 }
 
-/// Applies `change` under the state lock and saves the result as the next generation.
+/// Applies `change` under the network lock and saves the result as the next generation.
 /// Saves nothing if `change` changes nothing.
 pub fn change(state: &Path, change: impl FnOnce(&mut Networks) -> Result<()>) -> Result<Change> {
-    let _shared = lock::state(state)?;
+    let _networks = lock::networks(state)?;
     let before = load(state)?;
     let mut after = before.clone();
     change(&mut after)?;
@@ -62,6 +62,18 @@ fn hosts_variables() -> Variables {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_networks_leaves_the_state_lock_free() {
+        let vm = crate::vm::scratch("network-lock");
+        let state = vm.state();
+        change(state, |_| {
+            lock::open(&state.join(lock::DIR).join(".state"))?.try_lock()?;
+            Ok(())
+        })
+        .unwrap();
+        fs::remove_dir_all(state).unwrap();
+    }
 
     #[test]
     fn the_host_sets_what_the_hosts_script_reads() {

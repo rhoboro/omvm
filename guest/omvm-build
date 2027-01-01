@@ -1,10 +1,10 @@
 #!/bin/sh
 # Installs Ubuntu, OpenSSH, and socat on the blank base disk.
-# Runs as the init of a throwaway VM (src/base.rs), with variables (src/guest.rs) set
+# Runs as the init of a throwaway VM (src/base_build.rs), with variables (src/guest.rs) set
 # below the shebang by src/vmm/mod.rs; guest root keeps file ownership right.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
-# The host shows lines with this prefix while it waits (src/base.rs).
+# The host shows lines with this prefix while it waits (src/base_build.rs).
 progress() { echo "omvm-build: $*" >&2; }
 
 progress 'unpacking Ubuntu'
@@ -74,7 +74,7 @@ umount /mnt/proc
 umount /mnt/dev
 umount /mnt
 sync
-# src/base.rs reads stdout.
+# src/base_build.rs reads stdout.
 # shellcheck disable=SC2086 # One line.
 echo $versions
 echo "$DONE"

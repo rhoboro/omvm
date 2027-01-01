@@ -24,21 +24,27 @@ const MAX_CONNECTIONS: usize = 64;
 /// Serves the guest's connections on `socket` in the background.
 pub fn serve(socket: &Path, agent: PathBuf) -> Result<()> {
     let listener = UnixListener::bind(socket)?;
-    thread::spawn(move || {
-        // Each connection holds a clone until it ends.
-        let agent = Arc::new(agent);
-        for guest in listener.incoming() {
-            let Ok(guest) = guest else { continue };
-            if Arc::strong_count(&agent) > MAX_CONNECTIONS {
-                continue;
+    thread::Builder::new()
+        .name("omvm-agent".into())
+        .spawn(move || {
+            // Each connection holds a clone until it ends.
+            let agent = Arc::new(agent);
+            for guest in crate::sys::incoming(&listener) {
+                if Arc::strong_count(&agent) > MAX_CONNECTIONS {
+                    continue;
+                }
+                let agent = agent.clone();
+                if let Err(e) = thread::Builder::new()
+                    .name("omvm-agent-client".into())
+                    .spawn(move || {
+                        let _ = UnixStream::connect(agent.as_path())
+                            .and_then(|agent| relay(&guest, &agent));
+                    })
+                {
+                    let _ = writeln!(io::stderr(), "SSH agent connection: {e}");
+                }
             }
-            let agent = agent.clone();
-            thread::spawn(move || {
-                let _ =
-                    UnixStream::connect(agent.as_path()).and_then(|agent| relay(&guest, &agent));
-            });
-        }
-    });
+        })?;
     Ok(())
 }
 
@@ -125,6 +131,10 @@ mod tests {
             assert_eq!(exchange(&message(kind, b"body")), FAILURE);
         }
         assert_eq!(exchange(&extension(b"other@example.com")), FAILURE);
+        assert_eq!(
+            exchange(&extension(b"session-bind@openssh.com.extra")),
+            FAILURE
+        );
         assert_eq!(exchange(&[0; 4]), FAILURE);
         guest.write_all(&u32::MAX.to_be_bytes()).unwrap();
         assert_eq!(guest.read(&mut [0]).unwrap(), 0);

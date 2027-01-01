@@ -1,4 +1,4 @@
-# 第4章 ベースシステム、スパースディスク、イメージ管理 — `src/base.rs`, `src/disk.rs`, `src/image.rs`, `src/atomic_dir.rs`
+# 第4章 ベースシステム、スパースディスク、イメージ管理 — `src/base.rs`, `src/base_build.rs`, `src/disk.rs`, `src/image.rs`, `src/atomic_dir.rs`
 
 [English](../../omvm_internals/04-base-disks-and-images.md) | 日本語
 
@@ -77,20 +77,26 @@ pub fn save(path: &Path, contents: &str) -> io::Result<()> {
 fn write_and_rename(path: &Path, contents: &str, sync: bool) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".new");
+    // Left by an interrupted replacement, perhaps with another mode.
     remove_if_exists(Path::new(&tmp))?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.write_all(contents.as_bytes())?;
-    // fsync(2) rather than sync_all, which on macOS also flushes the drive's cache
-    // (F_FULLFSYNC) and slowed `create` by about 10 ms.
-    // SAFETY: fsync takes a descriptor that `file` keeps open.
-    if sync && unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    fs::rename(tmp, path)
+    let result = (|| {
+        file.write_all(contents.as_bytes())?;
+        // fsync(2) rather than sync_all, which on macOS also flushes the drive's cache
+        // (F_FULLFSYNC) and slowed `create` by about 10 ms.
+        // SAFETY: fsync takes a descriptor that `file` keeps open.
+        if sync && unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        fs::rename(&tmp, path)
+    })();
+    result.inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 ```
 
@@ -134,7 +140,13 @@ fn stage(
 
 /// Deletes `dir` after renaming it away, so an interruption never leaves it partial.
 pub fn remove(dir: &Path) -> Result<()> {
-    let trash = dir.with_file_name(format!("{TRASH_PREFIX}{}", std::process::id()));
+    // Named after `dir`, so that trash that cannot be deleted does not keep the others.
+    let name = dir.file_name().expect("removed directories have a name");
+    let trash = dir.with_file_name(format!(
+        "{TRASH_PREFIX}{}-{}",
+        name.display(),
+        std::process::id()
+    ));
     remove_if_exists(&trash)?;
     fs::rename(dir, &trash)?;
     remove_if_exists(&trash).map_err(Into::into)
@@ -142,10 +154,10 @@ pub fn remove(dir: &Path) -> Result<()> {
 ```
 
 1. `publish`（新規作成）：まず同じ親ディレクトリ内に `.staging-<PID>` という隠しディレクトリを作り、クロージャ `fill` の中ですべてのディスクや設定ファイルを準備します。すべて成功したときだけ、最後に1回の `fs::rename` で本来の名前（`<dest>`）にします。途中でエラーや `SIGKILL` が起きても、本来の名前には何も作られず、残った `.staging-<PID>` は次回の `sweep` で自動的に掃除されます。
-2. `remove`（削除）：ディレクトリ内のファイルを1つずつ消している最中に中断されると、一部だけファイルが欠損した壊れた VM ディレクトリが残ってしまいます。そこで、最初にディレクトリごと `.trash-<PID>` にリネームして表舞台から即座に消し去り、そのあとで中身を再帰的に削除します。
+2. `remove`（削除）：ディレクトリ内のファイルを1つずつ消している最中に中断されると、一部だけファイルが欠損した壊れた VM ディレクトリが残ってしまいます。そこで、最初にディレクトリごと `.trash-<NAME>-<PID>` にリネームして表舞台から即座に消し去り、そのあとで中身を再帰的に削除します。
 3. `replace` と `restore`（既存ディレクトリの差し替え、`.base/` で使用）：既存の `.base` を新しい `.base` で置き換える際、POSIX の `rename` は空でないディレクトリ同士の上書きができません。そのため、(a) 旧 `.base` を `.previous-.base` にリネームして退避し、(b) `.staging-<PID>` を `.base` にリネームし、(c) `.previous-.base` を削除する、という2段階のリネームを行います。もし (a) と (b) の間のほんの一瞬にプロセスが強制終了されたとしても、次回 `.base` を参照する `restore` 関数が「`.base` が存在せず `.previous-.base` がある」ことを検知し、自動的に `.previous-.base` を `.base` に戻して自己修復します。
 
-## 4.3 ベースシステムの構築（`src/base.rs`, `guest/omvm-build`）
+## 4.3 ベースシステムの構築（`src/base_build.rs`, `guest/omvm-build`）
 
 新しい VM を `--no-image`（または初期状態）で作るとき、毎回ネットワークから Ubuntu をダウンロードして `apt-get install openssh-server socat` を実行していたら、VM の作成に数十秒かかってしまいます。そこで `omvm` は、最初の1回（または `omvm init` 実行時）だけ `$OMVM_HOME/.base/` にベースシステムを構築し、以降の VM 作成ではそれを複製します。
 
@@ -155,7 +167,7 @@ pub fn remove(dir: &Path) -> Result<()> {
 
 ```mermaid
 sequenceDiagram
-    participant Host as ホスト (omvm init / base::build_in)
+    participant Host as ホスト (omvm init / base_build::build_in)
     participant Builder as 使い捨て VM (omvm __build)
     participant Script as ゲスト (/omvm-build)
 
@@ -171,12 +183,12 @@ sequenceDiagram
     Host->>Host: atomic_dir::replace で .base/ として公開
 ```
 
-`src/base.rs` の `build_in` と `prune_boot_root` を見てみましょう。
+`src/base_build.rs` の `build_in` と `prune_boot_root` を見てみましょう。
 
 ```rust
-// src/base.rs
+// src/base_build.rs
 fn build_in(dir: &Path) -> Result<()> {
-    let root = root(dir);
+    let root = base::root(dir);
     fs::create_dir(&root)?;
     let inputs = root.join("build");
     fs::create_dir(&inputs)?;
@@ -193,18 +205,18 @@ fn build_in(dir: &Path) -> Result<()> {
     // guest/omvm-build unpacks this onto the base disk.
     eprintln!("base: downloading Ubuntu Base {UBUNTU_VERSION}");
     download(&inputs.join("ubuntu.tar.gz"), &ubuntu_url(), UBUNTU.sha256)?;
-    disk::format(&disk(dir), DISK_BYTES, LABEL)?;
+    disk::format(&base::disk(dir), DISK_BYTES, base::LABEL)?;
     let (stdout, log) = run_builder(dir)?;
     vmm::remove_nat_files(dir)?;
-    let stdout = String::from_utf8_lossy(&stdout).into_owned();
-    let Some(text) = stdout.trim_end().strip_suffix(DONE) else {
+    let stdout = String::from_utf8_lossy(&stdout);
+    let Some(text) = stdout.trim_end().strip_suffix(base::DONE) else {
         for line in stdout.lines().chain(String::from_utf8_lossy(&log).lines()) {
             eprintln!("{}", printable(line));
         }
         return Err(err("building the Ubuntu base failed"));
     };
     fs::write(versions(dir), printable(text.trim()))?;
-    mark_format(dir)?;
+    base::mark_format(dir)?;
     fs::remove_dir_all(inputs)?;
     prune_boot_root(&root).map_err(Into::into)
 }
@@ -275,7 +287,8 @@ pub fn format(path: &Path, bytes: u64, label: &str) -> Result<()> {
 
 ```rust
 // src/disk.rs
-    pub fn resize(self, dir: &Path, size_gib: u32, _guard: &LifecycleGuard) -> Result<bool> {
+    pub fn resize(self, vm: &LifecycleGuard, size_gib: u32) -> Result<bool> {
+        let dir = vm.dir();
         if !self.needs_resize(dir, size_gib)? {
             return Ok(false);
         }
@@ -328,24 +341,26 @@ fn resize_in_place(path: &Path, size_gib: u32) -> Result<()> {
 
 ```rust
 // src/image.rs
-pub fn save(vm: &vm::Vm, name: &str, guard: &LifecycleGuard, shared: &StateGuard) -> Result<()> {
+pub fn save(vm: &vm::LockedVm, name: &str, shared: &StateGuard) -> Result<()> {
     let state = vm.state();
     let dest = path(state, name)?;
     if dest.exists() {
         return Err(err(format!("image {name} already exists")));
     }
+    // The image records the current format, so its VM must have it too.
     vm.config()?;
     let running = vm.running()?;
+    // The image would lack the provisioned marker and hold a half-provisioned system.
     if running && vm.provisioning()? {
         return Err(err("init.sh is running; wait for it to finish"));
     }
     file::create_private_dir(&dir(state))?;
     atomic_dir::publish(&dest, shared, |staged| {
         // The lifecycle lock keeps the base unchanged; only the overlay needs a freeze.
-        let copy_base = || base::copy(&vm.dir(), staged);
-        let copy_overlay = || vm::copy_overlay(&vm.dir(), staged);
+        let copy_base = || base::copy(vm.dir(), staged);
+        let copy_overlay = || vm::copy_overlay(vm.dir(), staged);
         if running {
-            lifecycle::while_frozen(vm, guard, copy_base, copy_overlay)?;
+            lifecycle::while_frozen(vm, copy_base, copy_overlay)?;
         } else {
             copy_base()?;
             copy_overlay()?;
@@ -355,13 +370,12 @@ pub fn save(vm: &vm::Vm, name: &str, guard: &LifecycleGuard, shared: &StateGuard
 }
 ```
 
-VM が起動中（`running == true`）のとき、`lifecycle::while_frozen(vm, guard, copy_base, copy_overlay)` が呼ばれます。
+VM が起動中（`running == true`）のとき、`lifecycle::while_frozen(vm, copy_base, copy_overlay)` が呼ばれます。
 
 ```rust
 // src/lifecycle/mod.rs
 pub fn while_frozen(
-    vm: &Vm,
-    _guard: &lock::LifecycleGuard,
+    vm: &LockedVm,
     meanwhile: impl FnOnce() -> Result<()>,
     copy: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
@@ -374,12 +388,12 @@ pub fn while_frozen(
     };
     let mut stream = UnixStream::connect(vm.freeze_socket()).map_err(|_| not_frozen())?;
     meanwhile()?;
-    if !receives(&stream, guest::FROZEN, FREEZE_TIMEOUT) {
+    if !sys::receives(&stream, guest::FROZEN, FREEZE_TIMEOUT) {
         return Err(not_frozen());
     }
     let copied = copy();
-    let thawed =
-        stream.write_all(guest::THAW).is_ok() && receives(&stream, guest::THAWED, FREEZE_TIMEOUT);
+    let thawed = stream.write_all(guest::THAW).is_ok()
+        && sys::receives(&stream, guest::THAWED, FREEZE_TIMEOUT);
     copied?;
     if !thawed {
         return Err(err(format!(

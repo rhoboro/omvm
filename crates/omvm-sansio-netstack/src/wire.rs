@@ -9,7 +9,7 @@ mod transport;
 
 pub use arp::arp;
 pub use fragment::{Reassembled, Reassembler, ip_fragments};
-pub use icmp::{Quote, echo, echo_request, icmp_error, send_icmp, tcp_unreachable};
+pub use icmp::{IcmpError, Quote, echo, echo_request, icmp_error, send_icmp, tcp_unreachable};
 use std::net::Ipv4Addr;
 pub use transport::{send_tcp, send_udp, tcp, udp};
 

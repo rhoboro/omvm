@@ -8,9 +8,9 @@ use omvm_nat::{Nat, Network};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
-use std::io::{self, Read, Write};
+use std::io::{self, PipeReader, Read, Write};
 use std::net::Ipv4Addr;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -53,7 +53,7 @@ impl NatSubnet {
 }
 
 impl FromStr for NatSubnet {
-    type Err = Box<dyn std::error::Error>;
+    type Err = Box<dyn std::error::Error + Send + Sync>;
 
     fn from_str(value: &str) -> Result<Self> {
         match value.parse::<Subnet>() {
@@ -72,24 +72,31 @@ const HELD: &str = "NAT did not release its ports";
 const MAC: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee];
 
 /// Reap NAT if boot fails. A worker that exits without unwinding closes the lifetime pipe.
-pub struct Process(Child);
+pub struct Process {
+    child: Child,
+}
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 pub struct Pending {
     process: Process,
+    ready: PipeReader,
     nic: UnixDatagram,
 }
 
 impl Pending {
     /// Attach the NIC once NAT has bound all requested host ports. Keep the guard until VM entry.
-    pub fn connect(mut self, ctx: &Context) -> Result<Process> {
-        let mut ready = self.process.0.stdout.take().expect("NAT readiness pipe");
+    pub fn connect(self, ctx: &mut Context) -> Result<Process> {
+        let Pending {
+            process,
+            mut ready,
+            nic,
+        } = self;
         let mut fds = [sys::pollfd(ready.as_raw_fd(), libc::POLLIN)];
         let deadline = Instant::now() + START_TIMEOUT;
         while !sys::poll(
@@ -103,8 +110,8 @@ impl Pending {
         if ready.read(&mut [0])? != 1 {
             return Err(err("NAT exited during startup; see worker log"));
         }
-        ctx.add_net(self.nic.into(), MAC)?;
-        Ok(self.process)
+        ctx.add_net(nic.into(), MAC)?;
+        Ok(process)
     }
 }
 
@@ -117,6 +124,7 @@ pub fn launch(vm_dir: &Path, config: &Config, subnet: NatSubnet) -> Result<Pendi
         Err(TryLockError::Error(e)) => return Err(e.into()),
     }
     let (nic, frames) = sys::datagram_pair()?;
+    let (ready, signal) = io::pipe()?;
     let mut command = Command::new(env::current_exe()?);
     command
         .arg("__nat")
@@ -127,11 +135,17 @@ pub fn launch(vm_dir: &Path, config: &Config, subnet: NatSubnet) -> Result<Pendi
         .args(config.ports.iter().map(ToString::to_string))
         .args(config.host_ports.iter().map(ToString::to_string))
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    sys::inherit_fd(&mut command, frames.as_raw_fd());
-    sys::inherit_fd(&mut command, lease.as_raw_fd());
-    let process = Process(command.spawn()?);
-    Ok(Pending { process, nic })
+        .stdout(Stdio::from(signal));
+    sys::inherit_fd(&mut command, frames.into());
+    sys::inherit_fd(&mut command, lease.into());
+    let process = Process {
+        child: command.spawn()?,
+    };
+    Ok(Pending {
+        process,
+        ready,
+        nic,
+    })
 }
 
 pub fn worker(mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -158,8 +172,9 @@ pub fn worker(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             host_ports.extend(config::host_ports(value)?);
         }
     }
-    // SAFETY: launch transferred ownership of these two open descriptors through exec.
+    // SAFETY: launch transferred ownership of this open descriptor through exec.
     let _lease = unsafe { File::from_raw_fd(lease) };
+    // SAFETY: as above.
     let frames = unsafe { UnixDatagram::from_raw_fd(frames) };
     let nat = Nat::new(
         frames,
@@ -175,7 +190,7 @@ pub fn worker(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     io::stdout().write_all(&[1])?;
     io::stdout().flush()?;
     // `run` consumes NAT, closing its listeners before `_lease` unlocks, including on EOF.
-    nat.run(libc::STDIN_FILENO)?;
+    nat.run(io::stdin().as_fd())?;
     Ok(())
 }
 

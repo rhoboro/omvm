@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write;
 use std::time::Instant;
 
 /// Exit statuses kept for clients that have not asked for them yet.
@@ -50,29 +51,30 @@ impl<T> Tokens<T> {
         if let Some(Open::Running { control, .. }) = self.open.get(token) {
             return Some(control);
         }
-        if let Some(expires) = expires {
+        if let Some(expires) = expires
+            && !self.finished.iter().any(|(id, _)| id == token)
+        {
+            // Repeated cancellations must not outlive the request.
+            self.early.retain(|(id, _)| id != token);
             push_bounded(&mut self.early, (token.to_owned(), expires), KEPT_CANCELS);
         }
         None
     }
 
     pub fn take_cancel(&mut self, token: &str, now: Instant) -> bool {
-        let Some(i) = self
-            .early
-            .iter()
-            .position(|(id, expires)| id == token && now < *expires)
-        else {
+        let Some(i) = self.early.iter().position(|(id, _)| id == token) else {
             return false;
         };
-        self.early.remove(i);
-        true
+        self.early
+            .remove(i)
+            .is_some_and(|(_, expires)| now < expires)
     }
 
     pub fn list(&self) -> String {
         let mut text = String::new();
         for (token, open) in &self.open {
             if let Open::Running { name, .. } = open {
-                text.push_str(&format!("{token}\t{name}\n"));
+                writeln!(text, "{token}\t{name}").unwrap();
             }
         }
         text
@@ -80,6 +82,7 @@ impl<T> Tokens<T> {
 
     pub fn put(&mut self, token: String, code: i32) {
         self.open.remove(&token);
+        self.early.retain(|(id, _)| id != &token);
         push_bounded(&mut self.finished, (token, code), KEPT_STATUSES);
     }
 
@@ -134,5 +137,23 @@ mod tests {
         assert!(tokens.take_cancel("1", now));
         assert!(!tokens.take_cancel("1", now));
         assert!(!tokens.take_cancel("2", expires));
+    }
+
+    #[test]
+    fn repeated_early_cancels_do_not_leak_into_token_reuse() {
+        let mut tokens = Tokens::<()>::default();
+        let now = Instant::now();
+        tokens.cancel("t", Some(now + std::time::Duration::from_secs(1)));
+        tokens.cancel("t", Some(now + std::time::Duration::from_secs(1)));
+        assert!(tokens.take_cancel("t", now));
+        assert!(!tokens.take_cancel("t", now));
+        assert!(tokens.reserve("t"));
+        let expires = Some(now + std::time::Duration::from_secs(1));
+        tokens.cancel("t", expires);
+        tokens.put("t".into(), 1);
+        tokens.cancel("t", expires);
+        assert_eq!(tokens.take("t"), Some(1));
+        assert!(tokens.reserve("t"));
+        assert!(!tokens.take_cancel("t", now));
     }
 }

@@ -1,29 +1,29 @@
 //! Guest segments: arrival processing and the receive window offered to the guest.
 
 use super::{
-    ACK, FIN, Input, MAX_BUFFER, MAX_RECV_BUFFER, Phase, RST, SYN, Segment, Tcp, URG, WINDOW_SCALE,
-    receive_mss, scale_window, seq_after, sequence_len,
+    ACK, Closed, FIN, Input, MAX_BUFFER, MAX_RECV_BUFFER, PeerFin, Phase, RST, SYN, Segment, Seq,
+    Tcp, URG, WINDOW_SCALE, receive_mss, scale_window, sequence_len,
 };
 use std::time::Instant;
 
 impl Tcp {
     /// Segment arrival as in RFC 9293 section 3.10.7, with the RST and SYN checks of RFC 5961.
-    pub fn input<'a>(&mut self, segment: Segment<'a>, now: Instant) -> Input<'a> {
+    pub fn input<'a>(&mut self, segment: Segment<'a>, now: Instant) -> Result<Input<'a>, Closed> {
         self.assert_output_drained();
         match self.phase {
-            Phase::Closed => return Input::Closed,
+            Phase::Closed => return Err(Closed),
             Phase::SynSent => return self.input_syn_sent(segment, now),
             Phase::AwaitHost => {
                 // No SYN-ACK has been sent; only the guest's abort matters.
                 if segment.flags & RST != 0 && segment.seq == self.rcv_nxt {
                     self.phase = Phase::Closed;
-                    return Input::Closed;
+                    return Err(Closed);
                 }
-                return Input::Handled;
+                return Ok(Input::Handled);
             }
             Phase::AckWait if segment.flags & (SYN | ACK | RST) == SYN => {
                 self.emit(self.iss, SYN | ACK);
-                return Input::Handled;
+                return Ok(Input::Handled);
             }
             _ => {}
         }
@@ -31,55 +31,59 @@ impl Tcp {
             if segment.flags & RST == 0 {
                 self.emit_ack();
             }
-            return Input::Handled;
+            return Ok(Input::Handled);
         }
         if segment.flags & RST != 0 && segment.seq == self.rcv_nxt {
             self.phase = Phase::Closed;
-            return Input::Closed;
+            return Err(Closed);
         }
         if segment.flags & (RST | SYN) != 0 {
             self.emit_ack();
-            return Input::Handled;
+            return Ok(Input::Handled);
         }
         if segment.flags & ACK == 0 {
-            return Input::Handled;
+            return Ok(Input::Handled);
         }
         if self.phase == Phase::AckWait {
             if segment.ack != self.snd_nxt {
                 self.emit(segment.ack, RST);
-                return Input::Handled;
+                return Ok(Input::Handled);
             }
             self.peer_window = scale_window(segment.window, self.peer_scale);
             self.snd_wl1 = segment.seq;
             self.snd_wl2 = segment.ack;
             self.establish(segment.ack, now);
-        } else if seq_after(segment.ack, self.snd_nxt) {
+        } else if segment.ack.after(self.snd_nxt) {
             self.emit_ack();
-            return Input::Handled;
+            return Ok(Input::Handled);
         }
         if matches!(self.phase, Phase::TimeWait(_)) {
-            return Input::Handled;
+            return Ok(Input::Handled);
         }
-        self.handle_established(segment, segment.seq, now)
+        Ok(self.handle_established(segment, segment.seq, now))
     }
 
-    fn input_syn_sent<'a>(&mut self, segment: Segment<'a>, now: Instant) -> Input<'a> {
+    fn input_syn_sent<'a>(
+        &mut self,
+        segment: Segment<'a>,
+        now: Instant,
+    ) -> Result<Input<'a>, Closed> {
         let has_ack = segment.flags & ACK != 0;
         if has_ack && segment.ack != self.snd_nxt {
             if segment.flags & RST == 0 {
                 self.emit(segment.ack, RST);
             }
-            return Input::Handled;
+            return Ok(Input::Handled);
         }
         if segment.flags & RST != 0 {
             if has_ack {
                 self.phase = Phase::Closed;
-                return Input::Closed;
+                return Err(Closed);
             }
-            return Input::Handled;
+            return Ok(Input::Handled);
         }
         if segment.flags & SYN == 0 {
-            return Input::Handled;
+            return Ok(Input::Handled);
         }
         self.receive_syn(segment);
         if !has_ack {
@@ -89,30 +93,30 @@ impl Tcp {
             }
             self.phase = Phase::AckWait;
             self.emit(self.iss, SYN | ACK);
-            return Input::Handled;
+            return Ok(Input::Handled);
         }
         self.establish(segment.ack, now);
         self.emit_ack();
-        self.handle_established(segment, segment.seq.wrapping_add(1), now)
+        Ok(self.handle_established(segment, segment.seq + 1, now))
     }
 
     /// The sequence acceptability test of RFC 9293 section 3.10.7.4.
     fn acceptable(&self, segment: Segment<'_>) -> bool {
         let len = sequence_len(segment.flags, segment.payload.len());
-        let window = self.receive_window() as u32;
-        let in_window = |seq: u32| seq.wrapping_sub(self.rcv_nxt) < window;
+        let window = self.receive_window();
+        let in_window = |seq: Seq| seq.since(self.rcv_nxt) < window;
         match (len, window) {
             (0, 0) => segment.seq == self.rcv_nxt,
             (0, _) => in_window(segment.seq),
             (_, 0) => false,
-            _ => in_window(segment.seq) || in_window(segment.seq.wrapping_add(len - 1)),
+            _ => in_window(segment.seq) || in_window(segment.seq + (len - 1)),
         }
     }
 
     fn handle_established<'a>(
         &mut self,
         segment: Segment<'a>,
-        seq: u32,
+        seq: Seq,
         now: Instant,
     ) -> Input<'a> {
         let ack_needed = segment.has_data_or_fin();
@@ -130,46 +134,44 @@ impl Tcp {
         }
 
         if segment.flags & URG != 0 && segment.urgent != 0 && !self.framed {
-            let last = seq.wrapping_add(u32::from(segment.urgent) - 1);
-            let delivered = self.rcv_nxt.wrapping_sub(self.rx.len() as u32);
-            if self.rx_urgent.is_none_or(|urgent| seq_after(last, urgent))
-                && !seq_after(delivered, last)
-            {
+            let last = seq + (usize::from(segment.urgent) - 1);
+            let delivered = self.rcv_nxt - self.rx.len();
+            if self.rx_urgent.is_none_or(|urgent| last.after(urgent)) && !delivered.after(last) {
                 self.rx_urgent = Some(last);
             }
         }
 
-        if !segment.payload.is_empty() && !self.peer_fin {
-            let overlap = self.rcv_nxt.wrapping_sub(seq) as usize;
-            if overlap < segment.payload.len() && !seq_after(seq, self.rcv_nxt) {
+        if !segment.payload.is_empty() && !self.peer_finished() {
+            let overlap = self.rcv_nxt.since(seq);
+            if overlap < segment.payload.len() && !seq.after(self.rcv_nxt) {
                 let new_data = &segment.payload[overlap..];
                 let new_data = &new_data[..new_data.len().min(self.receive_window())];
-                self.rcv_nxt = self.rcv_nxt.wrapping_add(new_data.len() as u32);
+                self.rcv_nxt = self.rcv_nxt + new_data.len();
                 if self.framed {
                     framed = new_data;
                 } else {
                     self.rx.extend(new_data);
                     if segment.flags & FIN == 0
                         && let Some((start, bytes)) = &self.ahead
-                        && !seq_after(*start, self.rcv_nxt)
+                        && !start.after(self.rcv_nxt)
                     {
-                        let overlap = self.rcv_nxt.wrapping_sub(*start) as usize;
+                        let overlap = self.rcv_nxt.since(*start);
                         if let Some(rest) = bytes.get(overlap..) {
                             self.rx.extend(rest);
-                            self.rcv_nxt = self.rcv_nxt.wrapping_add(rest.len() as u32);
+                            self.rcv_nxt = self.rcv_nxt + rest.len();
                         }
                         self.ahead = None;
                     }
                 }
-            } else if !self.framed && seq_after(seq, self.rcv_nxt) {
+            } else if !self.framed && seq.after(self.rcv_nxt) {
                 self.buffer_ahead(seq, segment.payload);
             }
         }
-        if segment.flags & FIN != 0
-            && seq.wrapping_add(segment.payload.len() as u32) == self.rcv_nxt
-        {
+        if segment.flags & FIN != 0 && seq + segment.payload.len() == self.rcv_nxt {
             self.ahead = None;
-            self.peer_fin = true;
+            if self.peer_fin == PeerFin::Awaited {
+                self.peer_fin = PeerFin::Received;
+            }
         }
         self.ack_pending |= ack_needed;
         Input::Flush { framed }
@@ -177,11 +179,11 @@ impl Tcp {
 
     // Keep one contiguous run beyond a gap, within the already advertised window.
     // Further gaps still require retransmission; only contiguous bytes are ACKed.
-    fn buffer_ahead(&mut self, seq: u32, payload: &[u8]) {
-        let room = self.rcv_adv.wrapping_sub(seq) as usize;
+    fn buffer_ahead(&mut self, seq: Seq, payload: &[u8]) {
+        let room = self.rcv_adv.since(seq);
         let payload = &payload[..payload.len().min(room)];
         let (start, bytes) = self.ahead.get_or_insert_with(|| (seq, Vec::new()));
-        if seq == start.wrapping_add(bytes.len() as u32) {
+        if seq == *start + bytes.len() {
             bytes.extend_from_slice(payload);
         }
     }
@@ -202,8 +204,8 @@ impl Tcp {
     /// The part of the last advertised window that the guest has not used yet.
     pub(super) fn receive_window(&self) -> usize {
         let edge = self.rcv_adv;
-        if seq_after(edge, self.rcv_nxt) {
-            edge.wrapping_sub(self.rcv_nxt) as usize
+        if edge.after(self.rcv_nxt) {
+            edge.since(self.rcv_nxt)
         } else {
             0
         }
@@ -232,7 +234,7 @@ impl Tcp {
             .window_to_offer()
             .div_ceil(1 << shift)
             .min(usize::from(u16::MAX)) as u16;
-        self.rcv_adv = self.rcv_nxt.wrapping_add(u32::from(window) << shift);
+        self.rcv_adv = self.rcv_nxt + (usize::from(window) << shift);
         window
     }
 }

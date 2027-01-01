@@ -140,7 +140,7 @@ omvm exec dev -i -- jq . < foo.json | head
 omvm exec dev -it -- vim notes.txt
 ```
 
-`stop --all` and `delete --all` stop VMs in parallel, up to half the host's CPU count at a time. A VM that fails is reported, and the others are still stopped or deleted.
+`stop --all` and `delete --all` stop VMs in parallel, up to half the host's CPU count at a time. A VM that fails is reported, and the others are still stopped or deleted. `delete -f` deletes a VM despite errors, unless it cannot tell that the worker has stopped.
 
 `export` includes the disks, settings, and SSH keys, but not the VM's private networks; join them with `omvm update NAME --network NET`. The importing host needs the same CPU architecture; macOS and Linux can be mixed.
 
@@ -156,7 +156,7 @@ NAT cannot be disabled while the VM has persistent port mappings or host ports. 
 
 Without an image, `create` builds the VM from the Ubuntu base and runs `init.sh`. The base is built automatically when needed. `omvm init` builds it ahead of time or rebuilds it with current packages (requires network access). Rebuilding the base does not affect existing VMs or images.
 
-`update` changes only the given settings of a stopped VM.
+`update` changes only the given settings of a stopped VM: disks first, then the VM config, then networks. If a step fails, changes already applied are kept and listed in the error.
 
 ## Private networks
 

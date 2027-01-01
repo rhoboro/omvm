@@ -1,5 +1,5 @@
 //! Resolve the host action PATH once, independently of GUI shell initialization.
-use crate::{Result, err, wait};
+use crate::{Result, err, loader, wait};
 use std::env;
 use std::ffi::{CStr, OsString};
 use std::io::{self, Read};
@@ -47,9 +47,7 @@ pub(super) fn resolve(home: &Path) -> Option<OsString> {
         .and_then(|shell| {
             let mut cmd = Command::new(&shell);
             cmd.current_dir(home).env("SHELL", &shell);
-            // Set for the worker alone (see vmm::command).
-            #[cfg(target_os = "macos")]
-            cmd.env_remove("DYLD_FALLBACK_LIBRARY_PATH");
+            loader::clear(&mut cmd);
             capture(cmd, Duration::from_secs(3))
         })
         .inspect_err(|e| eprintln!("omvm: using inherited action PATH: {e}"))

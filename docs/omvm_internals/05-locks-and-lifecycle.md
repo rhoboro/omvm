@@ -33,19 +33,20 @@ To eliminate this race, the killer must first acquire an unforgeable, generation
 
 ## 5.2 Lock Hierarchy and Compile-Time Guards (`src/lock.rs`)
 
-`omvm` uses five `flock` locks:
+`omvm` uses six `flock` locks:
 
 | Lock | Path | Mode | Holder and Purpose |
 | --- | --- | --- | --- |
-| State lock | `$OMVM_HOME/.locks/.state` | Exclusive | CLI. Serializes changes to `.base`, `.images`, `.templates`, and `networks.conf`. |
+| State lock | `$OMVM_HOME/.locks/.state` | Exclusive | CLI. Serializes changes to `.base`, `.images`, and `.templates`. |
+| Network lock | `$OMVM_HOME/.locks/.networks` | Exclusive | CLI. Serializes updates to `networks.conf`. |
 | Lifecycle lock | `$OMVM_HOME/.locks/<VM>` | Exclusive | CLI. Serializes operations on a specific VM (lives outside `<VM>/` so it survives VM deletion and recreation). |
 | VM lease | `$OMVM_HOME/<VM>/lease` | Exclusive | `omvm __worker`. Held for the worker's entire lifetime; indicates the VM is running. |
 | NAT lease | `$OMVM_HOME/<VM>/nat.lease` | Exclusive | `omvm __nat`. Held until all forwarded host ports are closed. |
 | Directory lock | `$OMVM_HOME/<VM>/` | Exclusive | CLI running `init.sh`. Indicates guest provisioning is in progress. |
 
-Whenever a command needs both a lifecycle lock and the state lock (such as `omvm create` or `omvm image create`), it always acquires the lifecycle lock first and the state lock second. When `delete --all` locks multiple VMs, it acquires their lifecycle locks in sorted name order. This strict lock ordering makes deadlocks impossible.
+Commands acquire lifecycle locks before the state or network lock. They never hold the state and network locks together. When `delete --all` locks multiple VMs, it acquires their lifecycle locks in sorted name order. This strict lock ordering makes deadlocks impossible.
 
-To ensure callers cannot forget to take a lock, `src/lock.rs` defines two guard types with private fields:
+To ensure callers cannot forget to take a lock, `StateGuard`, `LifecycleGuard`, and `LockedVm` have private fields and are built only by taking the lock:
 
 ```rust
 // src/lock.rs
@@ -54,29 +55,41 @@ pub struct StateGuard {
     _file: File,
 }
 
-/// Serializes state that VMs share: the base and images.
+/// Proof that the lifecycle lock of the VM in `dir` is held.
+pub struct LifecycleGuard {
+    _file: File,
+    dir: PathBuf,
+}
+
+/// Serializes disk preparation and directory publication.
 pub fn state(state: &Path) -> Result<StateGuard> {
     Ok(StateGuard {
         _file: lock(&state.join(DIR).join(".state"))?,
     })
 }
 
-/// Proof that a VM's lifecycle lock is held. Functions that need it take a reference.
-pub struct LifecycleGuard {
-    _file: File,
-}
-
-/// Serializes changes to the VM `name`.
+/// Serializes changes to the VM `name`, until the guard is dropped. Use `Vm::lock`.
 pub fn lifecycle(state: &Path, name: &str) -> Result<LifecycleGuard> {
-    name::check("VM", name)?;
     // Kept apart from the VM directory, so the lock outlives deletion and re-creation.
     Ok(LifecycleGuard {
         _file: lock(&state.join(DIR).join(name))?,
+        dir: state.join(name),
     })
 }
 ```
 
-Functions that mutate state or VM lifecycle require `&StateGuard` or `&LifecycleGuard` in their signatures, turning a potential concurrency bug into a compile-time error.
+```rust
+// src/vm.rs
+/// A VM whose lifecycle lock is held. Functions that need the lock take a reference.
+pub struct LockedVm {
+    vm: Vm,
+    lock: LifecycleGuard,
+}
+```
+
+Functions that mutate state or VM lifecycle require `&StateGuard` or `&LockedVm` in their signatures, turning a potential concurrency bug into a compile-time error. `LockedVm` holds the VM together with its lock, so the lock of another VM cannot be passed by mistake. `Disk::resize`, which `vm` depends on, takes a `&LifecycleGuard` and resizes the disk in the directory that the guard names.
+
+`LockedVm::into_stopped` checks that no worker is running and returns a `StoppedVm`, which `transfer::export`, `StoppedVm::resize`, and `StoppedVm::save` require. `lifecycle::start` takes a `&LockedVm`, so the VM stays stopped until `into_locked` consumes the `StoppedVm`. There is no counterpart for running VMs, since a guest can power off at any time.
 
 ### Non-Disruptive Lock Probing (`lock::held`) and Blocking Waits (`lock::wait_free`)
 
@@ -109,9 +122,9 @@ fn wait_free(file: File, timeout: Duration, mut on_tick: impl FnMut()) -> io::Re
         return Ok(true);
     }
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    thread::Builder::new().spawn(move || {
         let _ = tx.send(file.lock_shared().and_then(|()| file.unlock()));
-    });
+    })?;
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -121,7 +134,9 @@ fn wait_free(file: File, timeout: Duration, mut on_tick: impl FnMut()) -> io::Re
         match rx.recv_timeout(TICK.min(remaining)) {
             Ok(result) => return result.map(|()| true),
             Err(mpsc::RecvTimeoutError::Timeout) => on_tick(),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("lock waiter exited without a result"));
+            }
         }
     }
 }
@@ -156,26 +171,28 @@ Let us trace `launch` in `src/lifecycle/mod.rs`:
 
 ```rust
 // src/lifecycle/mod.rs
-fn launch(vm: &Vm, lease: &WorkerLease, rescue: bool, config_dir: &Path) -> Result<(Child, File)> {
+fn launch(vm: &Vm, lease: WorkerLease, rescue: bool, config_dir: &Path) -> Result<(Child, File)> {
     if !rescue && vm.config()?.ssh_agent {
         ssh::require_agent_keys()?;
     }
+    // Remove sockets left by the previous boot before starting the worker.
     for socket in vm.sockets() {
         file::remove_if_exists(&socket)?;
     }
+    // The worker's binary before `<state>/.bin/` (see link_executable).
     file::remove_if_exists(&vm.dir().join("omvm"))?;
     if rescue {
         File::create(vm.rescue())?;
     } else {
         file::remove_if_exists(&vm.rescue())?;
     }
-    ssh::write_config(vm, &vm.dir(), config_dir)?;
-    let fd = lease.prepare_worker_fd()?;
+    ssh::write_config(vm, vm.dir(), config_dir)?;
+    let fd = lease.into_worker_fd()?;
     let log_file = File::create(vm.console_log())?;
     let (executable, binary) = binary::link_executable(vm)?;
-    let mut worker = vmm::command(&executable, "__worker", &vm.dir());
+    let mut worker = vmm::command(&executable, "__worker", vm.dir());
     worker
-        .arg(fd.to_string())
+        .arg(fd.as_raw_fd().to_string())
         .arg(config_dir)
         .stdin(Stdio::null())
         .stdout(log_file.try_clone()?)
@@ -195,7 +212,7 @@ fn launch(vm: &Vm, lease: &WorkerLease, rescue: bool, config_dir: &Path) -> Resu
 }
 ```
 
-`lease.prepare_worker_fd()` truncates `<VM>/lease` to zero bytes (erasing the previous worker's PID) and returns its raw descriptor `fd`. `sys::inherit_fd` clears `FD_CLOEXEC` on `fd` inside `pre_exec`, while `libc::setsid()` places the worker in a new session detached from the controlling terminal.
+`lease.into_worker_fd()` truncates `<VM>/lease` to zero bytes (erasing the previous worker's PID) and returns it as an `OwnedFd`. `sys::inherit_fd` moves `fd` into the command, so the parent's copy closes when `launch` returns, and clears `FD_CLOEXEC` on it inside `pre_exec`, while `libc::setsid()` places the worker in a new session detached from the controlling terminal.
 
 Once spawned, `wait_for_ssh` waits for the guest's `sshd` greeting (`"SSH-"`) on `<VM>/ssh.sock`:
 
@@ -245,7 +262,7 @@ Notice that when `stream.read` times out after `PROBE_TIMEOUT` (200 ms), `self.s
 
 After SSH answers on a newly created VM, `omvm` runs the user's `~/.config/omvm/init.sh`. Because `init.sh` may spend tens of seconds installing packages, holding the lifecycle lock (`.locks/<VM>`) the entire time would block concurrent `omvm ssh`, `omvm stop -f`, or `omvm delete -f` commands.
 
-`start_and_claim` avoids this by acquiring an exclusive `flock` on the VM directory itself (`<OMVM_HOME>/<VM>`) while still holding `LifecycleGuard`, and then dropping `LifecycleGuard` before running `init.sh`. While `init.sh` runs, `vm.provisioning()` returns `true` (causing normal `stop` and `image create` to decline politely), while `ssh`, `stop -f`, and `delete -f` remain unblocked.
+`start_and_claim` avoids this by acquiring an exclusive `flock` on the VM directory itself (`<OMVM_HOME>/<VM>`) while still holding the lifecycle lock, and then releasing that lock before running `init.sh`. While `init.sh` runs, `vm.provisioning()` returns `true` (causing normal `stop` and `image create` to decline politely), while `ssh`, `stop -f`, and `delete -f` remain unblocked.
 
 ## 5.5 Race-Free Process Pinning and Forced Termination (`crates/omvm-pin`)
 
@@ -254,15 +271,15 @@ When a graceful shutdown over `ctl.sock` fails or `omvm stop -f` / `delete -f` i
 ```rust
 // src/lifecycle/mod.rs
 /// Stops the worker without waiting for the guest.
-pub fn kill(vm: &Vm, _guard: &lock::LifecycleGuard) -> Result<()> {
-    // Pin, then check the lease, as docs/implementation.md#locking explains.
+pub fn kill(vm: &LockedVm) -> Result<()> {
+    // Pin, then check the lease, as docs/omvm_internals/05-locks-and-lifecycle.md explains.
     let worker = omvm_pin::Process::pin(vm.worker_pid()?, &vm.lease_path());
     if vm.running()? {
         worker?.kill()?;
     }
     let held = "VM worker did not release its disks after forced stop";
     lock::wait_released(&vm.lease_path(), KILL_TIMEOUT, held, || ())?;
-    vmm::wait_for_nat(&vm.dir())
+    vmm::wait_for_nat(vm.dir())
 }
 ```
 
@@ -270,7 +287,7 @@ Look closely at the three steps:
 
 1. Read the PID from `lease` and pin the OS process handle (`omvm_pin::Process::pin`).
 2. Check `if vm.running()?` (verifying that `<VM>/lease` is still exclusively locked right now).
-3. If `vm.running()?` is true—and because the caller holds `_guard` (`LifecycleGuard`), no new worker could have started—the worker was definitely alive when `pin` was called in step 1. Therefore, the pinned handle `worker` is guaranteed to refer to that exact worker instance. Even if the worker exits in the microsecond between step 2 and `worker?.kill()?` and its PID is recycled, signaling the pinned handle is a harmless no-op (`ESRCH`).
+3. If `vm.running()?` is true—and because `LockedVm` holds the lifecycle lock, no new worker could have started—the worker was definitely alive when `pin` was called in step 1. Therefore, the pinned handle `worker` is guaranteed to refer to that exact worker instance. Even if the worker exits in the microsecond between step 2 and `worker?.kill()?` and its PID is recycled, signaling the pinned handle is a harmless no-op (`ESRCH`).
 
 ### Linux Implementation: `/proc/<pid>` Directory FD and `pidfd_send_signal`
 

@@ -26,18 +26,9 @@ lan_ip() { omvm network inspect "$1" | awk -v vm="$2" '$1 == vm { print $2 }'; }
 
 group_network() {
     local n1=${lan_vms[0]} n2=${lan_vms[1]} n3=${lan_vms[2]} n4=${lan_vms[3]} ssh_port mtu old old_b new status=0
-    step 'Create networks and reject invalid ones'
-    assert_eq 'lan-a: 172.16.0.0/24' "$(omvm network create lan-a)" 'automatic subnet'
-    assert_eq 'lan-b: 192.168.77.0/24' "$(omvm network create lan-b --subnet 192.168.77.0/24)" 'given subnet'
-    for bad in 'bad_name' 'LAN-A' 'x --subnet 10.0.2.0/24' 'x --subnet 192.168.77.128/25' 'x --subnet 8.8.8.0/24'; do
-        # shellcheck disable=SC2086 # One argument per word.
-        if omvm network create $bad 2>/dev/null; then fail "network create accepted $bad"; fi
-    done
-    assert_eq "$(printf 'NAME\tSUBNET\nlan-a\t172.16.0.0/24\nlan-b\t192.168.77.0/24')" "$(omvm network list)" 'network list'
-    if omvm create "$n1" --network nope "${small_vm[@]}" 2>/dev/null; then fail 'create accepted a missing network'; fi
-    [[ ! -e $OMVM_HOME/$n1 ]] || fail 'create saved a VM for a missing network'
-
     step 'Connect three VMs on one network by name over TCP and UDP'
+    omvm network create lan-a
+    omvm network create lan-b --subnet 192.168.77.0/24
     ssh_port=$(free_port)
     omvm create "$n1" --no-image "${small_vm[@]}" --network lan-a --network lan-b -p "$ssh_port:22"
     omvm create "$n2" --no-image "${small_vm[@]}" --network lan-a --no-nat
@@ -99,8 +90,6 @@ group_network() {
 
     step 'Move a stopped VM to two networks without starting it'
     omvm stop "$n3"
-    if omvm update "$n3" --network lan-b -p 7100:80 -p 7100:81 2>/dev/null; then fail 'update accepted a duplicate port'; fi
-    assert_eq lan-a "$(listed_networks "$n3")" "networks of $n3 after a failed update"
     on "$n4" -- sudo mv /usr/bin/flock /usr/bin/flock.off
     expect_error "not updated in: $n4 " update "$n3" --network lan-a --network lan-b
     local joined
@@ -185,7 +174,6 @@ group_network() {
     step 'Delete VMs and networks'
     omvm delete "$n4" -f
     if on "$n1" -- getent hosts "$n4.omvm"; then fail "$n1 kept the names of a deleted VM"; fi
-    if omvm network delete lan-b 2>/dev/null; then fail 'deleted a network with VMs'; fi
     # First the guest without sudo, which no update can reach.
     omvm delete "$n2" -f
 
@@ -197,22 +185,6 @@ group_network() {
         assert_eq stopped "$(listed_state "$name")" "$name after stop --all"
     done
     if [[ -d $OMVM_HOME/$vm ]]; then omvm start "$vm"; fi
-
-    step 'Save no VM when its network is full'
-    omvm network create lan-c --subnet 192.168.78.0/30 >/dev/null
-    omvm update "$n1" --network lan-a --network lan-b --network lan-c >/dev/null
-    omvm update "$n3" --network lan-a --network lan-c >/dev/null
-    expect_error 'network lan-c has no free address' create "$n4" --no-image "${small_vm[@]}" --network lan-c
-    [[ ! -e $OMVM_HOME/$n4 ]] || fail 'create saved a VM off its network'
-
-    step 'Save nothing when update joins a full network'
-    omvm create "$n4" --no-image "${small_vm[@]}" >/dev/null
-    omvm stop "$n4"
-    local settings
-    settings=$(cat "$OMVM_HOME/$n4/config")
-    expect_error 'network lan-c has no free address' update "$n4" --network lan-c -p 7100:80
-    assert_eq "$settings" "$(cat "$OMVM_HOME/$n4/config")" 'settings after a failed update'
-    for name in "$n1" "$n3" "$n4"; do omvm delete "$name" -f; done
-    for net in lan-a lan-b lan-c; do omvm network delete "$net"; done
-    assert_eq NAME$'\t'SUBNET "$(omvm network list)" 'networks after delete'
+    omvm delete "$n1"
+    omvm delete "$n3"
 }

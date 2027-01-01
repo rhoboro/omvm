@@ -43,11 +43,8 @@ pub const MAX_REQUEST: usize = 1 << 20;
 /// The first message on a connection.
 #[derive(Debug, PartialEq)]
 pub enum Header {
-    /// A request; its stdin follows.
     Action(Request),
-    /// A status query.
     Status { token: String },
-    /// An out-of-band request to cancel by token.
     Cancel { token: String },
 }
 
@@ -89,14 +86,18 @@ impl Decoder {
     /// Advances `input` over header bytes only. Supply more bytes on `None`.
     pub fn decode(&mut self, input: &mut &[u8]) -> Result<Option<Header>> {
         while self.used < MAX_REQUEST {
-            let Some((&byte, rest)) = input.split_first() else {
+            if input.is_empty() {
                 return Ok(None);
-            };
-            *input = rest;
-            self.used += 1;
-            if byte != 0 {
-                self.field.push(byte);
-            } else if let Some(header) = self.finish_field()? {
+            }
+            let available = input.len().min(MAX_REQUEST - self.used);
+            let chunk = &input[..available];
+            let end = chunk.iter().position(|&b| b == 0).unwrap_or(available);
+            self.field.extend_from_slice(&chunk[..end]);
+            let terminated = end < available;
+            let consumed = end + usize::from(terminated);
+            self.used += consumed;
+            *input = &input[consumed..];
+            if terminated && let Some(header) = self.finish_field()? {
                 return Ok(Some(header));
             }
         }
@@ -105,7 +106,7 @@ impl Decoder {
 
     fn finish_field(&mut self) -> Result<Option<Header>> {
         use Field::*;
-        let field = mem::take(&mut self.field);
+        let mut field = mem::take(&mut self.field);
         let request = &mut self.request;
         self.next = match self.next {
             Version => {
@@ -118,7 +119,7 @@ impl Decoder {
                 Token(version)
             }
             Token(version) => {
-                let token = String::from_utf8(field).unwrap_or_default();
+                let token = String::from_utf8(field)?;
                 name::check("token", &token)?;
                 match version {
                     STATUS_VERSION => return Ok(Some(Header::Status { token })),
@@ -128,7 +129,7 @@ impl Decoder {
                 Name
             }
             Name => {
-                request.name = String::from_utf8(field).unwrap_or_default();
+                request.name = String::from_utf8(field)?;
                 name::check("action", &request.name)?;
                 Argc
             }
@@ -145,9 +146,8 @@ impl Decoder {
                 if let Some(eq) = field.iter().position(|&b| b == b'=')
                     && let Some(key) = CONTEXT.into_iter().find(|k| k.as_bytes() == &field[..eq])
                 {
-                    request
-                        .context
-                        .push((key, OsString::from_vec(field[eq + 1..].to_vec())));
+                    field.drain(..=eq);
+                    request.context.push((key, OsString::from_vec(field)));
                 }
                 Context
             }
@@ -163,7 +163,7 @@ impl Decoder {
     }
 }
 
-fn too_large() -> Box<dyn std::error::Error> {
+fn too_large() -> Box<dyn std::error::Error + Send + Sync> {
     err(format!("request exceeds {} MiB", MAX_REQUEST >> 20))
 }
 
@@ -230,6 +230,8 @@ OMVM_UID=\0\x005\0stdin"[..];
             b"omvm-action/4\0a/b\0pr\x000\0\0\x000\0",
             b"omvm-action-status/4\0",
             b"omvm-action/4\0t\0../pr\x000\0\0\x000\0",
+            b"omvm-action/4\0t\xff\0pr\x000\0\0\x000\0",
+            b"omvm-action/4\0t\0pr\xff\x000\0\0\x000\0",
             b"omvm-action/4\0t\0pr\0x\0\0\x000\0",
             b"omvm-action/4\0t\0pr\x002\0a\0",
             b"omvm-action/4\0t\0pr\x000\0OMVM_PWD=/",
@@ -238,6 +240,7 @@ OMVM_UID=\0\x005\0stdin"[..];
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
+
         let long = [
             b"omvm-action/4\0t\0pr\x001\0".as_slice(),
             &vec![b'a'; MAX_REQUEST],
@@ -278,5 +281,31 @@ OMVM_UID=\0\x005\0stdin"[..];
         assert!(parse(&header).unwrap_err().to_string().contains("exceeds"));
         header[MAX_REQUEST - 1] = b'0';
         assert!(parse(&header).unwrap_err().to_string().contains("exceeds"));
+    }
+
+    #[test]
+    fn stdin_at_the_limit_is_accepted_but_one_byte_more_is_not() {
+        let prefix = b"omvm-action/4\0t\0pr\x000\0\0";
+        let remaining = MAX_REQUEST - prefix.len() - 1;
+        let input_len = remaining - remaining.to_string().len();
+        let header = [prefix.as_slice(), input_len.to_string().as_bytes(), b"\0"].concat();
+        assert_eq!(header.len() + input_len, MAX_REQUEST);
+        let Header::Action(request) = parse(&header).unwrap() else {
+            panic!()
+        };
+        assert_eq!(request.input_len, input_len);
+
+        let too_long = [
+            prefix.as_slice(),
+            (input_len + 1).to_string().as_bytes(),
+            b"\0",
+        ]
+        .concat();
+        assert!(
+            parse(&too_long)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds")
+        );
     }
 }

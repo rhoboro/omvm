@@ -1,7 +1,7 @@
 use super::*;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, RawFd};
-use tcp::{ACK, RST, SYN, Segment};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use tcp::{ACK, RST, SYN, Segment, Seq};
 
 const NET: Network = Network {
     guest: Ipv4Addr::new(10, 0, 2, 15),
@@ -13,9 +13,9 @@ const REMOTE: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9);
 
 /// Waits up to a second for `fd` to be readable: macOS delivers loopback packets
 /// asynchronously.
-pub(crate) fn wait_readable(fd: RawFd) {
+pub(crate) fn wait_readable(fd: BorrowedFd<'_>) {
     let mut poll = libc::pollfd {
-        fd,
+        fd: fd.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
@@ -24,12 +24,13 @@ pub(crate) fn wait_readable(fd: RawFd) {
 }
 
 /// Waits up to a second until `fd` has `bytes` queued to read.
-pub(crate) fn wait_queued(fd: RawFd, bytes: usize) {
+pub(crate) fn wait_queued(fd: BorrowedFd<'_>, bytes: usize) {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         let mut queued: libc::c_int = 0;
         // SAFETY: FIONREAD writes one c_int.
-        assert_eq!(unsafe { libc::ioctl(fd, libc::FIONREAD, &mut queued) }, 0);
+        let result = unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONREAD, &mut queued) };
+        assert_eq!(result, 0);
         if queued as usize >= bytes {
             return;
         }
@@ -60,12 +61,16 @@ fn guest_udp(port: u16, to: SocketAddrV4, data: &[u8], ttl: u8, protocol: u8) ->
         &mut frame,
     );
     frame[6..12].copy_from_slice(&NET.mac);
-    frame[22] = ttl;
     frame[23] = protocol;
+    set_ttl(&mut frame, ttl);
+    frame
+}
+
+fn set_ttl(frame: &mut [u8], ttl: u8) {
+    frame[22] = ttl;
     frame[24..26].fill(0);
     let sum = wire::checksum(&frame[14..34]);
     frame[24..26].copy_from_slice(&sum.to_be_bytes());
-    frame
 }
 
 /// The type and code, sender and quoted datagram of the next frame, an ICMP error.
@@ -92,8 +97,8 @@ fn host_udp(nat: &mut Nat) -> (UdpSocket, SocketAddrV4) {
 
 pub(crate) fn segment(seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Segment<'_> {
     Segment {
-        seq,
-        ack,
+        seq: Seq(seq),
+        ack: Seq(ack),
         flags,
         window: 4096,
         mss: None,
@@ -157,7 +162,7 @@ fn ordinary_udp_capacity_does_not_consume_forward_slots() {
     nat.udp.insert(50000, Udp::open(now).unwrap());
     let listener = nat.udp_listeners[0].socket.local_addr().unwrap();
     client.send_to(b"request", listener).unwrap();
-    wait_readable(nat.udp_listeners[0].socket.as_raw_fd());
+    wait_readable(nat.udp_listeners[0].socket.as_fd());
     let mut buf = [0; 1500];
     nat.forward_udp(0, now, &mut buf);
     let n = guest.recv(&mut buf).unwrap();
@@ -174,6 +179,23 @@ fn ordinary_udp_capacity_does_not_consume_forward_slots() {
     let (n, sender) = client.recv_from(&mut buf).unwrap();
     assert_eq!(sender, listener);
     assert_eq!(&buf[..n], b"reply");
+    assert_eq!(nat.idle_deadline, Some(now + UDP_IDLE));
+    let later = now + Duration::from_secs(1);
+    client.send_to(b"again", listener).unwrap();
+    wait_readable(nat.udp_listeners[0].socket.as_fd());
+    nat.forward_udp(0, later, &mut buf);
+    let n = guest.recv(&mut buf).unwrap();
+    assert_eq!(
+        wire::udp(NET.gateway, NET.guest, &buf[34..n]).unwrap().0,
+        source
+    );
+    nat.expire_idle(now + UDP_IDLE);
+    assert!(nat.udp.is_empty());
+    assert_eq!(nat.idle_deadline, Some(later + UDP_IDLE));
+    assert_eq!(nat.udp_forwards.len(), 1);
+    nat.expire_idle(later + UDP_IDLE);
+    assert_eq!(nat.idle_deadline, None);
+    assert_eq!(nat.udp_forwards.len(), 0);
 }
 
 #[test]
@@ -217,14 +239,19 @@ fn the_gateway_rejects_unserved_ports_and_protocols_and_expiring_ttl() {
         assert_eq!(quote, frame[14..]);
     }
     let (_server, host) = host_udp(&mut nat);
+    nat.host_tcp.insert(host.port());
     for ttl in [0, 1] {
-        let frame = guest_udp(5000, host, b"x", ttl, UDP);
-        nat.input(&frame, now);
-        let (got, from, quote) = icmp_error(&guest);
-        assert_eq!((got, from), ([11, 0], NET.gateway));
-        assert_eq!(quote, frame[14..]);
+        let mut syn = guest_syn(host);
+        set_ttl(&mut syn, ttl);
+        for frame in [guest_udp(5000, host, b"x", ttl, UDP), syn] {
+            nat.input(&frame, now);
+            let (got, from, quote) = icmp_error(&guest);
+            assert_eq!((got, from), ([11, 0], NET.gateway));
+            assert_eq!(quote, frame[14..]);
+        }
     }
     assert!(nat.udp.is_empty());
+    assert!(nat.tcp.ordinary.is_empty());
 }
 
 #[test]
@@ -338,7 +365,7 @@ fn a_refused_host_connection_resets_the_guest() {
     let mut buf = [0; 1500];
     let n = guest.recv(&mut buf).unwrap();
     let (_, _, reset) = wire::tcp(NET.gateway, NET.guest, &buf[34..n]).unwrap();
-    assert_eq!((reset.flags, reset.ack), (RST | ACK, 8));
+    assert_eq!((reset.flags, reset.ack), (RST | ACK, Seq(8)));
 }
 
 #[test]

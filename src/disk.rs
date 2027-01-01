@@ -1,10 +1,13 @@
 use crate::lock::{LifecycleGuard, StateGuard};
-use crate::{HOMEBREW, Result, VERSION, err, file};
+use crate::{
+    HOMEBREW, Result, VERSION, err, file,
+    sys::{check_command, status},
+};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::Command;
 
 const GIB: u64 = 1 << 30;
 
@@ -62,7 +65,7 @@ impl Disk {
     }
 
     /// The cached empty image of the default size, formatted by this release. Formatting
-    /// it removes the other releases' images.
+    /// it removes the other releases' images and what interrupted commands left.
     fn template(self, state: &Path) -> Result<PathBuf> {
         let templates = state.join(".templates");
         let name = format!("{}-{}g-{VERSION}.img", self.name(), self.default_gib());
@@ -74,7 +77,9 @@ impl Disk {
         let prefix = format!("{}-", self.name());
         for entry in fs::read_dir(&templates)? {
             let entry = entry?;
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.trim_start_matches('.').starts_with(&prefix) {
                 file::remove_if_exists(&entry.path())?;
             }
         }
@@ -92,10 +97,9 @@ impl Disk {
         Ok((capacity_gib(meta.len()), meta.blocks() * 512))
     }
 
-    /// Replace the image of the stopped VM in `dir` with a resized copy; returns false
-    /// at the same size. Syncing the directory after a successful rename is the
-    /// caller's responsibility.
-    pub fn resize(self, dir: &Path, size_gib: u32, _guard: &LifecycleGuard) -> Result<bool> {
+    /// Replaces the image of the stopped VM with a resized copy. Use `StoppedVm::resize`.
+    pub fn resize(self, vm: &LifecycleGuard, size_gib: u32) -> Result<bool> {
+        let dir = vm.dir();
         if !self.needs_resize(dir, size_gib)? {
             return Ok(false);
         }
@@ -227,18 +231,28 @@ pub fn punch_zeros(path: &Path) -> io::Result<()> {
         Ok(())
     };
     let mut buffer = vec![0; 1 << 20];
+    // Only complete blocks can be released.
+    let end = file.metadata()?.len() as libc::off_t;
+    let end = end - end % ZEROS.len() as libc::off_t;
     let mut offset = 0;
-    loop {
+    while offset < end {
         // SAFETY: `file` keeps the descriptor open.
         offset = unsafe { libc::lseek(fd, offset, libc::SEEK_DATA) };
         if offset < 0 {
-            return Ok(());
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::ENXIO) => break,
+                _ => return Err(error),
+            }
         }
-        let read = file.read_at(&mut buffer, offset as u64)?;
+        if offset >= end {
+            break;
+        }
+        let read = buffer.len().min((end - offset) as usize);
+        file.read_exact_at(&mut buffer[..read], offset as u64)?;
         let mut zeros = offset;
         for block in buffer[..read].chunks(ZEROS.len()) {
             let end = offset + ZEROS.len() as libc::off_t;
-            // Also keeps a block that was read only in part.
             if block != ZEROS {
                 punch(zeros, offset)?;
                 zeros = end;
@@ -247,6 +261,7 @@ pub fn punch_zeros(path: &Path) -> io::Result<()> {
         }
         punch(zeros, offset)?;
     }
+    Ok(())
 }
 
 fn e2fs_command(program: &str) -> Command {
@@ -261,25 +276,44 @@ fn e2fs_command(program: &str) -> Command {
     cmd
 }
 
-fn status(cmd: &mut Command) -> Result<ExitStatus> {
-    cmd.status().map_err(|e| err(format!("start {cmd:?}: {e}")))
-}
-
-pub(super) fn check_command(cmd: &mut Command) -> Result<()> {
-    let status = status(cmd)?;
-    successful(&cmd.get_program().to_string_lossy(), status)
-}
-
-pub(super) fn successful(action: &str, status: ExitStatus) -> Result<()> {
-    status
-        .success()
-        .then_some(())
-        .ok_or_else(|| err(format!("{action} exited with {status}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn punching_zeros_preserves_data_across_chunks_and_a_partial_tail() {
+        let dir = crate::scratch("punch");
+        let path = dir.join("disk.img");
+        let mut data = vec![0; (2 << 20) + 17];
+        data[0] = 1;
+        data[1 << 20] = 2;
+        fs::write(&path, &data).unwrap();
+        punch_zeros(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), data);
+        assert!(fs::metadata(&path).unwrap().blocks() * 512 < 1 << 20);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_template_replaces_old_and_interrupted_ones() {
+        let state = crate::scratch("templates");
+        let templates = state.join(".templates");
+        fs::create_dir(&templates).unwrap();
+        let [old, interrupted, other] = [
+            "overlay-20g-0.img",
+            ".overlay-20g-0.img.1",
+            "storage-10g-0.img",
+        ]
+        .map(|name| templates.join(name));
+        for path in [&old, &interrupted, &other] {
+            File::create(path).unwrap();
+        }
+        // The cleanup does not depend on mke2fs, which may be missing.
+        let _ = Disk::Overlay.template(&state);
+        assert!(!old.exists() && !interrupted.exists() && other.exists());
+        fs::remove_dir_all(state).unwrap();
+    }
 
     #[test]
     fn capacity_is_measured_in_whole_gib() {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::tcp::{ACK, Reply, SYN};
+use crate::tcp::{ACK, Reply, SYN, Seq};
 use std::net::SocketAddrV4;
 use std::time::Instant;
 
@@ -7,8 +7,8 @@ const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 const GW: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 const GUEST_MAC: Mac = [0x02, 0, 0, 0, 0, 15];
 const SYN_ACK: Reply<'static> = Reply {
-    seq: 11,
-    ack: 22,
+    seq: Seq(11),
+    ack: Seq(22),
     flags: SYN | ACK,
     window: 4096,
     mss: Some(1460),
@@ -54,7 +54,10 @@ fn tcp_round_trip() {
     let parsed = parse(&frame, GUEST).unwrap();
     let (src_port, dst_port, segment) = tcp(*src.ip(), *dst.ip(), parsed.payload).unwrap();
     assert_eq!((src_port, dst_port), (5000, 80));
-    assert_eq!((segment.seq, segment.ack, segment.flags), (11, 22, 0x12));
+    assert_eq!(
+        (segment.seq, segment.ack, segment.flags),
+        (Seq(11), Seq(22), 0x12)
+    );
     assert_eq!(segment.mss, Some(1460));
     assert_eq!(segment.window_scale, None);
     assert_eq!(segment.payload, b"hello");

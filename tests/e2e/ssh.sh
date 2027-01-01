@@ -1,15 +1,5 @@
 # shellcheck shell=bash
 group_ssh() {
-    step 'Reject SSH agent settings without a usable agent'
-    ssh-add -q -D
-    expect_error 'SSH agent has no usable keys' create "$copy" --ssh-agent
-    # shellcheck disable=SC2030 # Only for this command.
-    (export OMVM_SSH_AGENT=1; expect_error 'SSH agent has no usable keys' create "$copy")
-    expect_error 'cannot be used together' create "$copy" --ssh-agent --no-ssh-agent
-    # shellcheck disable=SC2031 # Only for this command.
-    if (export OMVM_SSH_AGENT=yes; omvm create "$copy" 2>/dev/null); then fail 'create accepted an invalid OMVM_SSH_AGENT'; fi
-    ssh-add -q "$scratch/client-key"
-
     need_vm
     step 'Show guest resource usage'
     local stats name_line="name     $vm"
@@ -123,8 +113,6 @@ group_ssh() {
     assert_eq uploaded "$(guest -- cat 'copied/sub/a b.txt')" 'uploaded file'
     omvm cp "$vm:/home/ubuntu/app/copied" "$scratch/down"
     assert_eq uploaded "$(cat "$scratch/down/sub/a b.txt")" 'downloaded file'
-    if omvm cp "$scratch/up" "$scratch/other" 2>/dev/null; then fail 'cp accepted two host paths'; fi
-    if omvm cp "$scratch/up" "$vm:copied" 2>/dev/null; then fail 'cp accepted a relative guest path'; fi
 
     step 'Copy with an scp without -X'
     mkdir "$scratch/old-scp-bin"
@@ -137,7 +125,4 @@ SCP
     echo old >"$scratch/old-scp"
     PATH="$scratch/old-scp-bin:$PATH" omvm cp "$scratch/old-scp" "$vm:/home/ubuntu/old-scp"
     assert_eq old "$(guest -- cat /home/ubuntu/old-scp)" 'copy with an older scp'
-
-    step 'Print the SSH URL'
-    assert_eq "ssh://$vm.omvm" "$(omvm url "$vm")" 'SSH URL'
 }

@@ -81,13 +81,18 @@ eth0 ─ virtio-net ─ libkrun ─ 接続済み Unix データグラムペア �
 // src/vmm/nat.rs
 pub struct Pending {
     process: Process,
+    ready: PipeReader,
     nic: UnixDatagram,
 }
 
 impl Pending {
     /// Attach the NIC once NAT has bound all requested host ports. Keep the guard until VM entry.
-    pub fn connect(mut self, ctx: &Context) -> Result<Process> {
-        let mut ready = self.process.0.stdout.take().expect("NAT readiness pipe");
+    pub fn connect(self, ctx: &mut Context) -> Result<Process> {
+        let Pending {
+            process,
+            mut ready,
+            nic,
+        } = self;
         let mut fds = [sys::pollfd(ready.as_raw_fd(), libc::POLLIN)];
         let deadline = Instant::now() + START_TIMEOUT;
         while !sys::poll(
@@ -101,8 +106,8 @@ impl Pending {
         if ready.read(&mut [0])? != 1 {
             return Err(err("NAT exited during startup; see worker log"));
         }
-        ctx.add_net(self.nic.into(), MAC)?;
-        Ok(self.process)
+        ctx.add_net(nic.into(), MAC)?;
+        Ok(process)
     }
 }
 
@@ -115,6 +120,7 @@ pub fn launch(vm_dir: &Path, config: &Config, subnet: NatSubnet) -> Result<Pendi
         Err(TryLockError::Error(e)) => return Err(e.into()),
     }
     let (nic, frames) = sys::datagram_pair()?;
+    let (ready, signal) = io::pipe()?;
     let mut command = Command::new(env::current_exe()?);
     command
         .arg("__nat")
@@ -125,11 +131,17 @@ pub fn launch(vm_dir: &Path, config: &Config, subnet: NatSubnet) -> Result<Pendi
         .args(config.ports.iter().map(ToString::to_string))
         .args(config.host_ports.iter().map(ToString::to_string))
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    sys::inherit_fd(&mut command, frames.as_raw_fd());
-    sys::inherit_fd(&mut command, lease.as_raw_fd());
-    let process = Process(command.spawn()?);
-    Ok(Pending { process, nic })
+        .stdout(Stdio::from(signal));
+    sys::inherit_fd(&mut command, frames.into());
+    sys::inherit_fd(&mut command, lease.into());
+    let process = Process {
+        child: command.spawn()?,
+    };
+    Ok(Pending {
+        process,
+        ready,
+        nic,
+    })
 }
 ```
 
@@ -138,9 +150,10 @@ pub fn launch(vm_dir: &Path, config: &Config, subnet: NatSubnet) -> Result<Pendi
 ```rust
 // src/vmm/nat.rs
 pub fn worker(mut args: impl Iterator<Item = OsString>) -> Result<()> {
-    // ... (引数から frames FD, lease FD, guest IP, gateway IP, mappings をパース) ...
-    // SAFETY: launch transferred ownership of these two open descriptors through exec.
+    // ... (引数から frames FD, lease FD, guest IP, gateway IP, mappings, host_ports をパース) ...
+    // SAFETY: launch transferred ownership of this open descriptor through exec.
     let _lease = unsafe { File::from_raw_fd(lease) };
+    // SAFETY: as above.
     let frames = unsafe { UnixDatagram::from_raw_fd(frames) };
     let nat = Nat::new(
         frames,
@@ -151,11 +164,12 @@ pub fn worker(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             mtu: MTU,
         },
         &mappings,
+        &host_ports,
     )?;
     io::stdout().write_all(&[1])?;
     io::stdout().flush()?;
     // `run` consumes NAT, closing its listeners before `_lease` unlocks, including on EOF.
-    nat.run(libc::STDIN_FILENO)?;
+    nat.run(io::stdin().as_fd())?;
     Ok(())
 }
 ```
@@ -163,11 +177,11 @@ pub fn worker(mut args: impl Iterator<Item = OsString>) -> Result<()> {
 この親子プロセス間の連携には、一切の無駄がありません。
 
 1. 名前なしソケットペアによる直接接続：
-   `sys::datagram_pair()`（内部で `socketpair(AF_UNIX, SOCK_DGRAM)` を呼ぶ）によって、ファイルシステム上にソケットファイルを1つも作らずに接続済みのペア `(nic, frames)` を作り、`frames` の FD を `sys::inherit_fd` で `omvm __nat` に引き継ぎます。親側の `frames` と `lease` は `launch` 関数を抜けた時点でドロップされて閉じられます。
+   `sys::datagram_pair()`（内部で `socketpair(AF_UNIX, SOCK_DGRAM)` を呼ぶ）によって、ファイルシステム上にソケットファイルを1つも作らずに接続済みのペア `(nic, frames)` を作り、`frames` の FD を `sys::inherit_fd` で `omvm __nat` に引き継ぎます。`inherit_fd` は `frames` と `lease` の所有権を `command` に移すため、親側は `launch` 関数を抜けた時点で閉じられます。
 2. `stdout` パイプによるポートバインド完了の同期：
    もしホスト上で `-p 8080:80` のポート 8080 がすでに他のプロセスに使われていた場合、VM の起動自体を即座に失敗させる必要があります。`omvm __nat` は `Nat::new` ですべてのポート転送リスナーの `bind` に成功したら、`stdout` に1バイト `&[1]` を書き込みます。もし `bind` に失敗すればエラーメッセージを `stderr`（ワーカーの `console.log`）に出して終了するため、親の `Pending::connect` は `ready.read(&mut [0])? != 1`（EOF）を検知して確実に起動エラーとして報告できます。
 3. `stdin` パイプと変数宣言順序による確実なポート解放：
-   親ワーカーは子プロセスの `stdin` パイプを開いたまま保持します。親ワーカーが終了（`SIGKILL` を含む）すると、`omvm __nat` の `STDIN_FILENO` が読み取り可能（EOF）になり、`nat.run(libc::STDIN_FILENO)` が `Ok(())` で返ります。このとき、`nat.run(self, ...)` は値渡し（move）で `Nat` インスタンスを消費するため、`run` から抜けた時点で `Nat` が保持していたすべての `TcpListener` / `UdpSocket` が先にクローズされ、そのあとでローカル変数 `_lease` がドロップされて `nat.lease` のロックが解放されます。これにより、「`nat.lease` が解放された時点では、すべての転送ポートが確実に解放済みである」という不変条件が保たれます。
+   親ワーカーは子プロセスの `stdin` パイプを開いたまま保持します。親ワーカーが終了（`SIGKILL` を含む）すると、`omvm __nat` の `STDIN_FILENO` が読み取り可能（EOF）になり、`nat.run(io::stdin().as_fd())` が `Ok(())` で返ります。このとき、`nat.run(self, ...)` は値渡し（move）で `Nat` インスタンスを消費するため、`run` から抜けた時点で `Nat` が保持していたすべての `TcpListener` / `UdpSocket` が先にクローズされ、そのあとでローカル変数 `_lease` がドロップされて `nat.lease` のロックが解放されます。これにより、「`nat.lease` が解放された時点では、すべての転送ポートが確実に解放済みである」という不変条件が保たれます。
 
 ## 6.3 プライベートネットワークの構成と世代管理（`src/network/mod.rs`）
 
@@ -262,7 +276,7 @@ graph LR
 
 ```rust
 // src/vmm/lan.rs
-pub fn start(ctx: &Context, vm: &Vm) -> Result<Variables> {
+pub fn start(ctx: &mut Context, vm: &Vm) -> Result<Variables> {
     let networks = network::load(vm.state())?;
     let mut ports = vec![];
     let mut ifaces = String::new();
@@ -382,7 +396,14 @@ pub fn start(ctx: &Context, vm: &Vm) -> Result<Variables> {
 
 VM の作成・削除・ネットワーク変更が行われたとき、停止中の VM は次回の起動時に `/omvm-init` が新しい `NET_HOSTS` を `/etc/hosts` に書き込みますが、すでに起動中の関連 VM には即座に新しい名前を届ける必要があります。
 
-これを担当するのが `src/network/sync.rs` と `guest/omvm-hosts` です。
+これを担当するのが `src/network/sync.rs` と `guest/omvm-hosts` です。変更は次の順に進みます。
+
+1. `network::change` がネットワークロックを取って `networks.conf` を更新し、次の世代として保存します。`network create` と `network delete` はここで終わります。
+2. `create`、`update`、`delete` は VM のライフサイクルロックも取り、`network::set` を呼びます。`network::set` は稼働中のゲストが適用済みの世代を集め、再利用できるアドレスを決めます。
+3. ロックを解放してから、`Change::sync` が稼働中のゲストを更新します。ロックを持たないので、起動途中の VM を待てます。
+4. 各ゲストに届いた世代を `sync::update` が記録します。起動した直後の VM については `sync::record_boot` が記録します。
+
+所属を変えられるのは停止中の VM だけなので、起動中に NIC は変わりません。
 
 ```sh
 #!/bin/sh
